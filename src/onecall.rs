@@ -6666,19 +6666,47 @@ fn decompile_function(
             "note": "The function's returned value is not shown: every call in the image overwrites the result registers before reading them, and nothing in the image takes the function's address.",
         });
     }
-    if artifact.coverage.rendered_opaque > 0
-        && let Some((listed, total)) = unmodeled_instructions(
-            session,
+    let partial = artifact.status == crate::decompile::DecompilationStatus::Partial;
+    if partial || artifact.coverage.rendered_opaque > 0 {
+        let unknowns = decomp_store::read_decompilation_diagnostics(
+            session.root,
+            session.binary_id,
             entry,
             &artifact.artifact_id,
-            &quick.graph.artifact_id,
-        )
-    {
-        // Which instructions stand behind the `__opaque` lines, and how
-        // many there are: the count is the complete number even when the
-        // list shows every one of them.
-        result["decompilation"]["unmodeled_instructions"] = json!(listed);
-        result["decompilation"]["unmodeled_instruction_count"] = json!(total);
+        )?;
+        let graph_gap = quick.graph.status == "partial"
+            && unknowns
+                .iter()
+                .any(|unknown| unknown.reason == source_partial());
+        let mut warnings = Vec::new();
+        if (graph_gap || artifact.coverage.rendered_opaque > 0)
+            && let Ok((graph, _)) = store::load_function_graph(
+                session.root,
+                session.binary_id,
+                entry,
+                Some(&artifact.graph_artifact_id),
+                lookup::SEMANTIC_GRAPH_LIMITS.max_instructions,
+                lookup::SEMANTIC_GRAPH_LIMITS.max_blocks,
+            )
+        {
+            if graph_gap {
+                warnings = crate::decompile::pipeline::coverage_warnings(&graph);
+            }
+            if artifact.coverage.rendered_opaque > 0
+                && let Some((listed, total)) = unmodeled_instructions(&unknowns, &graph)
+            {
+                result["decompilation"]["unmodeled_instructions"] = json!(listed);
+                result["decompilation"]["unmodeled_instruction_count"] = json!(total);
+            }
+        }
+        if partial {
+            result["partial_reasons"]["decompilation"] = decompilation_reasons(
+                &result["decompilation"],
+                &unknowns,
+                artifact.omitted_unknowns,
+                &warnings,
+            );
+        }
     }
     if let Some(offset) = next_offset {
         // The exact call that returns the next lines.
@@ -6762,6 +6790,119 @@ fn combined_analysis_status(
     }
 }
 
+fn source_partial() -> &'static str {
+    crate::decompile::listing::issue_reason(crate::decompile::hir::IssueKind::SourcePartial)
+}
+
+fn decompilation_reasons<'a>(
+    decompilation: &Value,
+    unknowns: &'a [crate::decompile::Unknown],
+    omitted_unknowns: usize,
+    warnings: &'a [String],
+) -> Value {
+    const MAX_REASONS: usize = 8;
+    const MAX_REASON_BYTES: usize = 512;
+
+    let mut listed = Vec::new();
+    if let Some(ends) = decompilation.get("function_end") {
+        listed.push(json!({
+            "reason": "function_end",
+            "paths": ends["paths"],
+            "why": ends["note"],
+        }));
+    }
+    let missing_pads = decompilation
+        .get("landing_pads")
+        .filter(|pads| pads["not_shown"] != 0);
+    if let Some(pads) = missing_pads {
+        listed.push(json!({
+            "reason": "landing_pads",
+            "not_shown": pads["not_shown"],
+            "why": pads["note"],
+        }));
+    }
+    if let Some(result) = decompilation.get("x87_result") {
+        listed.push(json!({
+            "reason": "x87_result",
+            "return": result["return"],
+            "why": result["note"],
+        }));
+    }
+    if let Some(part) = decompilation.get("unwind_part") {
+        listed.push(json!({
+            "reason": "unwind_part",
+            "part_of": part["part_of"],
+            "why": part["note"],
+        }));
+    }
+    // Keep the specialized rows first. A diagnostic also covers a header
+    // or function end that fell outside the requested pseudocode page.
+    let mut seen = BTreeSet::new();
+    let mut omitted = 0;
+    let mut add = |reason: &str, address: Option<u64>, why: &'a str| {
+        if !seen.insert((address, why)) {
+            return;
+        }
+        if listed.len() == MAX_REASONS {
+            omitted += 1;
+            return;
+        }
+        let end = why.floor_char_boundary(MAX_REASON_BYTES);
+        let mut row = json!({"reason": reason, "why": &why[..end]});
+        if end < why.len() {
+            row["truncated"] = json!(true);
+        }
+        if let Some(address) = address {
+            row["address"] = json!(hex(address));
+        }
+        listed.push(row);
+    };
+    let unmodeled = unknowns
+        .iter()
+        .any(|u| u.reason.starts_with("instruction is not modeled"));
+    for unknown in unknowns {
+        let why = unknown.reason.as_str();
+        if why == source_partial() {
+            for warning in warnings {
+                if decompilation.get("function_end").is_none()
+                    || !warning.starts_with(crate::analysis::FUNCTION_END_WARNING_PREFIX)
+                {
+                    add("graph_warning", None, warning);
+                }
+            }
+            if !warnings.is_empty() || unmodeled {
+                continue;
+            }
+        }
+        if decompilation.get("unwind_part").is_some()
+            && (why.starts_with("unwind part of ") || why.starts_with("unwind chain not followed"))
+        {
+            continue;
+        }
+        if decompilation.get("x87_result").is_some() && why.starts_with("the long double result ") {
+            continue;
+        }
+        if let Some(pads) = missing_pads
+            && (why.contains(" landing pad not shown:")
+                || why.contains(" landing pads not shown:")
+                || pads["not_shown"].is_null()
+                    && (why.starts_with("the exception table")
+                        || why.starts_with("reading the exception table")))
+        {
+            continue;
+        }
+        add("diagnostic", unknown.address, why);
+    }
+    let mut summary = json!({"state": "incomplete", "reasons": listed});
+    if omitted > 0 {
+        summary["omitted_reasons"] = json!(omitted);
+    }
+    if omitted_unknowns > 0 {
+        summary["omitted_unknowns"] = json!(omitted_unknowns);
+    }
+    summary
+}
+
 /// Most unmodeled instructions a decompilation answer names.
 const MAX_UNMODELED_LISTED: usize = 4;
 
@@ -6769,21 +6910,11 @@ const MAX_UNMODELED_LISTED: usize = 4;
 /// does not model (each prints as an `__opaque` line and leaves its results
 /// unknown): the first [`MAX_UNMODELED_LISTED`] in address order with their
 /// disassembly, and how many there are. The addresses are the saved
-/// diagnostics'; the text is the saved graph's. `None` when either cannot
-/// be read or names no instruction.
+/// diagnostics'; the text is the saved graph's.
 fn unmodeled_instructions(
-    session: &Session<'_>,
-    entry: u64,
-    artifact_id: &str,
-    graph_artifact_id: &str,
+    unknowns: &[crate::decompile::Unknown],
+    graph: &crate::analysis::FunctionGraph,
 ) -> Option<(Vec<Value>, usize)> {
-    let unknowns = decomp_store::read_decompilation_diagnostics(
-        session.root,
-        session.binary_id,
-        entry,
-        artifact_id,
-    )
-    .ok()?;
     let mut addresses: Vec<u64> = unknowns
         .iter()
         .filter(|unknown| unknown.reason.starts_with("instruction is not modeled"))
@@ -6794,15 +6925,6 @@ fn unmodeled_instructions(
     if addresses.is_empty() {
         return None;
     }
-    let (graph, _) = store::load_function_graph(
-        session.root,
-        session.binary_id,
-        entry,
-        Some(graph_artifact_id),
-        65_536,
-        4_096,
-    )
-    .ok()?;
     let listed = addresses
         .iter()
         .take(MAX_UNMODELED_LISTED)
@@ -7522,47 +7644,10 @@ mod brief {
                     reasons.insert(source.into(), completeness.clone());
                 }
             }
-            if partial.contains(&"decompilation") {
-                let mut listed = Vec::new();
-                if let Some(ends) = full["decompilation"].get("function_end") {
-                    listed.push(json!({
-                        "reason": "function_end",
-                        "paths": ends["paths"],
-                        "why": ends["note"],
-                    }));
-                }
-                if let Some(pads) = full["decompilation"].get("landing_pads")
-                    && pads["not_shown"] != 0
-                {
-                    listed.push(json!({
-                        "reason": "landing_pads",
-                        "not_shown": pads["not_shown"],
-                        "why": pads["note"],
-                    }));
-                }
-                if let Some(result) = full["decompilation"].get("x87_result") {
-                    listed.push(json!({
-                        "reason": "x87_result",
-                        "return": result["return"],
-                        "why": result["note"],
-                    }));
-                }
-                if let Some(part) = full["decompilation"].get("unwind_part") {
-                    listed.push(json!({
-                        "reason": "unwind_part",
-                        "part_of": part["part_of"],
-                        "why": part["note"],
-                    }));
-                }
-                if !listed.is_empty() {
-                    reasons.insert(
-                        "decompilation".into(),
-                        json!({
-                            "state": "incomplete",
-                            "reasons": listed,
-                        }),
-                    );
-                }
+            if partial.contains(&"decompilation")
+                && let Some(summary) = full["partial_reasons"].get("decompilation")
+            {
+                reasons.insert("decompilation".into(), summary.clone());
             }
             if !reasons.is_empty() {
                 out.insert("partial_reasons".into(), Value::Object(reasons));
@@ -10307,6 +10392,14 @@ mod tests {
             brief["partial_reasons"]["decompilation"]["reasons"][0]["reason"], "unwind_part",
             "{brief}"
         );
+        assert_eq!(start["partial_reasons"], brief["partial_reasons"]);
+        assert_eq!(
+            start["partial_reasons"]["decompilation"]["reasons"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(
             brief["decompilation"]["unwind_part"]["part_of"],
             "0x140001000"
@@ -11295,6 +11388,133 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partial_reasons_use_the_saved_diagnostics_and_only_graph_gaps() -> Result<()> {
+        use crate::decompile::{Unknown, pipeline};
+
+        let scratch = fixtures::Scratch::new("onecall-partial-reasons");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&[0xc3]));
+        let image = Image::open(&store::open_snapshot(root, &binary_id)?)?;
+        let mut graph = crate::analysis::analyze_function(
+            &image,
+            0x1000,
+            crate::analysis::Limits {
+                max_instructions: 8192,
+                max_blocks: 2048,
+            },
+        )?;
+        graph.status = crate::analysis::AnalysisStatus::Partial;
+        let gap = "Windows exception metadata: invalid PE C exception filter";
+        graph.warnings = vec![
+            format!("{}handler", crate::analysis::HANDLER_PROVENANCE_PREFIX),
+            "unresolved indirect call at 0x1000".into(),
+            gap.into(),
+            gap.into(),
+        ];
+        let pin = store::save_function(root, &binary_id, &graph)?;
+        let mut output = pipeline::run(&graph, &pipeline::Context::current());
+        let filter = "the exception filter at RVA 0x1230 of a C scope record is not analyzed";
+        for (address, reason) in [
+            (Some(0x1000), filter),
+            (Some(0x1000), filter),
+            (None, "2 unknown values are read"),
+        ] {
+            output.decompilation.unknowns.push(Unknown {
+                address,
+                reason: reason.into(),
+            });
+        }
+        output.decompilation.omitted_unknowns = 3;
+        let saved = decomp_store::save_output(root, &binary_id, &pin.artifact_id, &output)?;
+        let open = opener(root, &binary_id);
+        let full = decompile(
+            &decompile_session(root, &binary_id, &open),
+            &Subject::Address(0x1000),
+            DecompileOptions::default(),
+        )?;
+        assert_eq!(full["decompilation"]["artifact_id"], saved.artifact_id);
+        assert_eq!(full["status"], "partial");
+        let brief = shaped(Tool::Decompile, Detail::Brief, full.clone(), false);
+        assert_eq!(brief["partial_reasons"], full["partial_reasons"]);
+        let summary = &brief["partial_reasons"]["decompilation"];
+        assert_eq!(summary["omitted_unknowns"], 3);
+        let rows = summary["reasons"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r["why"] == "floating-point return value is not rendered")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["reason"] == "graph_warning" && r["why"] == gap)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["why"] == filter && r["address"] == "0x1000")
+        );
+        assert!(rows.iter().any(|r| r["why"] == "2 unknown values are read"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_reasons_count_distinct_sites_beyond_the_reply_limit() {
+        let mut code = [0x0f, 0x01, 0xd1].repeat(20);
+        code.push(0xc3);
+        let scratch = fixtures::Scratch::new("onecall-bounded-reasons");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&code));
+        let open = opener(root, &binary_id);
+        let answer = decompile(
+            &decompile_session(root, &binary_id, &open),
+            &Subject::Address(0x1000),
+            DecompileOptions::default(),
+        )
+        .unwrap();
+        let summary = &answer["partial_reasons"]["decompilation"];
+        let listed = summary["reasons"].as_array().unwrap().len();
+        assert!((1..20).contains(&listed));
+        assert_eq!(summary["omitted_reasons"], 20 - listed);
+    }
+
+    #[test]
+    fn partial_reasons_distinguish_unresolved_continuations_from_returns() {
+        for (code, status) in [
+            (&[0xff, 0xe0][..], "partial"),
+            (&[0x31, 0xc0, 0xc3][..], "complete"),
+        ] {
+            let scratch = fixtures::Scratch::new("onecall-continuation");
+            let root = &scratch.0;
+            let binary_id = import_fixture(root, &fixtures::elf64_code(code));
+            let open = opener(root, &binary_id);
+            let full = decompile(
+                &decompile_session(root, &binary_id, &open),
+                &Subject::Address(0x1000),
+                DecompileOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(full["status"], status, "{full}");
+            let brief = shaped(Tool::Decompile, Detail::Brief, full.clone(), false);
+            assert_eq!(brief["partial_reasons"], full["partial_reasons"]);
+            if status == "complete" {
+                assert!(full.get("partial_reasons").is_none());
+                assert!(brief.get("partial_reasons").is_none());
+            } else {
+                let rows = full["partial_reasons"]["decompilation"]["reasons"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert_eq!(rows[0]["address"], "0x1000");
+                assert_eq!(rows[0]["why"], "block continuation is unresolved");
+                assert_eq!(rows[1]["address"], "0x1000");
+                assert_eq!(
+                    rows[1]["why"],
+                    "floating-point call argument is not rendered"
+                );
+            }
+        }
+    }
+
     /// The instructions behind the `__opaque` lines of a decompilation are
     /// named, at most four with the count of all.
     #[test]
@@ -11376,6 +11596,12 @@ mod tests {
             answer["decompilation"]["unmodeled_instruction_count"], 1,
             "{answer}"
         );
+        let rows = answer["partial_reasons"]["decompilation"]["reasons"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["address"], "0x1000");
+        assert!(rows[0]["why"].as_str().unwrap().contains("not modeled"));
     }
 
     /// Synthetic and compiler-built images of three formats.
