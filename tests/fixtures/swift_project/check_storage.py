@@ -43,15 +43,14 @@ def build(tool, work, arch, deployment):
         ty = f['type_name']
         assert ty['mangled'].startswith('\\x09{')
         if deployment == 13 and 'demangled' not in ty:
-            # Older deployment targets may use a direct runtime call. A
-            # generic argument by itself must never pass for the property.
+            # Direct deployment-target accessors remain unresolved unless the
+            # imported metadata and value-flow proof both identify the type.
             assert ty['state'] == 'swift_partial'
             continue
         assert ty['demangled'] == f"Synchronization.Mutex<{TYPES[f['name']]}>"
         assert ty['accessor']['length'] > 0
         resolved += 1
-    if deployment == 15:
-        assert resolved == 3
+    assert resolved == (3 if deployment == 15 else 0)
     methods = {m['method']: m for m in result['implementations']}
     for method, field, text in [('format:', 'prefix', 'self.prefix + arg1'),
                                 ('method_7', 'maximum', 'min(arg1, self.maximum)')]:

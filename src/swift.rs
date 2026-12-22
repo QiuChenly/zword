@@ -357,7 +357,12 @@ impl<'a> Parser<'a> {
             None
         };
         let (spelling, origin) = match &accessor {
-            Some(a) => (self.meta.bytes(a.type_ref, a.length)?, a.type_ref),
+            Some(a) => (
+                a.spelling
+                    .as_deref()
+                    .or_else(|| self.meta.bytes(a.type_ref, a.length))?,
+                a.type_ref,
+            ),
             None => (bytes, address),
         };
         let demangled = demangle_swift::demangle_type(spelling, origin, Some(&resolver));

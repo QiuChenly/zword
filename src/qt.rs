@@ -16,6 +16,25 @@ pub struct Argument {
     pub ty: String,
 }
 
+#[derive(Debug, Serialize, Clone)]
+pub struct InvokeEvidence {
+    /// The first machine-code block selected by this local InvokeMetaMethod ID.
+    /// This is an address inside the shared dispatcher, not an independent IMP.
+    pub case_pc: String,
+    /// A direct call or tail jump observed on the selected path, when its
+    /// destination is an indexed function entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_pc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_target: Option<String>,
+    /// `branch_only` keeps the dispatcher association without inventing an
+    /// implementation target. `direct_call` and `tail_jump` identify a
+    /// validated local function edge.
+    pub relation: &'static str,
+    /// Independent observations supporting the association.
+    pub evidence: Vec<&'static str>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Method {
     pub local_index: u32,
@@ -25,6 +44,11 @@ pub struct Method {
     pub result: String,
     pub arguments: Vec<Argument>,
     pub flags: u32,
+    /// Static evidence for this method's local branch in the shared Qt
+    /// dispatcher. A missing value means the instruction shape was not
+    /// sufficiently identifiable for this architecture or binary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invoke: Option<InvokeEvidence>,
 }
 
 impl Method {
@@ -356,6 +380,7 @@ impl Tables<'_> {
                 result,
                 arguments,
                 flags,
+                invoke: None,
             });
         }
         let (count, start) = tables[2];

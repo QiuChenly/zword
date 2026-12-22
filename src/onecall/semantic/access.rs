@@ -23,7 +23,7 @@ pub(super) struct Access<'a> {
 fn register(loc: &Location, name: &str) -> bool {
     matches!(loc, Location::Register { slice } if slice.root == name && slice.low_bit == 0 && slice.bits == 64)
 }
-fn reads(v: &Value, name: &str) -> bool {
+pub(super) fn reads(v: &Value, name: &str) -> bool {
     matches!(v, Value::Read {location} if register(location, name))
 }
 pub(super) fn displacement(addr: &EffectiveAddress, name: &str) -> Option<i64> {
@@ -77,6 +77,35 @@ pub(super) fn checked_end(block: &crate::ir::IrBlock) -> Option<u64> {
         next = next.checked_add(u64::from(i.size))?;
     }
     Some(next)
+}
+
+/// Check the entire three-block fork, independent of successor list order.
+/// Callers prove the comparison, terminal effects and any external edges.
+pub(super) fn fork(
+    ir: &FunctionIr,
+    target: u64,
+) -> Option<(&crate::ir::IrBlock, &crate::ir::IrBlock)> {
+    if ir.blocks.len() != 3 {
+        return None;
+    }
+    let block = |start| ir.blocks.iter().find(|x| x.start == start);
+    let entry = block(ir.entry)?;
+    let next = checked_end(entry)?;
+    if entry.instructions.is_empty()
+        || target <= next
+        || entry.successors.len() != 2
+        || !entry.successors.contains(&target)
+        || !entry.successors.contains(&next)
+    {
+        return None;
+    }
+    let taken = block(target)?;
+    let fall = block(next)?;
+    checked_end(taken)?;
+    if checked_end(fall)? > target {
+        return None;
+    }
+    Some((taken, fall))
 }
 
 pub(super) fn returning(block: &crate::ir::IrBlock, intel: bool) -> Option<&[InstructionIr]> {

@@ -56,9 +56,7 @@ impl Relation {
 }
 
 pub(super) fn conditional(b: &mut Builder<'_>, ir: &FunctionIr) -> Option<(Id, Json)> {
-    let block = |start| ir.blocks.iter().find(|x| x.start == start);
-    let entry = block(ir.entry)?;
-    let next = access::checked_end(entry)?;
+    let entry = ir.blocks.iter().find(|x| x.start == ir.entry)?;
     let [frame @ .., cmp, jump] = entry.instructions.as_slice() else {
         return None;
     };
@@ -77,19 +75,8 @@ pub(super) fn conditional(b: &mut Builder<'_>, ir: &FunctionIr) -> Option<(Id, J
         ] if !b.intel => (*target, Relation::arm(*code, b.signed)?),
         _ => return None,
     };
-    if target <= next
-        || entry.successors.len() != 2
-        || !entry.successors.contains(&target)
-        || !entry.successors.contains(&next)
-    {
-        return None;
-    }
-    let taken = block(target)?;
-    let fall = block(next)?;
-    access::checked_end(taken)?;
-    if access::checked_end(fall)? > target {
-        return None;
-    }
+    let (taken, fall) = access::fork(ir, target)?;
+    let next = fall.start;
     evaluate(b, std::slice::from_ref(cmp))?;
     let (left, right) = b.comparison.take()?;
     // Share only immutable expression nodes between paths. A definition in

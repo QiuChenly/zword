@@ -76,6 +76,13 @@ def compare(project, expected, symbol_table):
             assert [(a['name'], a['ty']) for a in method['arguments']] == [
                 (a['name'], a['type']) for a in truth.get('arguments', [])]
             assert method['code_kind'] == 'dispatcher' and int(method['target'], 16) == got['dispatcher']
+            if 'invoke' in method:
+                invoke = method['invoke']
+                assert invoke['relation'] in ('branch_only', 'direct_call', 'tail_jump')
+                assert int(invoke['case_pc'], 16) != got['dispatcher']
+                assert {'invoke_meta_method', 'case_branch', 'function_starts'} <= set(invoke['evidence'])
+                if invoke['relation'] == 'direct_call':
+                    assert invoke.get('call_pc') and invoke.get('call_target')
             assert method['body_path'] in readme and method['body_path'] in header
             code = (project / method['body_path']).read_text()
             assert f'Shared {name}::qt_static_metacall' in code
