@@ -1,0 +1,17 @@
+// Desktop IPC v1. Addresses are hex strings, never JavaScript numbers.
+// invoke<TypeHelp[]>('type_help', {name, arch}) returns at most eight exact-name candidates.
+export type TypeHelp = { name: string; language: string; module: string; declaration: string; doc?: string; origin: string; size?: number; alignment?: number; arch?: string }
+export type Slice = { id: string; name: string; size?: number }
+export type Input = { id: string; name: string; path: string; size: number; slices: Slice[] }
+export type Item = { id: string; name: string; address?: string; kind: string; detail?: string; parent?: string; size?: number; accessors?: Item[] }
+export type Page = { items: Item[]; total: number; next?: number; status?: string; warnings?: string[] }
+export type Overview = { name: string; arch: string; format: string; binaryId: string; status: string; counts: Record<string, number>; warnings: string[]; entry?: string }
+export type Content = { title: string; address?: string; text: string; language: string; status: string; warnings: string[]; related: Item[]; fields?: Item[]; source?: string }
+export type Section = 'functions'|'strings'|'classes'|'swift'|'objc'|'qt'|'imports'|'exports'|'segments'
+export type View = 'decompile'|'assembly'|'references'|'callers'|'callees'|'ir'|'bytes'|'declaration'
+export type Request = { id: string; slice?: string; operation: 'prepare'|'list'|'view'|'export'|'cancel'; section?: Section; view?: View; item?: Item; query?: string; offset?: number; limit?: number; method?: string }
+// invoke<Input>('open_input', {path}) path is a dropped native file path or null for the native picker.
+// invoke<Overview | Page | Content | string>('analyze', {request: Request})
+// prepare -> Overview, list -> Page, view -> Content, export -> string (saved folder; native picker), cancel -> string.
+// When slices is empty or a single slice, omit slice. item.id is an opaque reference returned by the host.
+// Errors are rejected with a plain message. No browser shell, arbitrary command or filesystem API.

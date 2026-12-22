@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Zword Studio",
+  "version": "0.2.4",
+  "identifier": "dev.zword.studio",
+  "build": {
+    "beforeDevCommand": "sh src-tauri/stage-engine.sh && npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "sh src-tauri/stage-engine.sh && npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "Zword Studio",
+      "width": 1420,
+      "height": 920,
+      "minWidth": 920,
+      "minHeight": 600,
+      "center": true,
+      "dragDropEnabled": true
+    }],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'",
+      "capabilities": [{"identifier":"main-ui","windows":["main"],"permissions":["core:event:default","core:window:allow-start-dragging","core:window:allow-toggle-maximize"]}]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "externalBin": ["binaries/zword"],
+    "icon": ["icons/icon.png", "icons/icon.icns"],
+    "category": "DeveloperTool",
+    "macOS": {"minimumSystemVersion": "13.0"}
+  }
+}

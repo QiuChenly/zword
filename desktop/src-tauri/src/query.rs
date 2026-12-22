@@ -1,0 +1,583 @@
+//! Map typed, paged UI requests to the public JSON CLI.
+use crate::{
+    engine::{Job, Result, io},
+    state::{Prepared, Request, Target, hex, lock, rows, warnings},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::fmt::Write;
+
+fn entry(row: &Value, kind: &str) -> Value {
+    let address = hex(&row["address"])
+        .or_else(|| hex(&row["type_info"]))
+        .or_else(|| hex(&row["vtable_list"][0]["address"]))
+        .or_else(|| {
+            rows(&row["bindings"])
+                .iter()
+                .find_map(|v| hex(&v["address"]))
+        });
+    let name = row["display_name"]
+        .as_str()
+        .or(row["demangled"].as_str())
+        .or(row["name"].as_str())
+        .or(row["text"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            address
+                .as_deref()
+                .map(|s| format!("sub_{}", s.trim_start_matches("0x")))
+                .unwrap_or_else(|| "未命名".into())
+        });
+    let closure = crate::cpp_view::title(row);
+    let detail = match kind {
+        "class" if closure.is_some() => "局部闭包 · RTTI".to_owned(),
+        "class" => format!("{} 个虚表槽", row["slots"].as_u64().unwrap_or_default()),
+        "segment" => format!(
+            "{}{}{}",
+            if row["readable"] == true { "r" } else { "-" },
+            if row["writable"] == true { "w" } else { "-" },
+            if row["executable"] == true { "x" } else { "-" }
+        ),
+        _ => [
+            "section",
+            "library",
+            "confidence",
+            "encoding",
+            "kind",
+            "via",
+        ]
+        .iter()
+        .find_map(|k| row[k].as_str())
+        .unwrap_or("")
+        .to_owned(),
+    };
+    let id = format!(
+        "{kind}:{}:{}",
+        address.as_deref().unwrap_or("-"),
+        row["index"]
+            .as_u64()
+            .or(row["ordinal"].as_u64())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| name.clone())
+    );
+    json!({"id":id,"address":address,"name":closure.unwrap_or(name),"kind":kind,"detail":detail,"size":row["file_size"].as_u64().or(row["byte_length"].as_u64())})
+}
+
+pub fn list(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Result<Value> {
+    let id = binary.id.as_str();
+    let limit = r.limit.unwrap_or(75).clamp(1, 128);
+    let off = r.offset.to_string();
+    let count = limit.to_string();
+    let mut args = vec![id, "--offset", &off, "--limit", &count];
+    let query;
+    let sweep;
+    let (verb, list_key, kind) = match r.section.as_str() {
+        "swift" | "objc" | "qt" => {
+            if binary.image["format"] != "macho" {
+                return Ok(
+                    json!({"items":[],"total":0,"status":"unsupported","warnings":["该视图仅支持 Mach-O。"]}),
+                );
+            }
+            let project = match target.project(job, binary, r.section == "qt") {
+                Err(e) if e.contains("no matching Swift or Objective-C descriptors") => {
+                    return Ok(json!({"items":[],"total":0,"status":"complete"}));
+                }
+                other => other?,
+            };
+            return Ok(project.list(r, limit));
+        }
+        "segments" => {
+            let query = r.query.to_lowercase();
+            let items: Vec<_> = rows(&binary.image["segments"])
+                .iter()
+                .filter(|row| {
+                    row["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&query)
+                })
+                .collect();
+            let total = items.len();
+            let page: Vec<_> = items
+                .into_iter()
+                .skip(r.offset)
+                .take(limit)
+                .map(|row| entry(row, "segment"))
+                .collect();
+            let end = r.offset + page.len();
+            return Ok(json!({"items":page,"total":total,"next":(end<total).then_some(end)}));
+        }
+        "functions" => {
+            // A sweep inventory includes unnamed functions. Build its candidate
+            // table once per slice, without launching a whole-image decompile.
+            let mut slot = lock(&target.functions);
+            if slot.is_none() {
+                let data = job.invoke("sweep-prepare", &[id])?;
+                *slot = Some(
+                    data["sweep_id"]
+                        .as_str()
+                        .ok_or("函数清单尚不可用。")?
+                        .to_owned(),
+                );
+            }
+            sweep = slot.as_ref().unwrap().clone();
+            args.extend(["--sweep-id", &sweep]);
+            if !r.query.is_empty() {
+                query = if r.query.starts_with("0x")
+                    && let Some(addr) = hex(&Value::String(r.query.clone()))
+                {
+                    format!("--address={addr}")
+                } else {
+                    args.push("--ignore-case");
+                    format!("--name-contains={}", r.query)
+                };
+                args.push(&query);
+            }
+            ("functions", "functions", "function")
+        }
+        "strings" | "imports" | "exports" | "classes" => {
+            if !r.query.is_empty() {
+                query = format!("--query={}", r.query);
+                args.push(&query);
+                if r.section != "classes" {
+                    args.push("--ignore-case");
+                }
+            }
+            match r.section.as_str() {
+                "classes" => {
+                    args.extend(["--detail", "full", "--budget-ms", "180000"]);
+                    ("classes", "classes", "class")
+                }
+                "strings" => ("strings", "strings", "string"),
+                _ => {
+                    args.extend(["--view", &r.section]);
+                    (
+                        "symbols",
+                        "symbols",
+                        if r.section == "imports" {
+                            "import"
+                        } else {
+                            "export"
+                        },
+                    )
+                }
+            }
+        }
+        _ => return Err("未知的列表类型".into()),
+    };
+    let data = job.invoke(verb, &args)?;
+    let items: Vec<_> = rows(&data[list_key])
+        .iter()
+        .map(|v| entry(v, kind))
+        .collect();
+    let mut notes = warnings(&data);
+    if items.is_empty()
+        && let Some(note) = data["note"].as_str().or(data["message"].as_str())
+    {
+        notes.push(note.to_owned());
+    }
+    Ok(
+        json!({"items":items,"total":data["total"].as_u64().unwrap_or(items.len() as u64),"next":data["next_offset"],"warnings":notes,"status":data["status"]}),
+    )
+}
+
+fn cpp(job: &Job, id: &str, r: &Request) -> Result<Value> {
+    let name = r.item["name"]
+        .as_str()
+        .filter(|n| n.len() <= 4096 && !n.contains('\0'))
+        .ok_or("缺少类名称")?;
+    let subject = hex(&r.item["address"]).unwrap_or_else(|| name.to_string());
+    let result = job.invoke(
+        "class",
+        &[
+            id,
+            "--slot-limit",
+            "256",
+            "--budget-ms",
+            "180000",
+            "--",
+            &subject,
+        ],
+    )?;
+    let class = &result["class"];
+    let label = class["name"].as_str().ok_or_else(|| {
+        result["message"]
+            .as_str()
+            .unwrap_or("未找到 C++ 类")
+            .to_owned()
+    })?;
+    if let Some(view) = crate::cpp_view::evidence(class, &r.item["address"]) {
+        return Ok(view);
+    }
+    let bases = rows(&class["bases"])
+        .iter()
+        .filter(|b| b["direct"] != false)
+        .filter_map(|b| b["name"].as_str())
+        .collect::<Vec<_>>();
+    let mut text = format!("class {label}");
+    if !bases.is_empty() {
+        text.push_str(" : ");
+        text.push_str(&bases.join(", "));
+    }
+    text.push_str(" {\n");
+    let mut related = Vec::new();
+    let mut notes = warnings(&result);
+    for table in rows(&class["vtables"]) {
+        let _ = writeln!(
+            text,
+            "    // vtable {} · offset {}",
+            table["address"].as_str().unwrap_or("?"),
+            table["offset"]
+        );
+        for slot in rows(&table["slots"]) {
+            let Some(address) = hex(&slot["target"]) else {
+                continue;
+            };
+            let sym = slot["name"].as_str().unwrap_or("unknown");
+            let _ = writeln!(
+                text,
+                "    virtual {sym}(...);  // {address} · slot {}",
+                slot["index"]
+            );
+            related.push(json!({"id":format!("slot:{address}:{sym}"),"name":sym,"kind":"slot","address":address,"parent":label,"detail":slot["name_source"]}));
+        }
+        if table["next_slot_offset"].is_number() {
+            notes.push("虚表较大，本视图仅展示前 256 个槽位。".into());
+        }
+    }
+    for kind in ["constructors", "destructors", "methods"] {
+        for method in rows(&class[kind]) {
+            let item = entry(method, "method");
+            let _ = writeln!(
+                text,
+                "    {}(...);  // {}",
+                item["name"].as_str().unwrap_or("?"),
+                item["address"].as_str().unwrap_or("?")
+            );
+            related.push(item);
+        }
+    }
+    text.push_str("};\n");
+    notes.push("虚表边界和无符号方法名为推断结果。".into());
+    Ok(
+        json!({"title":label,"text":text,"address":r.item["address"],"status":result["status"],"language":"cpp","related":related,"warnings":notes}),
+    )
+}
+
+fn decode(data: &Value) -> Result<Vec<u8>> {
+    STANDARD
+        .decode(data["data_base64"].as_str().ok_or("没有可读字节。")?)
+        .map_err(io)
+}
+
+fn ir(job: &Job, id: &str, pc: &str, data: &Value) -> Result<(String, bool)> {
+    let artifact = data["decompilation"]["artifact_id"]
+        .as_str()
+        .ok_or("没有可用的中间表示。")?;
+    let mut bytes = Vec::new();
+    for _ in 0..8 {
+        let part = job.invoke(
+            "read-semantic-document",
+            &[
+                id,
+                pc,
+                artifact,
+                "ir",
+                "--limit",
+                "65536",
+                "--offset",
+                &bytes.len().to_string(),
+            ],
+        )?;
+        bytes.extend(decode(&part)?);
+        if part["document_bytes"].as_u64() == Some(bytes.len() as u64) {
+            let doc: Value = serde_json::from_slice(&bytes).map_err(io)?;
+            let mut output = String::new();
+            for block in rows(&doc["blocks"]) {
+                let _ = writeln!(output, "block {}", hex(&block["start"]).unwrap_or_default());
+                for i in rows(&block["instructions"]) {
+                    let _ = writeln!(
+                        output,
+                        "  {}  {}",
+                        hex(&i["address"]).unwrap_or_default(),
+                        i["effects"]
+                    );
+                }
+            }
+            if output.is_empty() {
+                output = serde_json::to_string_pretty(&doc).map_err(io)?;
+            }
+            return Ok((output, false));
+        }
+    }
+    Ok((String::from_utf8_lossy(&bytes).to_string(), true))
+}
+
+fn bytes(data: &Value, pc: &str) -> Result<String> {
+    let base = u64::from_str_radix(&pc[2..], 16).map_err(io)?;
+    let mut output = String::new();
+    for (i, line) in decode(data)?.chunks(16).enumerate() {
+        let Some(addr) = base.checked_add((16 * i) as u64) else {
+            break;
+        };
+        let raw = line
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ascii: String = line
+            .iter()
+            .map(|b| {
+                if b.is_ascii_graphic() || *b == 32 {
+                    *b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        let _ = writeln!(output, "{addr:#018x}  {raw:47}  {ascii}");
+    }
+    Ok(output)
+}
+
+pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Result<Value> {
+    let id = binary.id.as_str();
+    let name = r.item["name"].as_str().unwrap_or("");
+    if r.view == "declaration" {
+        if r.section == "classes" || r.item["kind"] == "class" {
+            return cpp(job, id, r);
+        }
+        return target
+            .project(job, binary, r.section == "qt" || r.item["kind"] == "qt")?
+            .declaration(target, r.item["id"].as_str().ok_or("没有指定类型")?);
+    }
+    let pc = hex(&r.item["address"]).ok_or("该记录没有可定位的虚拟地址。")?;
+    let mut related = Vec::new();
+    let mut source = None;
+    let (mut next, mut total) = (None, None);
+    let mut fields = Vec::new();
+    let mut notes = Vec::new();
+    let mut status = "complete".to_owned();
+    let mut text = String::new();
+    let mut language = "text";
+    match r.view.as_str() {
+        "decompile" | "ir" => {
+            let data = job.invoke(
+                "decompile",
+                &[
+                    id,
+                    &pc,
+                    "--detail",
+                    "full",
+                    "--budget-ms",
+                    "180000",
+                    "--max-bytes",
+                    "65536",
+                ],
+            )?;
+            status = data["analysis_status"]
+                .as_str()
+                .or(data["status"].as_str())
+                .unwrap_or("partial")
+                .into();
+            notes.extend(warnings(&data));
+            if r.view == "ir" {
+                let (output, cut) = ir(job, id, data["address"].as_str().unwrap_or(&pc), &data)?;
+                text = output;
+                language = "ir";
+                if cut {
+                    status = "partial".into();
+                    notes.push("IR 仅显示前 512 KiB。".into());
+                }
+            } else {
+                text = data["pseudocode"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        data["message"]
+                            .as_str()
+                            .unwrap_or("未恢复出伪代码。请选择函数入口。")
+                            .to_owned()
+                    })?
+                    .to_owned();
+                language = "c";
+                if let Some(import) = data["import_view"]["text"].as_str() {
+                    source = Some(import.to_owned());
+                    notes.push(
+                        "这是外部导入跳板。显示的是导入声明，函数实现在提供它的库中。".into(),
+                    );
+                }
+                let method = &data["method_view"];
+                if let Some(rendered) = method["text"].as_str() {
+                    if let (Some(owner), Some(entry)) =
+                        (hex(&method["owner_address"]), hex(&method["entry"]))
+                    {
+                        if !r.item["id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("method:objc:"))
+                        {
+                            related.push(json!({"id":format!("objc-owner:{owner}"),"kind":"objc","address":owner,"name":method["display_owner"],"detail":"所属 Objective-C 类型"}));
+                        }
+                        let access = &method["field_access"];
+                        if let (Some(field), Some(site)) =
+                            (access["field"].as_str(), hex(&access["instruction"]))
+                        {
+                            let mut known = lock(&target.accesses);
+                            if known.len() < 8192 {
+                                known.insert((owner, entry), access.clone());
+                            }
+                            let op = if access["operation"] == "write" {
+                                "写入"
+                            } else {
+                                "读取"
+                            };
+                            related.push(json!({"id":format!("instruction:{site}"),"kind":"instruction","address":site,"name":format!("{op} {field}"),"detail":format!("查看汇编 · {site}")}));
+                            let offset = access["offset"].as_u64().unwrap_or_default();
+                            fields.push(json!({"id":format!("access:{site}"),"kind":"field","name":field,"detail":format!("{op} +{offset:#x} @ {site}"),"size":access["size"]}));
+                        }
+                    }
+                    if matches!(
+                        method["kind"].as_str(),
+                        Some("objc_super_send" | "objc_field_access")
+                    ) {
+                        source = Some(rendered.to_owned());
+                        for (site, label) in [
+                            (&method["call_site"], "桥接调用"),
+                            (&method["evidence"]["type_query"], "动态类型查询"),
+                            (&method["evidence"]["send"], "父类消息发送"),
+                        ] {
+                            if let Some(addr) = hex(site) {
+                                related.push(json!({"id":format!("instruction:{addr}"),"kind":"instruction","address":addr,"name":label,"detail":format!("查看汇编 · {addr}")}));
+                            }
+                        }
+                        for (target, label) in [
+                            ("entry", "Objective-C 方法入口"),
+                            ("implementation", "Swift 实现"),
+                        ] {
+                            if let Some(addr) = hex(&method[target])
+                                && addr != pc
+                            {
+                                related.push(json!({"kind":"function","id":addr,"address":addr,"name":method["name"],"detail":label}));
+                            }
+                        }
+                    } else {
+                        // Preserve all native operations when there is a signature only.
+                        text = format!("{rendered}\n{text}");
+                    }
+                }
+                if data["complete_text"] == false {
+                    notes.push("伪代码已截断。".into());
+                    status = "partial".into();
+                }
+                if let Some(key) = r.item["id"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("method:"))
+                    .and_then(|s| s.rsplit_once(':').map(|p| p.0))
+                {
+                    let project = target.project(job, binary, key.starts_with("qt:"))?;
+                    if source.is_none()
+                        && (!key.starts_with("objc:") || method["swift_class"] != false)
+                    {
+                        match project.method_source(job, binary, &pc, &r.item) {
+                            Ok(s) => source = s,
+                            Err(e) => {
+                                job.check()?;
+                                notes.push(e);
+                            }
+                        }
+                    }
+                    if let Ok(declaration) = project.declaration(target, key) {
+                        fields = rows(&declaration["fields"]).to_vec();
+                        if let Some((group, _)) = key.split_once(':') {
+                            related.push(json!({"id":key,"kind":group,"name":declaration["title"],"address":declaration["address"],"detail":"返回所属类型"}));
+                        }
+                    }
+                }
+            }
+        }
+        "assembly" => {
+            let data = job.invoke("instructions-at", &[id, &pc, "--count", "64"])?;
+            language = "asm";
+            for instruction in rows(&data["instructions"]) {
+                let _ = writeln!(
+                    text,
+                    "{:<18} {:<28} {}",
+                    instruction["address"].as_str().unwrap_or(""),
+                    instruction["bytes"].as_str().unwrap_or(""),
+                    instruction["instruction"].as_str().unwrap_or("")
+                );
+            }
+            status = data["status"].as_str().unwrap_or("partial").into();
+            notes.extend(warnings(&data));
+            if let Some(next) = hex(&data["next_address"]) {
+                related.push(
+                    json!({"name":"下一段指令","address":next,"kind":"instruction","id":next}),
+                );
+            }
+            notes.push("从所选地址顺序解码，可能跨越函数边界。".into());
+        }
+        "bytes" if r.item["kind"] == "segment" && r.item["size"] == 0 => {
+            text = "此段没有文件映射的字节。".into();
+            status = "unsupported".into();
+        }
+        "bytes" => {
+            let data = job.invoke(
+                "read-native-bytes",
+                &[id, &pc, "--length", "512", "--allow-short"],
+            )?;
+            text = bytes(&data, &pc)?;
+            language = "hex";
+        }
+        "references" | "callers" | "callees" => {
+            let (verb, key) = match r.view.as_str() {
+                "callers" => ("callers", "callers"),
+                "callees" => ("callees", "callees"),
+                _ => ("xrefs", "references"),
+            };
+            let result = job.invoke(
+                verb,
+                &[
+                    id,
+                    &pc,
+                    "--limit",
+                    &r.limit.unwrap_or(128).clamp(1, 128).to_string(),
+                    "--offset",
+                    &r.offset.to_string(),
+                    "--budget-ms",
+                    "180000",
+                ],
+            )?;
+            status = result["status"].as_str().unwrap_or("partial").into();
+            notes.extend(warnings(&result));
+            for row in rows(&result[key]) {
+                let owner = if row["function"].is_object() {
+                    &row["function"]
+                } else {
+                    row
+                };
+                let Some(addr) = hex(&owner["address"]).or_else(|| hex(&row["source"])) else {
+                    continue;
+                };
+                let name = owner["name"].as_str().unwrap_or(&addr);
+                let via = row["kind"]
+                    .as_str()
+                    .or(row["via"].as_str())
+                    .unwrap_or("ref");
+                let site = hex(&row["source"])
+                    .or_else(|| hex(&row["call_sites"][0]))
+                    .unwrap_or_default();
+                let _ = writeln!(text, "{addr:<18} {via:<12} {name}  {site}");
+                related.push(json!({"id":format!("{addr}:{site}"),"name":name,"address":addr,"kind":"function","detail":format!("{via} {site}")}));
+            }
+            if related.is_empty() {
+                text = "未发现静态关联。".into();
+            }
+            next = result["next_offset"].as_u64();
+            total = result["total"].as_u64();
+        }
+        _ => return Err("未知的代码视图。".into()),
+    }
+    Ok(
+        json!({"title":name,"address":pc,"text":text,"language":language,"status":status,"warnings":notes,"related":related,"fields":fields,"source":source,"next":next,"total":total}),
+    )
+}

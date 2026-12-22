@@ -1,0 +1,341 @@
+use super::*;
+use serde_json::json;
+use tauri::test::{
+    INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets,
+};
+
+fn ipc(
+    webview: &tauri::WebviewWindow<MockRuntime>,
+    cmd: &str,
+    body: Value,
+) -> std::result::Result<Value, Value> {
+    get_ipc_response(
+        webview,
+        tauri::webview::InvokeRequest {
+            cmd: cmd.to_owned(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .map(|v| v.deserialize::<Value>().unwrap())
+}
+
+#[test]
+fn addresses_are_lossless() {
+    assert_eq!(
+        state::hex(&json!(u64::MAX)),
+        Some("0xffffffffffffffff".to_owned())
+    );
+    for invalid in [
+        "--help",
+        "0x1; echo bad",
+        "../path",
+        "-1",
+        "0x10000000000000000",
+    ] {
+        assert!(state::hex(&json!(invalid)).is_none());
+    }
+}
+
+#[test]
+fn app_bundle_is_confined() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("Demo.app");
+    let mac = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&mac).unwrap();
+    let info = app.join("Contents/Info.plist");
+    std::fs::write(mac.join("Demo"), b"fixture").unwrap();
+    for name in ["Demo", "../Demo", "/bin/sh"] {
+        plist::to_file_xml(&info, &json!({"CFBundleExecutable":name})).unwrap();
+        assert_eq!(engine::resolve_input(&app).is_ok(), name == "Demo");
+    }
+}
+
+// Uses the production invoke handlers on Tauri's mock runtime. There are no
+// fake metadata records or subprocesses. Only the window system is mocked.
+#[test]
+#[ignore = "requires ZWORD_TEST_ENGINE and ZWORD_TEST_INPUT (a dual-arch TrailBook Mixed image)"]
+fn real_ipc() {
+    let scratch = tempfile::tempdir().unwrap();
+    let bin = std::env::var_os("ZWORD_TEST_ENGINE")
+        .map(PathBuf::from)
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let file = std::env::var_os("ZWORD_TEST_INPUT")
+        .map(PathBuf::from)
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let host = Arc::new(Host::new(
+        Engine::new(bin, scratch.path().join("engine")).unwrap(),
+    ));
+    let app = mock_builder()
+        .manage(host.clone())
+        .invoke_handler(tauri::generate_handler![open_input, analyze, type_help])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    assert!(ipc(&window, "open_input", json!({"path":file})).is_err());
+    assert!(
+        ipc(
+            &window,
+            "type_help",
+            json!({"name":"Swift.String","arch":"x86_64"})
+        )
+        .unwrap()
+        .is_array()
+    );
+    host.allow(file.clone());
+    let opened = ipc(&window, "open_input", json!({"path":file})).unwrap();
+    let id = &opened["id"];
+    let slices = state::rows(&opened["slices"]);
+    assert_eq!(slices.len(), 2);
+    let mut ids = Vec::new();
+    for slice in slices {
+        let call = |mut q: Value| {
+            q["id"] = id.clone();
+            q["slice"] = slice["id"].clone();
+            let resp = ipc(&window, "analyze", json!({"request":q}));
+            resp.unwrap_or_else(|e| panic!("{q}: {e}"))
+        };
+        let overview = call(json!({"operation":"prepare"}));
+        assert_eq!(overview["arch"], slice["name"]);
+        ids.push(overview["binaryId"].clone());
+        let list = |section: &str, query: &str, offset: usize| {
+            call(
+                json!({"operation":"list","section":section,"query":query,"offset":offset,"limit":2}),
+            )
+        };
+        for section in [
+            "strings",
+            "functions",
+            "segments",
+            "swift",
+            "objc",
+            "imports",
+        ] {
+            let first = list(section, "", 0);
+            let second = list(section, "", 2);
+            assert_eq!(first["next"], 2, "{section}: {first}");
+            assert_ne!(
+                first["items"][0]["id"], second["items"][0]["id"],
+                "{section}"
+            );
+            assert_eq!(first["total"], second["total"]);
+        }
+        let p = list("objc", "Presenter", 0);
+        let c = call(
+            json!({"operation":"view","section":"objc","view":"declaration","item":p["items"][0]}),
+        );
+        assert!(
+            c["text"].as_str().unwrap().contains("Swift.String caption"),
+            "{c}"
+        );
+        let method = state::rows(&c["related"])
+            .iter()
+            .find(|m| m["name"] == "decorate:")
+            .unwrap();
+        for v in [
+            "assembly",
+            "bytes",
+            "decompile",
+            "ir",
+            "callers",
+            "callees",
+            "references",
+        ] {
+            let content =
+                call(json!({"operation":"view","section":"functions","view":v,"item":method}));
+            assert!(!content["text"].as_str().unwrap().is_empty());
+            if v == "decompile" {
+                assert!(
+                    content["source"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("self.caption + arg1")),
+                    "{content}"
+                );
+                assert_eq!(state::rows(&content["fields"]).len(), 2);
+            }
+            if v == "callees" {
+                assert!(!state::rows(&content["related"]).is_empty());
+                let first = call(
+                    json!({"operation":"view","section":"functions","view":v,"item":method,"limit":1}),
+                );
+                let second = call(
+                    json!({"operation":"view","section":"functions","view":v,"item":method,"limit":1,"offset":1}),
+                );
+                assert_eq!(first["next"], 1);
+                assert_eq!(first["total"], second["total"]);
+                assert_ne!(first["related"][0]["id"], second["related"][0]["id"]);
+            }
+        }
+        assert_eq!(call(json!({"operation":"cancel"})), "cancelled");
+        assert_eq!(
+            call(json!({"operation":"prepare"}))["binaryId"],
+            overview["binaryId"]
+        );
+        println!(
+            "{} functions {}, typed ivars {}, all IPC views OK",
+            slice["name"],
+            overview["counts"]["functions"],
+            state::rows(&c["fields"]).len()
+        );
+    }
+    assert_ne!(ids[0], ids[1]);
+    if let Some(path) = std::env::var_os("ZWORD_TEST_ACCESSORS").map(PathBuf::from) {
+        host.allow(path.clone());
+        let input = ipc(&window, "open_input", json!({"path":path})).unwrap();
+        assert_eq!(state::rows(&input["slices"]).len(), 2);
+        for slice in state::rows(&input["slices"]) {
+            let call = |mut req: Value| {
+                req["id"] = input["id"].clone();
+                req["slice"] = slice["id"].clone();
+                ipc(&window, "analyze", json!({"request":req})).unwrap()
+            };
+            call(json!({"operation":"prepare"}));
+            let list = call(json!({"operation":"list","section":"objc","query":"Shelf"}));
+            let inspect = |item: &Value| {
+                call(json!({"operation":"view","section":"objc","view":"declaration","item":item}))
+            };
+            let decl = inspect(&list["items"][0]);
+            let links = |view: &Value, name: &str| {
+                state::rows(&view["fields"])
+                    .iter()
+                    .find(|f| f["name"] == name)
+                    .unwrap()["accessors"]
+                    .clone()
+            };
+            let title = links(&decl, "_label");
+            assert_eq!(state::rows(&title).len(), 2);
+            assert!(state::rows(&links(&decl, "_contents")).is_empty());
+            let getter = state::rows(&title)
+                .iter()
+                .find(|m| m["name"] == "caption")
+                .unwrap();
+            let code = call(
+                json!({"operation":"view","section":"functions","view":"decompile","item":getter}),
+            );
+            assert!(
+                code["source"]
+                    .as_str()
+                    .unwrap()
+                    .contains("return self->_label;"),
+                "{code}"
+            );
+            let evidence = state::rows(&code["related"])
+                .iter()
+                .find(|m| m["kind"] == "instruction")
+                .unwrap();
+            let asm = call(
+                json!({"operation":"view","section":"functions","view":"assembly","item":evidence}),
+            );
+            assert_eq!(asm["address"], evidence["address"]);
+            assert!(
+                asm["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(evidence["address"].as_str().unwrap())
+            );
+            let items = state::rows(&decl["related"])
+                .iter()
+                .find(|m| m["name"] == "items")
+                .unwrap();
+            let direct = call(
+                json!({"operation":"view","section":"functions","view":"decompile","item":{"kind":"function","address":items["address"],"id":items["address"]}}),
+            );
+            let owner = state::rows(&direct["related"])
+                .iter()
+                .find(|m| m["kind"] == "objc")
+                .unwrap();
+            let back = inspect(owner);
+            let readers = links(&back, "_contents");
+            assert_eq!(readers[0]["address"], items["address"]);
+            assert_eq!(readers[0]["id"], items["id"]);
+            println!(
+                "{} declaration → explicit accessor and observed read → owner OK",
+                slice["name"]
+            );
+        }
+    }
+    for (key, section) in [("ZWORD_TEST_CPP", "classes"), ("ZWORD_TEST_QT", "qt")] {
+        let Some(path) = std::env::var_os(key).map(PathBuf::from) else {
+            continue;
+        };
+        host.allow(path.clone());
+        let file = ipc(&window, "open_input", json!({"path":path})).unwrap();
+        let list = ipc(
+            &window,
+            "analyze",
+            json!({"request":{"id":file["id"],"operation":"list","section":section}}),
+        )
+        .unwrap();
+        assert!(list["total"].as_u64().unwrap() > 0, "{section}: {list}");
+        let mut methods = 0;
+        for item in state::rows(&list["items"]) {
+            let content=ipc(&window,"analyze",json!({"request":{"id":file["id"],"section":section,"operation":"view","view":"declaration","item":item}})).unwrap();
+            methods += state::rows(&content["related"]).len();
+        }
+        assert!(methods > 0);
+        println!(
+            "{section}: {} classes with {methods} method links",
+            list["total"]
+        );
+    }
+    if let Some(path) = std::env::var_os("ZWORD_TEST_LARGE").map(PathBuf::from) {
+        host.allow(path.clone());
+        let opened = ipc(&window, "open_input", json!({"path":path})).unwrap();
+        let id = &opened["id"];
+        let started = std::time::Instant::now();
+        let request = json!({"request":{"id":id,"operation":"prepare"}});
+        let cancel = std::thread::scope(|scope| {
+            let work = scope.spawn(|| ipc(&window, "analyze", request.clone()));
+            let input = host.session(id.as_str().unwrap()).unwrap();
+            let target = input.select(None).unwrap().1;
+            while target.prepared.try_lock().is_ok()
+                && !work.is_finished()
+                && started.elapsed().as_secs() < 5
+            {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                ipc(
+                    &window,
+                    "analyze",
+                    json!({"request":{"id":id,"operation":"cancel"}})
+                )
+                .unwrap(),
+                "cancelled"
+            );
+            work.join().unwrap()
+        });
+        assert_eq!(cancel, Err(json!("cancelled")));
+        let overview = ipc(&window, "analyze", request).unwrap();
+        assert!(overview["counts"]["functions"].as_u64().unwrap() >= 9000);
+        for (section, query, offset) in [
+            ("functions", "panel_", 8925),
+            ("strings", "Panel heading", 27925),
+        ] {
+            let page=ipc(&window,"analyze",json!({"request":{"id":id,"operation":"list","section":section,"limit":75,"query":query,"offset":offset}})).unwrap();
+            assert_eq!(
+                state::rows(&page["items"]).len(),
+                75,
+                "{} {}",
+                section,
+                page["total"]
+            );
+            assert!(page["next"].is_null());
+            println!(
+                "{section}: total {} at offset {offset} finished in {:?}",
+                page["total"],
+                started.elapsed()
+            );
+        }
+    }
+}

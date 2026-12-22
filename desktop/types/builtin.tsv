@@ -1,0 +1,16 @@
+guard	Swift	语法	guard condition else { return }	前置条件不满足时退出当前作用域。成功绑定的变量可在后续代码中使用。
+if	Swift / C++	语法	if condition { … }	条件成立时执行分支。条件选择也可能由编译器转为条件移动。
+else	Swift / C++	语法	if condition { … } else { … }	条件为假时进入此分支。
+return	Swift / C++	语法	return expression	结束当前函数并返回结果。ABI 可能通过多个寄存器或隐藏指针传值。
+func	Swift	语法	func name(_ value: Type) -> Result	声明函数。下划线省略外部参数标签，箭头后为返回类型。
+var	Swift	语法	var name: Type	声明可变绑定。反射记录可区分存储属性与常量。
+let	Swift	语法	let name: Type	不可重新赋值的绑定。引用指向的对象仍可能可变。
+self	Swift / Objective-C	语法	self.member	实例方法的接收者。字段关联应同时匹配类、偏移及访问宽度。
+weak	Swift	引用管理	weak var delegate: T?	弱引用不延长对象生命周期，目标释放后引用会置空。
+async	Swift	并发	func operation() async -> Value	函数允许暂停与恢复。恢复点不一定是独立的源方法。
+throws	Swift	错误处理	func operation() throws -> Value	调用可能抛出错误，调用方需处理或继续向上传递。
+actor	Swift	并发	actor Name { … }	隔离可变状态。跨隔离域访问通常需要 await。
+virtual	C++	语法	virtual Result method(Args…)	运行时按实际对象类型分派。同一虚表槽可能指向调整 this 指针的转发函数。
+this	C++	语法	this->member	非静态成员函数的对象指针。多重继承时可能指向基类子对象。
+nullptr	C++	语法	std::nullptr_t	空指针字面量，可转换为指针和成员指针。
+static_cast	C++	语法	static_cast<Type>(expression)	编译期显式转换。基类与派生类之间转换有时需要调整地址。

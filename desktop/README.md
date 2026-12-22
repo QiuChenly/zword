@@ -1,0 +1,63 @@
+# Zword Studio
+
+Zword Studio 使用 Tauri 2、Rust、React 和 TypeScript。macOS 宿主将选定的 Mach-O 文件或 `.app` 主程序作为数据交给随包的 Zword CLI。旧的 `gui/`、独立 CLI 和 MCP 可以继续使用。
+
+## 本机运行
+
+在仓库根目录执行。需要 macOS 13 或更新版本、Xcode、仓库指定的 Rust 工具链、Node 22.12+ 和 npm。首次安装依赖需要访问软件源。
+
+```sh
+sh scripts/build-studio.sh
+open 'target/release/Zword Studio.app'
+```
+
+脚本分别使用 `~/Library/Caches/zword/build/engine` 和 `~/Library/Caches/zword/build/desktop`，可通过 `CARGO_TARGET_DIR` 和 `ZWORD_DESKTOP_TARGET` 指定已有的不同目录。打包脚本只安装桌面应用，保留旧包，检查内置 CLI 版本并做本机 ad-hoc 签名。分发给其他用户还需要 Developer ID 和公证。已有可信的同架构 CLI 时可执行 `ZWORD_ENGINE="$PWD/target/release/zword" sh scripts/build-studio.sh --package-only`。
+
+开发模式在仓库根目录启动，前端监听本地 1420 端口。使用浏览器打开 Vite 地址只能看到界面，原生命令依赖 Tauri 宿主。
+
+```sh
+cargo build --release --locked --bin zword
+export ZWORD_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/zword"
+export CARGO_TARGET_DIR="$HOME/Library/Caches/zword/build/desktop"
+npm --prefix desktop ci
+(cd desktop && npm exec -- tauri dev)
+```
+
+## 从一个方法开始
+
+1. 将文件拖入窗口或通过系统对话框打开。Universal 文件先选切片。准备阶段显示当前步骤和已用时间。取消后可以重试。
+2. 在 Objective-C 或 Swift 页选择类型。检查器中点字段名查找文本，点字段下的访问器跳转方法。显式属性存储来自声明，读写链接来自已分析的方法。后者按当前切片逐步积累，最多缓存 8,192 个方法，首次打开类时不会扫描全部实现。
+3. 在方法里可以切换近源码和原生伪代码。检查器的指令链接打开对应汇编。通过所属类型返回声明。Qt 的多个方法可能共用一个分发器，类视图会显示证据来源。
+4. 用 `⌘K` 查找函数或地址，`⇧⌘F` 聚焦列表搜索，`⌘F` 搜当前代码，`⌘J` 并排查看指令，`⌘D` 切换书签。`⌘[` 和 `⌘]` 沿历史导航。选中类型按 `F1` 或 `⇧⌘K` 查询文档。悬停只显示有内容的条目。
+5. 导出时选择 Swift / Objective-C 或 Qt 工程和保存位置。打开生成的 `README.md` 导航，`index.json` 中保留原始符号、地址、方法状态和推断证据。项目仅供阅读，无法保证重编译。
+
+## 可选资料包
+
+无资料包时使用 `types/minimal.h` 和 `types/builtin.tsv` 中标有来源的编译器基本类型与语法说明。需要官方资料时可按需运行以下命令。
+
+```sh
+python3 -I scripts/studio-assets.py
+python3 -I scripts/studio-assets.py --qt "$QT_SDK" --measure
+python3 -I scripts/studio-assets.py --no-sdk --fetch-qt qtbase,qtdeclarative
+python3 -I scripts/studio-assets.py --rebuild --measure
+```
+
+第一次复制当前 Apple SDK 接口。`--qt` 接受有 `modules/*.json` 的 Qt 安装前缀。`--fetch-qt` 读取 Qt 6.8.1 macOS 仓库，校验归档后仅提取接口相关文件，`all` 表示尝试仓库中所有受支持的模块，实际覆盖以清单为准。`--rebuild` 从已有副本离线重建。`--measure` 另需本机 Xcode、当前 SDK 副本和可信的库头文件，读取编译器生成的布局常量。
+
+默认数据目录为 `~/Library/Application Support/dev.zword.studio/`。原始接口分别在 `Assets/SDKs/Apple/<版本>.sdk/` 和 `Assets/Libraries/Qt/<版本>/macos/`，下载内容在 `Downloads/`，生成的查询分片在 `TypePacks/`。读取 `TypePacks/current` 指定目录的 `manifest.json` 可查看文件、模块与测量数量。解析器提取支持的声明和注释，尚未处理所有宏及条件编译。具体实例的测量结果只适用于该资料包和架构。缺少目标版本和 ABI 证据时只展示候选。
+
+## 验证
+
+```sh
+npm --prefix desktop run build
+CHROME_PATH='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm --prefix desktop test
+ZWORD_TEST_ENGINE="$ZWORD_ENGINE" sh desktop/src-tauri/check-ipc.sh
+python3 -I -B -m unittest discover -s tests/fixtures/studio_assets
+mkdir -p "$HOME/Library/Caches/zword"
+python3 -I scripts/verify-studio-fixtures.py --engine "$ZWORD_ENGINE" --qt "$QT_SDK" \
+  --rounds 2 --output "$HOME/Library/Caches/zword/verify-$(date +%s)"
+```
+
+浏览器测试使用模拟 IPC。`check-ipc.sh` 使用 Tauri 模拟窗口、实际命令处理器和真实 CLI，另可设置 `ZWORD_TEST_ASSETS=1` 检查 Apple 和 QtCore 实测资料，或设置 `ZWORD_TEST_CPP` 和 `ZWORD_TEST_QT` 指定自建薄切片。详见[宿主测试说明](src-tauri/README.md)。原生文件对话框和 Finder 拖入仍需独立走查。
+
+综合回归只为仓库内受控样本构建行为对照。结果在新目录的 `summary.json`。省略 `--qt` 时标记为部分验证。字段一致、方法片段、可读表达式和宿主重编行为分开计数，范围见[验收清单](../docs/product-goals.md)和[语义分析说明](../docs/semantic-reconstruction.md)。
