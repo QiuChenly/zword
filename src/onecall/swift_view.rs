@@ -139,7 +139,11 @@ fn access<'a>(
 }
 
 fn hex_offset(name: &str, prefix: &str) -> Option<u64> {
-    u64::from_str_radix(name.strip_prefix(prefix)?, 16).ok()
+    let digits = name.strip_prefix(prefix)?;
+    if !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
 }
 
 // The native listing omits the implicit mutating receiver. Require a single
@@ -163,15 +167,34 @@ fn string_temporary(low: &str, high: &str) -> Option<()> {
 const FROM_OBJC: &str = "static_extension_in_Foundation_Swift_String__unconditionallyBridgeFromObjectiveC_Swift_Optional___C_NSString_Swift_String";
 const TO_OBJC: &str = "_extension_in_Foundation_Swift_String__bridgeToObjectiveC___C_NSString";
 
+// The printer can place frame declarations and an ivar-offset extern before
+// the first value definition. Consume only complete, uninitialized declarations.
+fn frame_declaration(line: &str) -> bool {
+    let Some(text) = line.strip_suffix(';') else {
+        return false;
+    };
+    if let Some(global) = text.strip_prefix("extern uint64_t ") {
+        return hex_offset(global, "g_").is_some();
+    }
+    if let Some(locals) = text.strip_prefix("uint64_t ") {
+        return locals
+            .split(", ")
+            .all(|s| hex_offset(s, "local_").is_some());
+    }
+    if let Some((ty, local)) = text.strip_prefix("struct ").and_then(|s| s.split_once(' ')) {
+        return ty.starts_with("s_") && identifier(ty) && hex_offset(local, "var_").is_some();
+    }
+    false
+}
+
 fn bridge_append(lines: &[&str], address: &str, field: &str, intel: bool) -> Option<String> {
     let [body @ .., "}"] = lines else { return None };
     let code = body
         .iter()
+        .skip_while(|s| frame_declaration(s))
         .map(|s| statement(s))
         .collect::<Option<Vec<_>>>()?;
-    let ops = code
-        .split_at(code.iter().position(|s| binding(s).is_some())?)
-        .1;
+    let ops = code.as_slice();
     // Match whole statements, including ARC calls. No unaccounted writes,
     // conditional calls, aliases spanning append or trailing statements.
     let [
@@ -455,6 +478,30 @@ mod tests {
             ] {
                 let changed = body.replace(before, after);
                 assert!(fold(&changed, intel).is_none(), "{changed}");
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_rejects_effects_hidden_before_the_first_binding() {
+        for intel in [false, true] {
+            let body = listing(intel);
+            for prefix in [
+                "*p = 1;",
+                "side_effect();",
+                "if (flag) return 0;",
+                "uint64_t local_18 = touch();",
+                "uint64_t local_18, local_10 = 1;",
+                "struct s_42 var_50; write();",
+                "extern uint64_t g_1020; *p = swift_bridgeObjectRetain(v1);",
+            ] {
+                assert!(
+                    fold(&format!("{prefix}\n{body}"), intel).is_none(),
+                    "{prefix}"
+                );
+                let inserted =
+                    body.replacen("uint64_t v2 =", &format!("{prefix}\nuint64_t v2 ="), 1);
+                assert!(fold(&inserted, intel).is_none(), "{inserted}");
             }
         }
     }
