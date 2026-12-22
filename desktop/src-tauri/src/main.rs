@@ -58,7 +58,7 @@ async fn analyze(request: Request, host: tauri::State<'_, Arc<Host>>) -> Result<
     let host = host.inner().clone();
     let input = host.session(&request.id)?;
     if matches!(request.operation, Operation::Cancel) {
-        input.epoch.fetch_add(1, Ordering::AcqRel);
+        input.cancel(&request)?;
         return Ok(Value::String("cancelled".into()));
     }
     if request.query.len() > 512
@@ -72,18 +72,34 @@ async fn analyze(request: Request, host: tauri::State<'_, Arc<Host>>) -> Result<
         return Err("查询参数超过允许范围。".into());
     }
     let (selector, target) = input.select(request.slice.as_deref())?;
-    let generation = input.epoch.load(Ordering::Acquire);
+    // Capture before queueing, including when an export still needs preparation.
+    let (epoch, generation) = input.begin(&selector, &request)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let job = Job::new(&host.engine, input.epoch.clone());
-        if input.epoch.load(Ordering::Acquire) != generation {
+        let job = Job::new(&host.engine, epoch.clone());
+        if epoch.load(Ordering::Acquire) != generation {
             return Err("cancelled".into());
         }
-        let report = |operation:&str,stage:u8,total:u8,detail:&str| {
-            if job.check().is_ok() && let Some(emit)=&host.progress {
-                emit(serde_json::json!({"id":request.id,"slice":request.slice.as_deref().unwrap_or_default(),"operation":operation,"stage":stage,"total":total,"detail":detail}));
+        let report = |operation: &str, stage: u8, total: u8, detail: &str| {
+            if job.check().is_ok()
+                && let Some(emit) = &host.progress
+            {
+                emit(serde_json::json!({
+                    "id": request.id,
+                    "slice": request.slice.as_deref().unwrap_or_default(),
+                    "operation": operation,
+                    "taskId": request.task_id,
+                    "stage": stage,
+                    "total": total,
+                    "detail": detail,
+                }));
             }
         };
-        let prepared = target.prepare(&job, &input, &selector, |stage,label|report("prepare",stage,4,label))?;
+        let prepared = target.prepare(&job, &input, &selector, |stage, label| {
+            if matches!(request.operation, Operation::Prepare) {
+                report("prepare", stage, 4, label);
+            }
+        })?;
+        job.check()?;
         let result = match request.operation {
             Operation::Prepare => prepared.overview.clone(),
             Operation::List => query::list(&job, &target, &prepared, &request)?,
@@ -94,11 +110,15 @@ async fn analyze(request: Request, host: tauri::State<'_, Arc<Host>>) -> Result<
                     "qt" => "qt-project",
                     _ => return Err("请选择 Swift 或 Qt 工程。".into()),
                 };
-                report("export",1,3,"等待选择导出目录");
+                report("export", 1, 3, "等待选择导出目录");
+                // The native picker blocks until dismissed. A cancelled selection
+                // must not start an export, even if the user confirms the folder.
+                job.check()?;
                 let chosen = rfd::FileDialog::new()
                     .set_title("将新工程保存到目录")
                     .pick_folder()
                     .ok_or("cancelled")?;
+                job.check()?;
                 let folder = chosen.join(format!(
                     "{}-{}-{}",
                     input.name,
@@ -123,9 +143,9 @@ async fn analyze(request: Request, host: tauri::State<'_, Arc<Host>>) -> Result<
                     method = format!("--method={name}");
                     args.push(&method);
                 }
-                report("export",2,3,"生成声明、方法与关联索引");
+                report("export", 2, 3, "生成声明、方法与关联索引");
                 let result = job.invoke(verb, &args)?;
-                report("export",3,3,"检查已保存的工程");
+                report("export", 3, 3, "检查已保存的工程");
                 if result["binary_id"] != prepared.id || !folder.join("index.json").is_file() {
                     return Err("导出未完成，请检查目录后重试。".into());
                 }

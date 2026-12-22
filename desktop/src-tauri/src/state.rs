@@ -9,7 +9,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -24,11 +24,21 @@ pub enum Operation {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    Prepare,
+    Export,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Request {
     pub id: String,
     pub slice: Option<String>,
     pub operation: Operation,
+    pub scope: Option<Scope>,
+    #[serde(rename = "taskId")]
+    pub task_id: Option<u64>,
     #[serde(default)]
     pub section: String,
     #[serde(default)]
@@ -56,8 +66,83 @@ pub struct Input {
     pub path: PathBuf,
     pub name: String,
     pub inspection: Value,
-    pub epoch: Arc<AtomicU64>,
+    tasks: Mutex<Tasks>,
     slices: Mutex<HashMap<String, Arc<Target>>>,
+}
+
+// The renderer allocates increasing IDs. A cancellation can reach the async
+// command before the original request, or after a retry is already running.
+#[derive(Default)]
+struct Actions {
+    cancelled_through: u64,
+    active: Vec<(Option<u64>, Weak<AtomicU64>)>,
+}
+
+impl Actions {
+    fn cancel(&mut self, task_id: Option<u64>) {
+        if let Some(id) = task_id {
+            self.cancelled_through = self.cancelled_through.max(id);
+        }
+        self.active.retain(|(id, epoch)| {
+            let Some(epoch) = epoch.upgrade() else {
+                return false;
+            };
+            if task_id.is_none() || task_id == *id {
+                epoch.fetch_add(1, Ordering::AcqRel);
+                return false;
+            }
+            true
+        });
+    }
+}
+
+#[derive(Default)]
+struct Tasks {
+    closed: bool,
+    reads: Arc<AtomicU64>,
+    actions: HashMap<(String, Scope), Actions>,
+}
+
+impl Tasks {
+    fn cancel_all(&mut self, close: bool) {
+        self.closed |= close;
+        self.reads.fetch_add(1, Ordering::AcqRel);
+        for actions in self.actions.values_mut() {
+            actions.cancel(None);
+        }
+    }
+
+    fn begin(&mut self, selector: &str, request: &Request) -> Result<(Arc<AtomicU64>, u64)> {
+        if self.closed {
+            return Err("cancelled".into());
+        }
+        let scope = match request.operation {
+            Operation::Prepare => Scope::Prepare,
+            Operation::Export => Scope::Export,
+            Operation::List | Operation::View => {
+                return Ok((self.reads.clone(), self.reads.load(Ordering::Acquire)));
+            }
+            Operation::Cancel => unreachable!(),
+        };
+        let actions = self
+            .actions
+            .entry((selector.to_owned(), scope))
+            .or_default();
+        if request
+            .task_id
+            .is_some_and(|id| id <= actions.cancelled_through)
+        {
+            return Err("cancelled".into());
+        }
+        let epoch = Arc::new(AtomicU64::new(0));
+        actions
+            .active
+            .retain(|(_, counter)| counter.strong_count() > 0);
+        actions
+            .active
+            .push((request.task_id, Arc::downgrade(&epoch)));
+        Ok((epoch, 0))
+    }
 }
 
 #[derive(Default)]
@@ -147,8 +232,8 @@ impl Host {
         }
         let file = resolve_input(path)?;
         let epoch = Arc::new(AtomicU64::new(0));
-        let inspection = Job::new(&self.engine, epoch.clone())
-            .invoke("inspect", &[text(&file)?, "--limit", "256"])?;
+        let inspection =
+            Job::new(&self.engine, epoch).invoke("inspect", &[text(&file)?, "--limit", "256"])?;
         if inspection.get("image").is_none() && inspection.pointer("/fat/slices").is_none() {
             return Err(format!(
                 "此视图需要本机可执行映像，检测到 {}。",
@@ -170,7 +255,7 @@ impl Host {
             id,
             path: file,
             name,
-            epoch,
+            tasks: Mutex::default(),
             inspection,
             slices: Mutex::new(HashMap::new()),
         });
@@ -180,7 +265,7 @@ impl Host {
             if files.len() > 8
                 && let Some(retired) = files.pop_back()
             {
-                retired.epoch.fetch_add(1, Ordering::AcqRel);
+                lock(&retired.tasks).cancel_all(true);
             }
         }
         if let Ok(mut pending) = tempfile::NamedTempFile::new_in(&self.engine.work) {
@@ -202,13 +287,34 @@ impl Host {
 
     pub fn cancel_all(&self) {
         for f in lock(&self.files).iter() {
-            f.epoch.fetch_add(1, Ordering::AcqRel);
+            lock(&f.tasks).cancel_all(true);
         }
     }
 }
 
 impl Input {
-    pub fn select(&self, requested: Option<&str>) -> Result<(String, Arc<Target>)> {
+    pub fn cancel(&self, request: &Request) -> Result<()> {
+        if let Some(scope) = request.scope {
+            let selector = self.selector(request.slice.as_deref())?;
+            lock(&self.tasks)
+                .actions
+                .entry((selector, scope))
+                .or_default()
+                .cancel(request.task_id);
+        } else if request.task_id.is_some() {
+            return Err("取消任务时需要指定操作。".into());
+        } else {
+            // Legacy cancel is file-wide, even when it contains a slice.
+            lock(&self.tasks).cancel_all(false);
+        }
+        Ok(())
+    }
+
+    pub fn begin(&self, selector: &str, request: &Request) -> Result<(Arc<AtomicU64>, u64)> {
+        lock(&self.tasks).begin(selector, request)
+    }
+
+    fn selector(&self, requested: Option<&str>) -> Result<String> {
         let available = rows(&self.inspection["fat"]["slices"]);
         let selector = match (requested, available) {
             (None, []) => String::new(),
@@ -221,6 +327,11 @@ impl Input {
             }
             _ => return Err("请选择文件中存在的架构。".into()),
         };
+        Ok(selector)
+    }
+
+    pub fn select(&self, requested: Option<&str>) -> Result<(String, Arc<Target>)> {
+        let selector = self.selector(requested)?;
         let mut slices = lock(&self.slices);
         if !slices.contains_key(&selector) && slices.len() >= 8 {
             return Err("同时打开的架构数已达上限，请重新打开文件。".into());
@@ -240,7 +351,18 @@ impl Target {
         slice: &str,
         progress: impl Fn(u8, &str),
     ) -> Result<Arc<Prepared>> {
-        let mut prepared = lock(&self.prepared);
+        // Another request may be indexing this slice for several minutes. A
+        // cancelled waiter must leave without interrupting that request.
+        let mut prepared = loop {
+            job.check()?;
+            match self.prepared.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
         job.check()?;
         if let Some(p) = prepared.as_ref() {
             return Ok(p.clone());
@@ -325,4 +447,81 @@ pub fn warnings(v: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    fn input() -> Input {
+        Input {
+            id: "file-1".into(),
+            path: PathBuf::new(),
+            name: String::new(),
+            inspection: json!({"fat":{"slices":[{"index":0},{"index":1}]}}),
+            tasks: Mutex::default(),
+            slices: Mutex::default(),
+        }
+    }
+
+    fn request(value: Value) -> Request {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn pending(input: &Input, operation: &str, slice: &str, id: Option<u64>) -> impl Fn() -> bool {
+        let r = request(json!({"id":"file-1","slice":slice,"operation":operation,"taskId":id}));
+        let (epoch, generation) = input.begin(slice, &r).unwrap();
+        move || epoch.load(Ordering::Acquire) == generation
+    }
+
+    #[test]
+    fn cancelling_a_queued_action_leaves_reads_other_slices_and_retries_alive() {
+        let input = input();
+        let prepare = pending(&input, "prepare", "1", Some(7));
+        let retry = pending(&input, "prepare", "1", Some(8));
+        let other = pending(&input, "prepare", "0", Some(7));
+        let export = pending(&input, "export", "1", Some(7));
+        let list = pending(&input, "list", "1", None);
+        let view = pending(&input, "view", "0", None);
+        for scope in ["prepare", "prepare", "export"] {
+            let cancel = request(json!({
+                "id":"file-1", "slice":"1", "operation":"cancel", "scope":scope, "taskId":7
+            }));
+            input.cancel(&cancel).unwrap();
+            assert!(!prepare());
+            assert_eq!(export(), scope != "export");
+            assert!(retry() && other() && list() && view());
+        }
+    }
+
+    #[test]
+    fn early_cancel_legacy_cancel_and_window_destruction() {
+        let input = input();
+        input
+            .cancel(&request(
+                json!({"id":"file-1","slice":"1","operation":"cancel","scope":"export","taskId":3}),
+            ))
+            .unwrap();
+        let late = request(json!({"id":"file-1","slice":"1","operation":"export","taskId":3}));
+        assert_eq!(input.begin("1", &late).unwrap_err(), "cancelled");
+        let export = pending(&input, "export", "1", Some(4));
+        let legacy = pending(&input, "prepare", "0", None);
+        let view = pending(&input, "view", "1", None);
+        let ambiguous = request(json!({"id":"file-1","operation":"cancel","taskId":4}));
+        assert!(input.cancel(&ambiguous).is_err());
+        assert!(export() && legacy() && view());
+        input
+            .cancel(&request(
+                json!({"id":"file-1","slice":"0","operation":"cancel"}),
+            ))
+            .unwrap();
+        assert!(!export() && !legacy() && !view());
+        let next = pending(&input, "prepare", "1", None);
+        let read = pending(&input, "list", "0", None);
+        let picker = pending(&input, "export", "0", Some(5));
+        lock(&input.tasks).cancel_all(true);
+        assert!(!next() && !read() && !picker());
+        let queued = request(json!({"id":"file-1","operation":"prepare"}));
+        assert_eq!(input.begin("1", &queued).unwrap_err(), "cancelled");
+    }
 }

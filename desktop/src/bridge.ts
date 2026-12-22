@@ -3,12 +3,16 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { useEffect, useRef, useState } from 'react'
 import type { Content, Input, Overview, Page, Request } from './contract'
 
-import { taskLabel, track } from './Activity'
+import { dismissTask, taskLabel, track } from './Activity'
 export const native = isTauri()
 export const openInput = (path: string | null) => track('打开文件', () => invoke<Input>('open_input', { path }))
 export const analyze = <T extends Content | Page | Overview | string>(request: Request) => {
   const run = () => invoke<T>('analyze', { request })
-  return request.operation === 'cancel' ? run() : track(taskLabel(request), run, request)
+  if (request.operation === 'cancel') {
+    dismissTask(request)
+    return run()
+  }
+  return track(taskLabel(request), run, request)
 }
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 export const cancelled = (error: unknown) => /^cancel(l)?ed$/i.test(message(error).trim())

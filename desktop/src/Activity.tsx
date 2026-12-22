@@ -5,8 +5,8 @@ import { Activity, Check, Clock3 } from 'lucide-react'
 import type { Request } from './contract'
 import './motion.css'
 
-type Running = { key: number; label: string; start: number; id?: string; slice?: string; operation?: string; stage?: number; total?: number; detail?: string }
-type Phase = { id: string; slice: string; operation: string; stage: number; total: number; detail: string }
+type Running = { key: number; label: string; start: number; id?: string; slice?: string; operation?: string; taskId?: number; stage?: number; total?: number; detail?: string }
+type Phase = { id: string; slice: string; operation: string; taskId?: number; stage: number; total: number; detail: string }
 let seq = 0
 let jobs: Running[] = []
 const observers = new Set<() => void>()
@@ -23,8 +23,15 @@ export function taskLabel(r: Request) {
 }
 export async function track<T>(label: string, run: () => Promise<T>, request?: Request) {
   const key = ++seq
-  publish([...jobs, {key, label, start: performance.now(), id: request?.id, slice: request?.slice, operation: request?.operation}])
+  publish([...jobs, {key, label, start: performance.now(), id: request?.id, slice: request?.slice, operation: request?.operation, taskId: request?.taskId}])
   try { return await run() } finally { publish(jobs.filter(j => j.key !== key)) }
+}
+// An OS dialog may outlive its cancelled task. Remove the matching activity
+// immediately, without touching reads, retries or any other slice.
+export function dismissTask(r: Request) {
+  if (r.scope && r.taskId != null) {
+    publish(jobs.filter(j => !(j.id === r.id && j.slice === r.slice && j.operation === r.scope && j.taskId === r.taskId)))
+  }
 }
 function useProgress() { return useSyncExternalStore(listenJobs, snapshot) }
 function useTime(start?: number) {
@@ -60,7 +67,10 @@ export function ActivityBar() {
   useEffect(() => {
     if (!isTauri()) return
     const off=listen<Phase>('analysis-progress', ({payload:p}) => {
-      publish(jobs.map(j=>j.id===p.id && (j.slice||'')===p.slice && j.operation===p.operation ? {...j, stage:p.stage, total:p.total, detail:p.detail} : j))
+      if (!Number.isInteger(p.total) || p.total < 1 || p.total > 32 || !Number.isInteger(p.stage) || p.stage < 1 || p.stage > p.total) return
+      publish(jobs.map(j => j.id === p.id && (j.slice ?? '') === p.slice && j.operation === p.operation
+        && j.taskId === (p.taskId ?? undefined) && p.stage >= (j.stage ?? 0)
+        ? { ...j, stage: p.stage, total: p.total, detail: p.detail } : j))
     }).catch(()=>undefined)
     return () => { void off.then(f=>f?.()) }
   }, [])

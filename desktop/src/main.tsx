@@ -40,11 +40,13 @@ function App() {
   function toggle() { const next = theme === 'light' ? 'dark' : 'light'; setTheme(next); save('theme', next) }
   function stage(next: Job | null) { running.current = next; setJob(next) }
   function cancel() {
-    generation.current++
+    const taskId = generation.current++
     const current = running.current
     stage(null)
-    if (current?.file && ['exporting','preparing'].includes(current.type)) {
-      void analyze<string>({ id: current.file.id, slice: current.slice, operation: 'cancel' }).catch(e => notify(message(e)))
+    if (current?.file && (current.type === 'exporting' || current.type === 'preparing')) {
+      const scope = current.type === 'preparing' ? 'prepare' : 'export'
+      void analyze<string>({ id: current.file.id, slice: current.slice, operation: 'cancel', scope, taskId })
+        .catch(e => { if (generation.current === taskId + 1) notify(message(e)) })
     }
   }
   function fail(n: number, err: unknown) {
@@ -53,10 +55,12 @@ function App() {
     if (!cancelled(err)) notify(message(err) || '操作失败，请重试。')
   }
   async function prepare(file: Input, slice?: string) {
+    // A new slice supersedes only the foreground job. The visible slice keeps its reads.
+    if (running.current?.type === 'preparing' || running.current?.type === 'exporting') cancel()
     const n = ++generation.current
     stage({ type: 'preparing', file, slice })
     try {
-      const summary = await analyze<Overview>({ id: file.id, slice, operation: 'prepare' })
+      const summary = await analyze<Overview>({ id: file.id, slice, operation: 'prepare', taskId: n })
       if (generation.current !== n) return
       if (!summary?.binaryId || !summary.counts) throw new Error('分析引擎未返回映像概览。')
       if (session && session.file.id !== file.id) release(session)
@@ -86,7 +90,7 @@ function App() {
     const n = ++generation.current
     stage({ type: 'exporting', file, slice })
     try {
-      const destination = await analyze<string>({ id: file.id, slice, operation: 'export', section })
+      const destination = await analyze<string>({ id: file.id, slice, operation: 'export', section, taskId: n })
       if (n === generation.current) { stage(null); setSavedAt(destination) }
     } catch (error) { fail(n, error) }
   }

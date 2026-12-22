@@ -9,7 +9,10 @@ export type Overview = { name: string; arch: string; format: string; binaryId: s
 export type Content = { title: string; address?: string; text: string; language: string; status: string; warnings: string[]; related: Item[]; fields?: Item[]; source?: string }
 export type Section = 'functions'|'strings'|'classes'|'swift'|'objc'|'qt'|'imports'|'exports'|'segments'
 export type View = 'decompile'|'assembly'|'references'|'callers'|'callees'|'ir'|'bytes'|'declaration'
-export type Request = { id: string; slice?: string; operation: 'prepare'|'list'|'view'|'export'|'cancel'; section?: Section; view?: View; item?: Item; query?: string; offset?: number; limit?: number; method?: string }
+// For prepare/export, send a monotonically increasing taskId within this input.
+// Cancel that action with the same id, slice and taskId, plus scope. Omitting both
+// scope and taskId cancels every in-flight operation on the input, across slices.
+export type Request = { id: string; slice?: string; operation: 'prepare'|'list'|'view'|'export'|'cancel'; scope?: 'prepare'|'export'; taskId?: number; section?: Section; view?: View; item?: Item; query?: string; offset?: number; limit?: number; method?: string }
 // invoke<Input>('open_input', {path}) path is a dropped native file path or null for the native picker.
 // invoke<Overview | Page | Content | string>('analyze', {request: Request})
 // prepare -> Overview, list -> Page, view -> Content, export -> string (saved folder; native picker), cancel -> string.

@@ -38,6 +38,15 @@ async function connect(page: Page) {
         }
         if (cmd !== 'analyze' || !r) throw new Error('unexpected call ' + cmd)
         state.calls.push(r)
+        if (r.operation === 'prepare' || r.operation === 'export') {
+          const phase = r.operation === 'prepare'
+            ? { stage:2, total:4, detail:'核对架构' }
+            : { stage:1, total:3, detail:'等待选择导出目录' }
+          const payload = { id:r.id, slice:r.slice ?? '', operation:r.operation, taskId:r.taskId ?? null, ...phase }
+          state.progress = [...(state.progress ?? []), payload]
+          state.emitProgress = (value: object) => callbacks.get(listeners['analysis-progress'])?.({ payload:value })
+          state.emitProgress(payload)
+        }
         const index = state.waiting.findIndex(({ match }: { match: Partial<Request> }) =>
           Object.entries(match).every(([key, value]) => r[key as keyof Request] === value))
         if (index !== -1) {
@@ -49,11 +58,6 @@ async function connect(page: Page) {
         }
         if (r.operation === 'cancel') return 'cancelled'
         if (r.operation === 'prepare') {
-          if (state.measure) {
-            const event = callbacks.get(listeners['analysis-progress'])
-            event?.({payload:{id:r.id,slice:r.slice,operation:'prepare',stage:2,total:4,detail:'核对架构'}})
-            await delay(2200)
-          }
           await delay(35)
           return { arch:r.slice === '0' ? 'x86_64':'arm64',format:'Mach-O',binaryId:'a'.repeat(64),status:'ready',counts:{functions:95,swift:13,segments:6},warnings:[],entry:address(0) }
         }
@@ -128,7 +132,7 @@ const drop = (page: Page, paths: string[]) => page.evaluate(paths => (window as 
 test('progress is live, cancellable and monochrome even when motion is reduced',async ({page})=>{
   await page.emulateMedia({reducedMotion:'reduce'})
   await connect(page)
-  await page.evaluate(()=>{(window as any).measure=true})
+  const preparing = await hold(page, 'progress', { operation:'prepare' })
   await drop(page,['sample'])
   await page.getByRole('button',{name:'开始分析'}).click()
   await expect(page.getByText('步骤 2 / 4')).toBeVisible()
@@ -140,6 +144,10 @@ test('progress is live, cancellable and monochrome even when motion is reduced',
   await shot(page,'progress')
   await page.getByRole('button',{name:'取消'}).click()
   await expect(page.locator('.job-state')).toHaveCount(0)
+  await preparing.release({ error:'cancelled' })
+  const [start, stop]: Request[] = await page.evaluate(() => (window as any).calls)
+  expect(start.taskId).toBeGreaterThan(0)
+  expect(stop).toEqual({ id:start.id, slice:start.slice, operation:'cancel', scope:'prepare', taskId:start.taskId })
 })
 
 test('a subroutine name links to code and back instead of an empty help popup',async ({page})=>{
@@ -221,7 +229,7 @@ test('slice history preserves the raw pane, split, and exact assembly link acros
   await expect(page.locator('.find')).toHaveCount(0)
 })
 
-test('cancelled slice and export preserve the active visit and recover interrupted reads only once', async ({page}) => {
+test('cancelling prepare and export scopes each cancel to its own task and leaves reads alone', async ({page}) => {
   await connect(page)
   await page.evaluate(() => { (window as any).bridge = true })
   await enter(page)
@@ -235,7 +243,7 @@ test('cancelled slice and export preserve the active visit and recover interrupt
   await arch.selectOption('1')
   await prepare.pending()
   await page.getByRole('button',{ name:'取消' }).click()
-  await target.release({error:'cancelled'})
+  await target.release()
   await expect(page.locator('.lines')).toContainText('[super init]')
   await prepare.release()
   await expect(arch).toHaveValue('0')
@@ -249,14 +257,23 @@ test('cancelled slice and export preserve the active visit and recover interrupt
   await save.pending()
   await page.keyboard.press('Escape')
   await expect(page.locator('dialog')).toHaveCount(0)
-  await list.release({error:'canceled'})
+  await list.release()
   await save.release()
   await expect(page.locator('.symbol')).toHaveCount(3)
   await expect(page.locator('dialog')).toHaveCount(0)
   const requests: Request[] = await page.evaluate(() => (window as any).calls)
-  expect(requests.filter(r => r.operation === 'cancel').map(r => r.slice)).toEqual(['1','0'])
-  expect(requests.filter(r => r.operation === 'export')).toHaveLength(1)
-  expect(requests.filter(r => r.operation === 'list' && r.query === 'budget')).toHaveLength(2)
+  const actions = requests.filter(r => r.operation === 'export' || (r.operation === 'prepare' && r.slice === '1'))
+  expect(actions.map(r => r.operation)).toEqual(['prepare', 'export'])
+  const progress = await page.evaluate(() => (window as any).progress)
+  expect(progress).toMatchObject(requests.filter(r => r.operation === 'prepare' || r.operation === 'export')
+    .map(({ id, slice, operation, taskId }) => ({ id, slice, operation, taskId })))
+  expect(actions[0].taskId).toBeGreaterThan(0)
+  expect(actions[1].taskId).toBeGreaterThan(actions[0].taskId!)
+  expect(requests.filter(r => r.operation === 'cancel')).toEqual(actions.map(r => ({
+    operation:'cancel', scope:r.operation, id:r.id, slice:r.slice, taskId:r.taskId,
+  })))
+  expect(requests.filter(r => r.operation === 'list' && r.query === 'budget')).toHaveLength(1)
+  expect(requests.filter(r => r.operation === 'view' && r.item?.address === '0x10000ace0')).toHaveLength(1)
   const back = await hold(page, 'back', {operation:'view'})
   await page.keyboard.press('Meta+[')
   await back.pending()
@@ -265,6 +282,43 @@ test('cancelled slice and export preserve the active visit and recover interrupt
   await back.release()
   await expect(page.locator('.lines')).toContainText('sub_10000ace0')
   await expect(page.getByLabel('筛选函数列表')).toBeFocused()
+})
+
+test('late cancellation of a slice cannot target its retry and leaving the file cancels all', async ({page}) => {
+  await connect(page)
+  await enter(page)
+  const arch = page.getByLabel('切换目标架构')
+  const first = await hold(page, 'first', { operation:'prepare', slice:'1' })
+  const cancel = await hold(page, 'cancel', { operation:'cancel' })
+  await arch.selectOption('1')
+  await first.pending()
+  await page.keyboard.press('Escape')
+  await cancel.pending()
+  const second = await hold(page, 'second', { operation:'prepare', slice:'1' })
+  await arch.selectOption('1')
+  await second.pending()
+  await page.evaluate(() => {
+    const state = window as any
+    const [old, active] = state.progress.filter((p: any) => p.operation === 'prepare' && p.slice === '1')
+    state.emitProgress({ ...active, stage:3, detail:'当前任务读取字符串' })
+    state.emitProgress({ ...old, stage:4, detail:'过期任务已完成' })
+    state.emitProgress({ ...active, stage:2, detail:'当前任务过期的第二步' })
+  })
+  await expect(page.locator('.job-state')).toContainText('当前任务读取字符串')
+  await cancel.release()
+  await first.release({error:'cancelled'})
+  await expect(page.locator('.job-state')).toBeVisible()
+  await second.release()
+  await expect(arch).toHaveValue('1')
+  await page.getByLabel('返回首页').click()
+  await expect(page.locator('.welcome')).toBeVisible()
+  const calls: Request[] = await page.evaluate(() => (window as any).calls)
+  const [original, retry] = calls.filter(r => r.operation === 'prepare' && r.slice === '1')
+  expect(retry.taskId).toBeGreaterThan(original.taskId!)
+  expect(calls.filter(r => r.operation === 'cancel')).toEqual([
+    { operation:'cancel', id:original.id, slice:'1', scope:'prepare', taskId:original.taskId },
+    { operation:'cancel', id:retry.id, slice:'1' },
+  ])
 })
 
 test('a second interrupted read stops at a manual retry and never replays an action', async ({page}) => {
