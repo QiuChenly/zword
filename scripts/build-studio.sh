@@ -16,6 +16,29 @@ export ZWORD_ENGINE=${ZWORD_ENGINE:-"$engine_target/release/zword"}
 export CARGO_TARGET_DIR=${ZWORD_DESKTOP_TARGET:-"$cache/desktop"}
 if [ "$CARGO_TARGET_DIR" = "$engine_target" ]; then printf '%s\n' 'Choose a separate ZWORD_DESKTOP_TARGET.' >&2; exit 1; fi
 version=$("$ZWORD_ENGINE" --version)
+# Optional release gate. A successful build does not imply a passing report.
+if [ -n "${ZWORD_VERIFY_REPORT:-}" ]; then
+  python3 -I -B - "$ZWORD_VERIFY_REPORT" "$version" <<'PY' || exit 1
+import json
+from pathlib import Path
+import sys
+
+report = json.loads(Path(sys.argv[1]).read_text())
+checks = report.get('checks', {})
+required = {'accessors', 'branches', 'cpp', 'storage'} | {
+    f'{suite}-{arch}' for suite in ('swift', 'ivars', 'abi', 'qt') for arch in ('x86_64', 'arm64')}
+if (report.get('engine') != sys.argv[2] or report.get('status') != 'passed'
+        or not required.issubset(checks) or any(r.get('status') != 'passed' for r in checks.values())):
+    sys.exit('Studio report is incomplete, failed or for a different engine version')
+if 'baseline' in report:
+    projects = report['baseline']['projects']
+    labels = {f'{case}-{arch}' for case in ('Pure', 'Mixed', 'accessors', 'branches', 'storage-13', 'storage-15')
+              for arch in ('x86_64', 'arm64')}
+    if not labels.issubset(projects) or any(r.get('status') != 'passed' or r.get('lost') != 0
+                                           for r in projects.values()):
+        sys.exit('Studio baseline comparison is incomplete or lost expressions')
+PY
+fi
 if [ ! -x desktop/node_modules/.bin/tauri ]; then npm --prefix desktop ci; fi
 (cd desktop && npm exec -- tauri build --bundles app --no-sign)
 dest="$root/target/release"

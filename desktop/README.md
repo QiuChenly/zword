@@ -13,6 +13,8 @@ open 'target/release/Zword Studio.app'
 
 脚本分别使用 `~/Library/Caches/zword/build/engine` 和 `~/Library/Caches/zword/build/desktop`，可通过 `CARGO_TARGET_DIR` 和 `ZWORD_DESKTOP_TARGET` 指定已有的不同目录。打包脚本只安装桌面应用，保留旧包，检查内置 CLI 版本并做本机 ad-hoc 签名。分发给其他用户还需要 Developer ID 和公证。已有可信的同架构 CLI 时可执行 `ZWORD_ENGINE="$PWD/target/release/zword" sh scripts/build-studio.sh --package-only`。
 
+可选设置 `ZWORD_VERIFY_REPORT` 为下文综合回归生成的 `summary.json` 绝对路径。设置后，打包前检查 CLI 版本字符串、全部样本组状态及报告中的基线比较。缺少测试组、部分通过、丢失表达式或版本不符时停止。版本字符串无法区分同一提交上未提交的修改，发布前应核对工作树，并使用实际通过测试的可执行文件。不设置此变量时仍可直接本机构建。
+
 开发模式在仓库根目录启动，前端监听本地 1420 端口。使用浏览器打开 Vite 地址只能看到界面，原生命令依赖 Tauri 宿主。
 
 ```sh
