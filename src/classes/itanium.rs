@@ -376,6 +376,98 @@ fn typeinfos(image: &Image, data: &Data, symbols: &Symbols) -> (BTreeMap<u64, &'
     (found, truncated)
 }
 
+/// On Darwin a weak definition can bind to its own symbol (notably on
+/// x86_64 where the typeinfo name often participates in coalescing). Only
+/// use a unique definition from this image to recover the *on-disk* RTTI.
+/// This does not predict which definition dyld selects across images.
+#[derive(Default)]
+struct LocalRtti<'a>(HashMap<&'a str, Option<u64>>);
+
+impl<'a> LocalRtti<'a> {
+    fn collect(symbols: &'a Symbols) -> Option<Self> {
+        let mut found = Self::default();
+        for (&address, names) in &symbols.data {
+            for name in names {
+                if name.len() <= super::MAX_NAME_BYTES
+                    && (name.starts_with("_ZTI") || name.starts_with("_ZTS"))
+                {
+                    if found.0.len() >= 2 * MAX_CLASSES {
+                        // A later duplicate may invalidate an earlier definition.
+                        return None;
+                    }
+                    let entry = found.0.entry(name).or_insert(Some(address));
+                    if *entry != Some(address) {
+                        *entry = None;
+                    }
+                }
+            }
+        }
+        Some(found)
+    }
+
+    fn resolve(&self, import: &crate::macho_fixups::FixupImport, prefix: &str) -> Option<u64> {
+        // BIND_SPECIAL_DYLIB_SELF or BIND_SPECIAL_DYLIB_WEAK_LOOKUP.
+        if !matches!(import.library_ordinal, 0 | -3) || import.addend != 0 {
+            return None;
+        }
+        let name = import.name.as_deref()?.strip_prefix('_')?;
+        if !name.starts_with(prefix) || name.len() > super::MAX_NAME_BYTES {
+            return None;
+        }
+        self.0.get(name).copied().flatten()
+    }
+
+    fn bound(&self, data: &Data, slot: u64, prefix: &str) -> Option<u64> {
+        use crate::macho_fixups::FixupTarget;
+        if self.0.is_empty() {
+            return None;
+        }
+        let table = data.fixups.as_ref()?;
+        let FixupTarget::Bind { import, addend: 0 } = table.at(slot)?.target else {
+            return None;
+        };
+        self.resolve(table.import(import)?, prefix)
+    }
+}
+
+#[test]
+fn local_rtti_binds_need_an_unshifted_unique_definition() {
+    let symbols = Symbols {
+        data: HashMap::from([
+            (0x1010, vec!["_ZTI4View".into(), "_ZTS4View".into()]),
+            (0x1020, vec!["_ZTS4View".into()]),
+        ]),
+        imports: HashMap::new(),
+        functions: Vec::new(),
+    };
+    let defs = LocalRtti::collect(&symbols).unwrap();
+    let mut import = crate::macho_fixups::FixupImport {
+        library_ordinal: -3,
+        library: None,
+        name: Some("__ZTI4View".into()),
+        weak: false,
+        addend: 0,
+        record_offset: None,
+        opcode_tables: 0,
+    };
+    assert_eq!(defs.resolve(&import, "_ZTI"), Some(0x1010));
+    assert_eq!(defs.resolve(&import, "_ZTS"), None);
+    import.library_ordinal = 0;
+    assert_eq!(defs.resolve(&import, "_ZTI"), Some(0x1010));
+    import.addend = 4;
+    assert_eq!(defs.resolve(&import, "_ZTI"), None);
+    import.addend = 0;
+    for ordinal in [-2, -1, 1] {
+        import.library_ordinal = ordinal;
+        assert_eq!(defs.resolve(&import, "_ZTI"), None);
+    }
+    import.library_ordinal = -3;
+    import.name = Some("__ZTS4View".into());
+    assert_eq!(defs.resolve(&import, "_ZTS"), None);
+    import.name = Some("__ZTS4Item".into());
+    assert_eq!(defs.resolve(&import, "_ZTS"), None);
+}
+
 /// What a base pointer of a typeinfo names.
 pub(super) enum BaseRef {
     Local(u64),
@@ -414,6 +506,14 @@ pub(super) fn read(
     }
     model.abi = Abi::Itanium;
     let arm64 = image.info.architecture == "aarch64";
+    let local = if data.fixups.is_some() {
+        LocalRtti::collect(symbols).unwrap_or_else(|| {
+            model.reason("too many local Mach-O RTTI definitions to disambiguate bindings");
+            LocalRtti::default()
+        })
+    } else {
+        LocalRtti::default()
+    };
     // Bytes of a pointer; the layouts below are in these words.
     let w = data.word;
     // Classes.
@@ -435,7 +535,10 @@ pub(super) fn read(
             );
             continue;
         }
-        let Some(mut name_at) = data.pointer(address + w) else {
+        let Some(mut name_at) = data
+            .pointer(address + w)
+            .or_else(|| local.bound(data, address + w, "_ZTS"))
+        else {
             continue;
         };
         if arm64 {
@@ -446,6 +549,12 @@ pub(super) fn read(
             continue;
         };
         if raw.is_empty() {
+            continue;
+        }
+        if data.pointer(address + w).is_none()
+            && data.bound(address + w).and_then(|s| s.strip_prefix("_ZTS")) != Some(&raw)
+        {
+            model.reason("a Mach-O RTTI name binding disagrees with the local string");
             continue;
         }
         let (name, demangled) = type_name(&raw, decoder);
@@ -488,10 +597,18 @@ pub(super) fn read(
             .or(Some((format!("typeinfo_{address:x}"), None))),
         BaseRef::Imported(name) => Some((name, None)),
     };
+    let base_at = |slot| {
+        local
+            .bound(data, slot, "_ZTI")
+            .filter(|address| class_at.contains_key(address))
+            .map(BaseRef::Local)
+            .or_else(|| base_ref(data, slot, decoder))
+            .and_then(resolve)
+    };
     for (&address, &index) in &class_at {
         let kind = model.classes[index].kind;
         match kind {
-            Some("si_class") => match base_ref(data, address + 2 * w, decoder).and_then(resolve) {
+            Some("si_class") => match base_at(address + 2 * w) {
                 Some((name, class)) => model.classes[index].bases.push(Base {
                     name,
                     class,
@@ -510,10 +627,9 @@ pub(super) fn read(
                 }
                 for base in 0..count.min(MAX_BASES) as u64 {
                     let entry = address + 2 * w + 8 + 2 * w * base;
-                    let (Some((name, class)), Some(flags)) = (
-                        base_ref(data, entry, decoder).and_then(resolve),
-                        data.signed_word(entry + w),
-                    ) else {
+                    let (Some((name, class)), Some(flags)) =
+                        (base_at(entry), data.signed_word(entry + w))
+                    else {
                         model.classes[index].bases_partial = true;
                         continue;
                     };
@@ -539,7 +655,10 @@ pub(super) fn read(
     };
     let mut headers: Vec<(u64, usize, i64)> = Vec::new();
     for word in data.words() {
-        let Some(value) = data.pointer(word) else {
+        let Some(value) = data
+            .pointer(word)
+            .or_else(|| local.bound(data, word, "_ZTI"))
+        else {
             continue;
         };
         let Some(&class) = class_at.get(&value) else {
