@@ -530,12 +530,13 @@ fn mark_partial(answer: &mut Value, reason: String) {
     if answer["status"].as_str() == Some("complete") {
         answer["status"] = json!("partial");
     }
-    match answer
-        .get_mut("partial_reasons")
-        .and_then(Value::as_array_mut)
-    {
+    let mut reasons = &mut answer["partial_reasons"];
+    if reasons.is_object() {
+        reasons = &mut reasons["types"];
+    }
+    match reasons.as_array_mut() {
         Some(reasons) => reasons.push(json!(reason)),
-        None => answer["partial_reasons"] = json!([reason]),
+        None => *reasons = json!([reason]),
     }
 }
 
@@ -1509,6 +1510,23 @@ mod tests {
             tokens::{EntityRef, Token, TokenKind},
         },
     };
+
+    #[test]
+    fn partial_types_keep_decompilation_reasons() {
+        let mut answer = json!({
+            "status": "partial",
+            "partial_reasons": {"decompilation": {"state": "incomplete"}},
+        });
+        mark_partial(&mut answer, "types: unresolved step".into());
+        assert_eq!(
+            answer["partial_reasons"]["decompilation"]["state"],
+            "incomplete"
+        );
+        assert_eq!(
+            answer["partial_reasons"]["types"][0],
+            "types: unresolved step"
+        );
+    }
 
     fn token(start: u32, len: u16, kind: TokenKind, entity: Option<EntityRef>) -> Token {
         Token {

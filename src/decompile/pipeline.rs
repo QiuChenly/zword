@@ -157,12 +157,26 @@ fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
 
 fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
     status != AnalysisStatus::Complete
-        && (warnings.is_empty()
-            || warnings.iter().any(|warning| {
-                !ACCOUNTED_GRAPH_WARNINGS
-                    .iter()
-                    .any(|prefix| warning.starts_with(prefix))
-            }))
+        && (warnings.is_empty() || warnings.iter().any(|warning| warning_leaves_gap(warning)))
+}
+
+fn warning_leaves_gap(warning: &str) -> bool {
+    !ACCOUNTED_GRAPH_WARNINGS
+        .iter()
+        .any(|prefix| warning.starts_with(prefix))
+}
+
+/// Warnings that still explain partial coverage after rendering detached routines.
+pub(crate) fn coverage_warnings(graph: &FunctionGraph) -> Vec<String> {
+    let mut warnings = if pe_catch::has_continuations(graph) {
+        pe_catch::warnings(graph)
+    } else if pe_catch::has_landing_pads(graph) {
+        pe_catch::pad_warnings(graph)
+    } else {
+        graph.warnings.clone()
+    };
+    warnings.retain(|warning| warning_leaves_gap(warning));
+    warnings
 }
 
 impl GraphSideInfo {
