@@ -11,6 +11,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
 
+#[path = "swift_layout.rs"]
+mod layout;
+
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
 const MAX_FRAGMENT: usize = 1024 * 1024;
 
@@ -73,13 +76,34 @@ fn generic_parameters(ty: &SwiftType, meta: &MachoMeta) -> String {
     }
 }
 
-fn render(ty: &SwiftType, meta: &MachoMeta, protocols: &[&str]) -> Result<String> {
+fn render(
+    ty: &SwiftType,
+    meta: &MachoMeta,
+    protocols: &[&str],
+    storage: Option<&layout::Storage>,
+    class: Option<&crate::objc::ObjcClass>,
+) -> Result<String> {
     let mut s = format!(
         "// Swift pseudocode for {}\n// Descriptor {:#x} · {:?}\n",
         line(ty.qualified_name.as_deref().unwrap_or("?")),
         ty.address,
         ty.status
     );
+    if let Some(layout) = storage {
+        writeln!(
+            s,
+            "// Value size {} bytes, stride {}, alignment {} (Swift value witness table)",
+            layout.size, layout.stride, layout.alignment
+        )?;
+    }
+    if let Some(class) = class {
+        writeln!(
+            s,
+            "// Instance size {} bytes (class_ro_t), runtime name {}",
+            class.instance_size,
+            line(class.name.as_deref().unwrap_or("?"))
+        )?;
+    }
     if ty.generic {
         s.push_str("// Generic names are placeholders. Constraints may be missing.\n");
     }
@@ -103,7 +127,10 @@ fn render(ty: &SwiftType, meta: &MachoMeta, protocols: &[&str]) -> Result<String
         generic_parameters(ty, meta),
         suffix
     )?;
-    for f in &ty.fields {
+    for (i, f) in ty.fields.iter().enumerate() {
+        if let Some(offset) = storage.and_then(|s| s.offsets.get(i)) {
+            writeln!(s, "    // Offset {offset} bytes")?;
+        }
         let name = line(&f.name);
         if ty.kind == "enum" {
             let indirect = if f.indirect_case { "indirect " } else { "" };
@@ -268,11 +295,129 @@ impl Project<'_> {
     }
 }
 
+struct Methods<'a> {
+    wanted: Option<&'a str>,
+    limit: usize,
+    attempted: usize,
+    bodies: Vec<Value>,
+    links: String,
+}
+
+impl Methods<'_> {
+    fn recover(
+        &mut self,
+        project: &mut Project<'_>,
+        session: &Session<'_>,
+        meta: &MachoMeta,
+        owner: &str,
+        name: &str,
+        pc: Option<u64>,
+    ) -> Result<Value> {
+        let Some(pc) = pc.filter(|pc| {
+            meta.sections
+                .iter()
+                .any(|s| s.flags & 0x8000_0400 != 0 && *pc >= s.address && *pc - s.address < s.size)
+        }) else {
+            return Ok(json!({"body_status":"unverified"}));
+        };
+        let mut entry = json!({"body_status":"not_requested", "target":format!("{pc:#x}")});
+        if self.wanted.is_some_and(|n| n != name)
+            || self.attempted >= self.limit
+            || session.out_of_budget()
+        {
+            return Ok(entry);
+        }
+        self.attempted += 1;
+        let options = DecompileOptions {
+            assume_entry: true,
+            max_bytes: 65536,
+            ..Default::default()
+        };
+        let result = decompile(session, &Subject::Address(pc), options);
+        entry["body_status"] = json!("unavailable");
+        let Ok(d) = result else { return Ok(entry) };
+        let Some(body) = d["pseudocode"].as_str() else {
+            return Ok(entry);
+        };
+        let state = if d["complete_text"] == true && d["analysis_status"] == "complete" {
+            "complete"
+        } else {
+            "partial"
+        };
+        let dir = format!("Implementations/{}", component(owner));
+        let mut path = format!("{dir}/{}_{pc:x}.c", component(name));
+        if !project.paths.insert(path.to_ascii_lowercase()) {
+            path = format!("{dir}/{}_{pc:x}_{}.c", component(name), self.attempted);
+            ensure!(
+                project.paths.insert(path.to_ascii_lowercase()),
+                "method path collision"
+            );
+        }
+        fs::create_dir_all(project.root.join(&dir))?;
+        let label = format!("{} · {}", line(owner), line(name));
+        let content =
+            format!("// {label} @ {pc:#x}\n// Inferred native pseudocode ({state})\n{body}");
+        project.write(&path, content.as_bytes())?;
+        entry["body_status"] = json!(state);
+        entry["body_path"] = json!(path);
+        entry["complete_text"] = d["complete_text"].clone();
+        entry["owner"] = json!(owner);
+        entry["method"] = json!(name);
+        self.bodies.push(entry.clone());
+        writeln!(
+            self.links,
+            "- [{}]({path}) · `{pc:#x}` · {state}",
+            label.replace(['[', ']', '<', '>', '`', '\\'], "_")
+        )?;
+        Ok(entry)
+    }
+
+    fn objc(
+        &mut self,
+        project: &mut Project<'_>,
+        session: &Session<'_>,
+        meta: &MachoMeta,
+        owner: &str,
+        group: &crate::objc::MethodGroup,
+        row: &mut Value,
+    ) -> Result<()> {
+        for (key, items) in [("instance", &group.instance), ("class", &group.class)] {
+            for (i, m) in items.iter().enumerate() {
+                let evidence = self.recover(project, session, meta, owner, &m.selector, m.imp)?;
+                for k in ["body_status", "body_path", "complete_text"] {
+                    if let Some(v) = evidence.get(k) {
+                        row["methods"][key][i][k] = v.clone();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn display_class(
+    target: &crate::objc::ClassTarget,
+    names: &BTreeMap<u64, String>,
+) -> Option<String> {
+    if let crate::objc::ClassTarget::Local { address, .. } = target
+        && let Some(name) = names.get(address)
+    {
+        return Some(name.clone());
+    }
+    let name = target.name()?;
+    Some(
+        layout::runtime_name(name)
+            .and_then(|q| q.rsplit('.').next().map(str::to_owned))
+            .unwrap_or_else(|| name.to_owned()),
+    )
+}
+
 /// Build a new project from a selected image. File creation is exclusive.
 pub fn export(
     session: &Session<'_>,
     output: &Path,
     filter: Option<&str>,
+    method: Option<&str>,
     method_limit: usize,
 ) -> Result<Value> {
     ensure!(method_limit <= 4096, "method limit exceeds 4096");
@@ -321,11 +466,15 @@ pub fn export(
     protocols.sort_by_key(|(n, p)| (*n, p.address));
     let fixups = image.macho_fixups();
     let pointers = crate::macho_meta::pointer_source(&md.meta, fixups.as_deref());
-    let swift_classes: BTreeMap<_, _> = types
+    let storage = layout::values(&md.meta, pointers.as_ref(), &types);
+    let swift_classes: BTreeMap<_, _> = swift
+        .types
         .iter()
-        .filter(|(_, ty)| ty.kind == "class")
-        .map(|(n, t)| (t.address, n.as_str()))
+        .filter(|ty| ty.kind == "class")
+        .map(|ty| (ty.address, ty))
         .collect();
+    let mut linked_classes = BTreeMap::new();
+    let mut runtime_names = BTreeMap::new();
     let mut classes = Vec::new();
     for class in &md.objc.classes {
         let Some(name) = class.name.as_deref() else {
@@ -339,9 +488,29 @@ pub fn export(
             .then_some(class.address)
             .and_then(|a| a.checked_add(64))
             .and_then(|slot| pointers.read_ptr(slot).target())
-            .and_then(|addr| swift_classes.get(&addr).map(|n| (addr, *n)));
-        if selected(name) || swift_link.is_some() {
-            classes.push((name, class, swift_link));
+            .and_then(|addr| swift_classes.get(&addr).copied());
+        if let Some(ty) = swift_link {
+            linked_classes
+                .entry(ty.address)
+                .and_modify(|c| *c = None)
+                .or_insert(Some(class));
+        }
+        let display = if name.starts_with("_Tt") {
+            swift_link
+                .and_then(|ty| ty.name.clone())
+                .or_else(|| {
+                    layout::runtime_name(name).and_then(|q| q.rsplit('.').next().map(str::to_owned))
+                })
+                .unwrap_or_else(|| name.to_owned())
+        } else {
+            name.to_owned()
+        };
+        runtime_names.insert(class.address, display.clone());
+        if selected(name)
+            || selected(&display)
+            || swift_link.is_some_and(|ty| selected(&name_of(ty)))
+        {
+            classes.push((name, display, class, swift_link));
         }
     }
     let categories: Vec<_> = md
@@ -388,12 +557,19 @@ pub fn export(
             protocols.len()
         ),
     };
-    let mut attempted = 0;
-    let mut bodies = 0;
+    let mut code = Methods {
+        wanted: method,
+        limit: method_limit,
+        attempted: 0,
+        bodies: Vec::new(),
+        links: String::new(),
+    };
     let mut incomplete = 0;
     for (name, ty) in &types {
         let protocols = conforms.get(&ty.address).map_or(&[][..], Vec::as_slice);
-        let mut source = render(ty, &md.meta, protocols)?;
+        let value_layout = storage.get(&ty.address);
+        let objc_class = linked_classes.get(&ty.address).copied().flatten();
+        let mut source = render(ty, &md.meta, protocols, value_layout, objc_class)?;
         let mut methods = vec![];
         if !ty.vtable.is_empty() {
             source.push_str(
@@ -404,57 +580,30 @@ pub fn export(
             let label = format!("{}_{}", m.kind, slot);
             let scope = if m.instance { "" } else { "static " };
             let asynchronous = if m.is_async { " async" } else { "" };
-            writeln!(source, "    {scope}func {label}(...) {asynchronous} {{")?;
-            let mut item = json!({"slot":slot,"kind":m.kind,"instance":m.instance,"async":m.is_async,"target":m.implementation.map(|v|format!("{v:#x}"))});
-            let mut status = "unverified";
-            if !m.is_async
-                && let Some(pc) = m.implementation
-                && md.meta.sections.iter().any(|s| {
-                    s.flags & 0x8000_0400 != 0 && pc >= s.address && pc - s.address < s.size
-                })
-            {
-                status = "not_requested";
-                if attempted < method_limit
-                    && !session.out_of_budget()
-                    && source.len() < MAX_FRAGMENT / 2
-                {
-                    attempted += 1;
-                    let options = DecompileOptions {
-                        assume_entry: true,
-                        max_bytes: 16384,
-                        ..Default::default()
-                    };
-                    let result = decompile(session, &Subject::Address(pc), options);
-                    status = "unavailable";
-                    if let Ok(d) = result
-                        && let Some(body) = d["pseudocode"].as_str()
-                    {
-                        bodies += 1;
-                        status = if d["complete_text"] == true && d["analysis_status"] == "complete"
-                        {
-                            "complete"
-                        } else {
-                            "partial"
-                        };
-                        writeln!(
-                            source,
-                            "        // {pc:#x} ({status}, inferred native pseudocode)"
-                        )?;
-                        for row in body.lines() {
-                            writeln!(source, "        // {}", line(row))?;
-                        }
-                    }
-                }
-            }
-            if !matches!(status, "complete" | "partial") {
-                writeln!(source, "        // {status}")?;
-            }
-            source.push_str("    }\n");
+            let mut item = code.recover(
+                &mut project,
+                session,
+                &md.meta,
+                name,
+                &label,
+                m.implementation.filter(|_| !m.is_async),
+            )?;
+            let location = item["body_path"]
+                .as_str()
+                .or_else(|| item["body_status"].as_str())
+                .unwrap_or("unverified");
+            writeln!(
+                source,
+                "    {scope}func {label}(...){asynchronous} {{ /* {location} */ }}"
+            )?;
             ensure!(
                 source.len() <= MAX_FRAGMENT,
                 "Swift method listing size limit exceeded"
             );
-            item["body_status"] = json!(status);
+            item["slot"] = json!(slot);
+            item["kind"] = json!(m.kind);
+            item["instance"] = json!(m.instance);
+            item["async"] = json!(m.is_async);
             item["synthetic_name"] = json!(label);
             methods.push(item);
         }
@@ -479,6 +628,8 @@ pub fn export(
             usize::from(unresolved != 0 || ty.status != crate::macho_meta::MetaStatus::Complete);
         let declaration = json!({
             "status": ty.status, "layout": ty.layout(&md.meta), "fields": ty.fields,
+            "value_layout": value_layout, "instance_size": objc_class.map(|class|class.instance_size),
+            "runtime_name": objc_class.and_then(|class|class.name.as_ref()),
             "unresolved_types": unresolved, "conformances": protocols,
             "superclass": ty.superclass, "methods": methods, "problems": ty.problems,
             "overrides": ty.overrides, "generic": ty.generic,
@@ -503,53 +654,100 @@ pub fn export(
         project.add(name,p.address,"protocol",&source,json!({"status":p.status,"associated_types":p.associated_types,"requirements":p.requirements,"problems":p.problems}))?;
     }
     let mut linked = 0;
-    for (name, class, link) in classes {
-        let mut text = format!("@interface {}", line(name));
-        if let Some(base) = class.superclass.name() {
-            write!(text, " : {}", line(base))?;
+    for (raw, display, class, link) in classes {
+        let mut row = serde_json::to_value(class)?;
+        row["runtime_name"] = json!(raw);
+        let mut text = format!(
+            "// Runtime name: {}\n// Instance size: {} bytes (class_ro_t), own ivars start at {}\n",
+            line(raw),
+            class.instance_size,
+            class.instance_start
+        );
+        let mut fields = BTreeMap::new();
+        if let Some(ty) = link {
+            linked += 1;
+            let qualified = name_of(ty);
+            writeln!(text, "// Swift {} @ {:#x}", line(&qualified), ty.address)?;
+            row["swift_descriptor"] = json!(format!("{:#x}", ty.address));
+            row["swift_type"] = json!(qualified);
+            for f in &ty.fields {
+                fields
+                    .entry(f.name.as_str())
+                    .and_modify(|v| *v = None)
+                    .or_insert(f.type_name.as_ref().and_then(|t| t.demangled.as_deref()));
+            }
+        }
+        write!(text, "@interface {}", line(&display))?;
+        if let Some(base) = display_class(&class.superclass, &runtime_names) {
+            write!(text, " : {}", line(&base))?;
+            row["display_superclass"] = json!(base);
         }
         if !class.protocols.is_empty() {
             write!(text, " <{}>", line(&class.protocols.join(", ")))?;
         }
         text.push('\n');
-        if let Some((addr, qualified)) = link {
-            linked += 1;
-            writeln!(text, "// Swift {} @ {addr:#x}", line(qualified))?;
-        }
         if !class.ivars.is_empty() {
             text.push_str("{\n");
-            for ivar in &class.ivars {
+            for (i, ivar) in class.ivars.iter().enumerate() {
+                let swift = fields.get(ivar.name.as_str()).copied().flatten();
+                if let Some(ty) = swift {
+                    row["ivars"][i]["swift_type"] = json!(ty);
+                }
+                let (ty, basis) = match (swift, ivar.decoded_type.as_deref()) {
+                    (Some(t), _) => (t, "Swift reflection"),
+                    (_, Some(t)) if !t.is_empty() && t != "?" => (t, "ObjC encoding"),
+                    _ => ("/* unresolved */", "no type evidence"),
+                };
+                let offset = ivar.offset.map(|n| format!("+{n}, ")).unwrap_or_default();
                 writeln!(
                     text,
-                    "    {} {};",
-                    line(ivar.decoded_type.as_deref().unwrap_or("/* unknown */")),
-                    line(&ivar.name)
+                    "    {} {}; // {offset}{} bytes, {basis}",
+                    line(ty),
+                    line(&ivar.name),
+                    ivar.size
                 )?;
+                ensure!(
+                    text.len() <= MAX_FRAGMENT,
+                    "ivar listing size limit exceeded"
+                );
             }
             text.push_str("}\n");
         }
         header_members(&mut text, &class.properties, &class.methods)?;
         text.push_str("@end\n");
-        let mut row = serde_json::to_value(class)?;
-        if let Some((addr, qualified)) = link {
-            row["swift_descriptor"] = json!(format!("{addr:#x}"));
-            row["swift_type"] = json!(qualified);
-        }
-        project.add(name, class.address, "objc_class", &text, row)?;
+        code.objc(
+            &mut project,
+            session,
+            &md.meta,
+            &display,
+            &class.methods,
+            &mut row,
+        )?;
+        project.add(&display, class.address, "objc_class", &text, row)?;
     }
     for category in categories {
-        let owner = category.class.name().unwrap_or("Unknown");
+        let owner =
+            display_class(&category.class, &runtime_names).unwrap_or_else(|| "Unknown".into());
         let label = category.name.as_deref().unwrap_or("");
-        let mut text = format!("@interface {} ({})\n", line(owner), line(label));
+        let mut text = format!(
+            "// Runtime name: {}\n@interface {} ({})\n",
+            line(category.class.name().unwrap_or("?")),
+            line(&owner),
+            line(label)
+        );
         header_members(&mut text, &category.properties, &category.methods)?;
         text.push_str("@end\n");
-        project.add(
-            &format!("{owner}+{label}"),
-            category.address,
-            "objc_category",
-            &text,
-            serde_json::to_value(category)?,
+        let name = format!("{owner}+{label}");
+        let mut row = serde_json::to_value(category)?;
+        code.objc(
+            &mut project,
+            session,
+            &md.meta,
+            &name,
+            &category.methods,
+            &mut row,
         )?;
+        project.add(&name, category.address, "objc_category", &text, row)?;
     }
     for proto in objc_protocols {
         let name = proto.name.as_deref().unwrap_or("Unknown");
@@ -566,8 +764,13 @@ pub fn export(
             serde_json::to_value(proto)?,
         )?;
     }
-    let summary = json!({"binary_id":session.binary_id,"architecture":md.meta.architecture(),"swift_status":swift.status,"objc_status":md.objc.status,"objc_headers":headers,"linked_swift_classes":linked,"types":types.len(),"protocols":protocols.len(),"incomplete_types":incomplete,"methods_attempted":attempted,"method_bodies":bodies,"warnings":swift.warnings,"objc_warnings":md.objc.warnings});
+    let summary = json!({"binary_id":session.binary_id,"architecture":md.meta.architecture(),"swift_status":swift.status,"objc_status":md.objc.status,"objc_headers":headers,"linked_swift_classes":linked,"types":types.len(),"protocols":protocols.len(),"incomplete_types":incomplete,"methods_attempted":code.attempted,"method_bodies":code.bodies.len(),"layouts":storage.len(),"warnings":swift.warnings,"objc_warnings":md.objc.warnings});
+    if !code.links.is_empty() {
+        project.links.push_str("\n## Implementations\n\n");
+        project.links.push_str(&code.links);
+    }
     let mut index = summary.clone();
+    index["implementations"] = Value::Array(code.bodies);
     index["declarations"] = Value::Array(std::mem::take(&mut project.files));
     let links = std::mem::take(&mut project.links);
     project.write("README.md", links.as_bytes())?;

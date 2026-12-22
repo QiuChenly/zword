@@ -52,7 +52,19 @@ def facts(name, kind, fields):
         yield (name, kind, field)
 
 
-def score(root, mixed):
+def native_layouts(out):
+    # Compile only our two model files with a separate layout oracle, never
+    # an application under analysis or a recovered fragment.
+    here = Path(__file__).resolve().parent
+    oracle = out / 'layout-oracle'
+    subprocess.run(['xcrun', 'swiftc', '-O', '-whole-module-optimization', '-parse-as-library',
+                    '-module-name', 'TrailBook', here / 'Models.swift', here / 'Engine.swift',
+                    here / 'LayoutOracle.swift', '-o', oracle], check=True)
+    lines = subprocess.check_output([oracle], text=True).splitlines()
+    return {name: list(map(int, values.split(','))) for name, values in (s.split() for s in lines)}
+
+
+def score(root, mixed, layouts):
     data = json.loads((root / 'index.json').read_text())
     declarations = data['declarations']
     expected = dict(EXPECTED)
@@ -89,8 +101,25 @@ def score(root, mixed):
     assert by_name[T+'Catalog.Row']['path'] == 'Sources/TrailBook/Catalog/Row.swift'
     assert by_name[T+'Draft.Row']['path'] == 'Sources/TrailBook/Draft/Row.swift'
     assert by_name[T+'Tree']['generic'] and by_name[T+'Tree']['layout']['payload_cases'] == 2
+    assert by_name['Timeline']['runtime_name'] == '_TtC9TrailBook8Timeline'
+    timeline = (root / by_name['Timeline']['path']).read_text()
+    assert '@interface Timeline : Board' in timeline and '// Runtime name: _TtC9TrailBook8Timeline' in timeline
+    assert by_name[T+'Bucket']['value_layout'] is None
+    for name, expected in layouts.items():
+        layout = by_name[name]['value_layout']
+        assert layout is not None, name
+        actual = [layout['size'], layout['stride'], layout['alignment'], *layout['offsets']]
+        assert actual == expected, (name, actual, expected)
+    for impl in data['implementations']:
+        assert (root / impl['body_path']).is_file()
+        assert impl['body_path'] in (root / 'README.md').read_text()
     if mixed:
         assert by_name['TBPresenter']['swift_descriptor'] == by_name[T+'Presenter']['descriptor']
+        presenter = (root / by_name['TBPresenter']['path']).read_text()
+        assert 'Swift.String caption;' in presenter and 'Swift.Optional<TrailBook.Catalog.Row> current;' in presenter
+        assert [(v['offset'], v['size']) for v in by_name['TBPresenter']['ivars']] == [(8, 16), (24, 56)]
+        assert by_name['TBPresenter']['instance_size'] == 80
+        assert any(m['method'] == 'decorate:' and m['owner'] == 'TBPresenter' for m in data['implementations'])
         badge = by_name['TBBadge']
         assert badge['kind'] == 'objc_class' and 'TBLabel' in badge['protocols']
         assert 'formattedTitle' in (root / badge['path']).read_text()
@@ -113,12 +142,20 @@ def main():
         parser.error('at least one round is required')
     out = args.output.resolve()
     subprocess.run([Path(__file__).with_name('build.sh').resolve(), out, args.arch], check=True)
+    layouts = native_layouts(out)
+    assert len(layouts) == 9
     for variant in ['Pure', 'Mixed']:
         image = out / variant
         nm = subprocess.check_output(['xcrun', 'nm', '-U', image], text=True)
         assert '$s9TrailBook' not in nm and 'TrailBook' not in nm
         print(args.arch, variant, 'remaining defined symbols', len(nm.splitlines()))
-        project = [args.zword.resolve(), 'swift-project', image, '--store', out / 'store', '--method-limit', '16']
+        project = [args.zword.resolve(), 'swift-project', image, '--store', out / 'store', '--method-limit', '32']
+        if variant == 'Mixed':
+            single = out / 'Focused'
+            subprocess.run(project + ['--filter', 'Presenter', '--method', 'decorate:', '--output', single],
+                           check=True, capture_output=True)
+            methods = json.loads((single / 'index.json').read_text())['implementations']
+            assert [m['method'] for m in methods] == ['decorate:']
         times = []
         baseline = None
         for i in range(args.rounds):
@@ -126,7 +163,7 @@ def main():
             start = time.perf_counter()
             subprocess.run(project + ['--output', root], stdout=subprocess.PIPE, check=True)
             times.append(time.perf_counter() - start)
-            score(root, variant == 'Mixed')
+            score(root, variant == 'Mixed', layouts)
             result = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
             if baseline is None:
                 baseline = result

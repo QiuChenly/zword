@@ -1968,8 +1968,11 @@ enum Command {
         /// Qualified type or module name substring, case insensitive.
         #[arg(long)]
         filter: Option<String>,
-        /// Maximum synchronous vtable implementations to decompile (0 for declarations only).
-        #[arg(long, default_value_t = 16)]
+        /// Select one Objective-C selector or generated Swift slot name for decompilation.
+        #[arg(long)]
+        method: Option<String>,
+        /// Maximum native method implementations to decompile (0 for declarations only).
+        #[arg(long, default_value_t = 32)]
         method_limit: usize,
     },
     /// Objective-C and Swift metadata of a Mach-O image (classes, methods,
@@ -4776,11 +4779,18 @@ fn run(command: Command) -> Result<()> {
             mut target,
             output,
             filter,
+            method,
             method_limit,
         } => {
             target.budget_ms.get_or_insert(onecall::MAX_BUDGET_MS);
             target.run(|session| {
-                onecall::swift_project::export(session, &output, filter.as_deref(), method_limit)
+                onecall::swift_project::export(
+                    session,
+                    &output,
+                    filter.as_deref(),
+                    method.as_deref(),
+                    method_limit,
+                )
             })?
         }
         Command::Metadata {
