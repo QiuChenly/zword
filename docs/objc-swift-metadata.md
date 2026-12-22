@@ -86,6 +86,20 @@ The header uses a linked Swift class name for `_Tt` runtime spellings and record
 
 On macOS with Xcode, run `python3 tests/fixtures/swift_project/check.py target/release/zword /tmp/TrailBook-check --arch x86_64` with a fresh destination. Repeat with `--arch arm64` and a different destination. The harness builds pure Swift and mixed fixtures with whole-module optimization, strips the executables and checks the index against explicit source expectations over three rounds. The score includes one fact per qualified Swift declaration and one per stored field or enum case with its type and storage. Checks for inheritance, linked headers, methods and collisions run separately. This score does not measure executable equivalence or recovered source lines.
 
+### Checking instance variable types
+
+`swift-project` follows symbolic Objective-C protocol references when the name in `protocol_t` agrees with the Swift spelling. A bound Swift protocol or nominal descriptor must have zero addend. The reader also handles class-constrained protocol compositions, isolated closure parameters and single-substitution extended existential shapes. Nested symbolic types retain generic arguments on their owning context. The Objective-C decoder accepts `^?` inside a named record to recover its outer tag. The callback signature remains unknown.
+
+On macOS, run this check against an unfiltered project and its original input. Select the same slice that produced the project.
+
+```sh
+python3 -I scripts/check-macho-ivars.py ./AppBinary ./Recovered --arch x86_64 --minimum 99
+```
+
+The script counts instance variables from Apple's `otool -ov` class list, resolves pointers with `dyld_info`, and reads Swift field records separately from Zword. It checks the class address, ivar name, size, available offset, runtime encoding and type spelling. For Swift it also checks the descriptor address and compares type expressions using `swift-demangle --type --no-sugar` with stand-ins for symbolic references. For Objective-C it checks the outer `@encode` type including tag and pointer depth. The script reports aggregate counts only.
+
+`abi_agreement_percent` divides matching records by all class-list ivars plus extra project entries. Missing records, unresolved fields, unverified reference types and mismatches earn no credit. A result below the threshold or an extra entry returns a nonzero exit code. This check assumes 64-bit little-endian Darwin, standard ivar lists, the documented Xcode tool formats and readable fixups. It measures agreement with the available binary metadata. Compiler-erased names, typedefs, block signatures and original method semantics are outside the score. For a comparison against known source declarations, run the separate `check_ivar_types.py` fixture described in [the fixture guide](../tests/fixtures/swift_project/README.md).
+
 ## Chained fixups
 
 In an image with loader fixups (`LC_DYLD_CHAINED_FIXUPS` or `LC_DYLD_INFO` opcodes), a pointer slot holds a chain entry or a placeholder. `pointer_source` reads such slots through the decoded fixup table of `src/macho_fixups.rs` (`FixupPointers`): a rebase gives its target and, on arm64e, its signing key and discriminator; a bind gives the imported symbol (`_OBJC_CLASS_$_NSObject` becomes the superclass `NSObject`). When the table is partial, a slot it does not list is reported unreadable instead of being taken at its stored value; when it failed or is missing, the answer is `unsupported` with only the observed section facts (declared list sizes, stub addresses).

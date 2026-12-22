@@ -664,6 +664,25 @@ fn type_encodings_decode_only_when_unambiguous() {
     assert_eq!(decode("@\"NSString\"").as_deref(), Some("NSString *"));
     assert_eq!(decode("@\"<NSCopying>\"").as_deref(), Some("id<NSCopying>"));
     assert_eq!(decode("^{CGPoint=dd}").as_deref(), Some("struct CGPoint *"));
+    for enc in ["^{Codec=^^?}", "^{Codec=\"cb\"^?{Info=^?[2^?]}i}"] {
+        assert_eq!(decode(enc).as_deref(), Some("struct Codec *"));
+    }
+    assert_eq!(
+        decode("r^{Codec=^?}").as_deref(),
+        Some("const struct Codec *")
+    );
+    for enc in [
+        "^?",
+        "^^?",
+        "?",
+        "{?=^?}",
+        "^{Codec=?}",
+        "^{Codec=^?",
+        "^{Codec=^?Z}",
+        "^{Codec=^?}i",
+    ] {
+        assert_eq!(decode(enc), None, "{enc}");
+    }
     assert_eq!(decode("[4i]").as_deref(), Some("int[4]"));
     assert_eq!(decode("r*").as_deref(), Some("const char *"));
     assert_eq!(decode("@?").as_deref(), Some("id /* block */"));

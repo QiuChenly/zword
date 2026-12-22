@@ -386,21 +386,88 @@ impl<'a> Parser<'a> {
             0x01 => self.context_name(target, 0),
             0x02 => match self.pointers.read_ptr(target) {
                 PtrRead::Target { address, .. } => self.context_name(address, 0),
-                PtrRead::Bind { symbol, .. } => {
-                    symbol.map(|symbol| match demangle_swift::demangle(&symbol) {
-                        Demangled::Full(text) => text
-                            .strip_prefix("nominal type descriptor for ")
-                            .unwrap_or(&text)
-                            .to_owned(),
-                        _ => symbol,
-                    })
-                }
+                PtrRead::Bind {
+                    symbol: Some(symbol),
+                    addend: 0,
+                    ..
+                } => match demangle_swift::demangle(&symbol) {
+                    Demangled::Full(text) if !text.contains(" with unmangled suffix ") => text
+                        .strip_prefix("nominal type descriptor for ")
+                        .or_else(|| text.strip_prefix("protocol descriptor for "))
+                        .map(str::to_owned),
+                    _ => None,
+                },
                 _ => None,
             },
+            0x0a | 0x0b => self.existential_shape(kind, target),
+            0x0c => self.objc_protocol_name(target),
             _ => None,
         };
         self.nesting.set(nesting);
         name
+    }
+
+    /// A symbolic ObjC protocol record pairs a reference to protocol_t with a
+    /// Swift reflection name. Verify both independently before using the name.
+    fn objc_protocol_name(&self, record: u64) -> Option<String> {
+        self.meta.bytes(record, 8)?;
+        let slot = self.meta.relative_nonnull(record)??;
+        let name_at = self.meta.relative_nonnull(record.checked_add(4)?)??;
+        if !self.meta.in_section(slot, "__objc_protorefs")
+            || slot % 8 != 0
+            || !self.meta.in_section(name_at, "__swift5_typeref")
+        {
+            return None;
+        }
+        let protocol = self.pointers.read_ptr(slot).target()?;
+        let size = self.meta.u32(protocol.checked_add(64)?)?;
+        if size < 72 || protocol % 8 != 0 {
+            return None;
+        }
+        self.meta.bytes(protocol, 72)?;
+        let raw = self
+            .meta
+            .c_string(self.pointers.read_ptr(protocol.checked_add(8)?).target()?)?;
+        let spelling = self.meta.c_string(name_at)?;
+        let expected = match raw.strip_prefix("_TtP") {
+            Some(payload) if payload.ends_with('_') => format!("{payload}p"),
+            _ if !raw.is_empty() => format!("So{}{raw}_p", raw.len()),
+            _ => return None,
+        };
+        if spelling != expected {
+            return None;
+        }
+        // These are self-contained spellings. Disallow nested references.
+        demangle_swift::demangle_type(spelling.as_bytes(), name_at, None)
+            .text()
+            .map(str::to_owned)
+    }
+
+    /// Unique shapes point at the descriptor directly. Non-unique shapes
+    /// start with a relative reference to a shared cache variable.
+    fn existential_shape(&self, kind: u8, target: u64) -> Option<String> {
+        let shape = if kind == 0x0b {
+            target.checked_add(4)?
+        } else {
+            target
+        };
+        // Only the single-parameter shape with one same-type requirement.
+        // This decoder cannot substitute arbitrary requirements or packs.
+        self.meta.bytes(shape, 44)?;
+        if self.meta.u32(shape)? != 0x1900
+            || self.meta.u16(shape + 8)? != 2
+            || self.meta.u16(shape + 10)? != 2
+            || self.meta.u32(shape + 16)? != 1
+            || self.meta.u32(shape + 20)? != 1
+            || self.meta.u32(shape + 24)? != 1
+        {
+            return None;
+        }
+        let at = self.meta.relative_nonnull(shape.checked_add(4)?)??;
+        if !self.meta.in_section(at, "__swift5_typeref") {
+            return None;
+        }
+        demangle_swift::single_constraint_shape(self.meta.c_string(at)?)
     }
 
     fn relative_type_name(&self, field: u64) -> Option<TypeName> {

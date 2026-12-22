@@ -51,7 +51,7 @@ impl Cursor<'_> {
 }
 
 /// Decode one type at the cursor.
-fn decode_type(cursor: &mut Cursor<'_>, depth: usize) -> Option<String> {
+fn decode_type(cursor: &mut Cursor<'_>, depth: usize, inside_named_record: bool) -> Option<String> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -119,8 +119,15 @@ fn decode_type(cursor: &mut Cursor<'_>, depth: usize) -> Option<String> {
             }
             _ => "id".to_owned(),
         },
+        // Clang emits ^? for an opaque callback pointer. It has a known
+        // boundary inside a named aggregate whose members we skip. Never
+        // infer the callback's signature or accept it as a top-level type.
+        b'^' if inside_named_record && cursor.peek() == Some(b'?') => {
+            cursor.at += 1;
+            String::new()
+        }
         b'^' => {
-            let inner = decode_type(cursor, depth + 1)?;
+            let inner = decode_type(cursor, depth + 1, inside_named_record)?;
             if inner.ends_with('*') {
                 format!("{inner}*")
             } else {
@@ -129,7 +136,7 @@ fn decode_type(cursor: &mut Cursor<'_>, depth: usize) -> Option<String> {
         }
         b'[' => {
             let count = cursor.digits()?;
-            let inner = decode_type(cursor, depth + 1)?;
+            let inner = decode_type(cursor, depth + 1, inside_named_record)?;
             if cursor.next()? != b']' {
                 return None;
             }
@@ -155,7 +162,11 @@ fn decode_type(cursor: &mut Cursor<'_>, depth: usize) -> Option<String> {
                         }
                         cursor.at += 1;
                     }
-                    decode_type(cursor, depth + 1)?;
+                    decode_type(
+                        cursor,
+                        depth + 1,
+                        inside_named_record || (!name.is_empty() && name != "?"),
+                    )?;
                 }
             }
             if cursor.next()? != close {
@@ -190,7 +201,7 @@ pub fn decode(encoding: &str) -> Option<String> {
         bytes: encoding.as_bytes(),
         at: 0,
     };
-    let text = decode_type(&mut cursor, 0)?;
+    let text = decode_type(&mut cursor, 0, false)?;
     (cursor.at == encoding.len()).then_some(text)
 }
 
@@ -206,7 +217,7 @@ pub fn method_types(types: &str) -> Option<Vec<String>> {
     };
     let mut out = Vec::new();
     while cursor.peek().is_some() {
-        out.push(decode_type(&mut cursor, 0)?);
+        out.push(decode_type(&mut cursor, 0, false)?);
         cursor.skip_offset();
         if out.len() > 64 {
             return None;

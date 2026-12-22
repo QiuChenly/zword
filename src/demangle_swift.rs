@@ -132,6 +132,44 @@ pub fn demangle_type(
     }
 }
 
+/// Decode `any P<Self.P.Member == A>` as the qualified associated type
+/// `P.Member`. The `Xj` operator supplies the concrete substitution later.
+/// Require the member's explicit protocol to match the entire protocol list.
+pub(crate) fn single_constraint_shape(spelling: &str) -> Option<String> {
+    let prefix = spelling.strip_suffix("Rts_XP")?;
+    if spelling.len() > MAX_SYMBOL_BYTES {
+        return None;
+    }
+    let mut machine = Machine::new(prefix.as_bytes(), None);
+    machine.operators().ok()?;
+    if machine.pos != prefix.len() || machine.stack.len() != 4 {
+        return None;
+    }
+    let protocol = machine.pop_protocol().ok()?;
+    let member = machine.pop_kind(K::Identifier)?;
+    let argument = machine.pop_kind(K::Type)?;
+    let list = machine.pop_kind(K::Type)?;
+    let arg = argument.children.first()?;
+    let protocols = list.children.first()?;
+    if arg.kind != K::GenericParam
+        || arg.index != 0
+        || arg.depth != 0
+        || protocols.kind != K::ProtocolList
+        || protocols.children.len() != 1
+    {
+        return None;
+    }
+    let mut base = Printer::default();
+    let mut owner = Printer::default();
+    base.node(&protocols.children[0], 0).ok()?;
+    owner.node(&protocol, 0).ok()?;
+    let member = member.text.as_deref()?;
+    if base.out != owner.out || member.contains('.') || member.is_empty() {
+        return None;
+    }
+    Some(format!("{}.{member}", base.out))
+}
+
 /// Length of a mangled type name starting at `bytes[0]`: up to the NUL,
 /// skipping the payloads of symbolic references (which may hold zeros).
 pub fn mangled_name_length(bytes: &[u8]) -> Option<usize> {
@@ -209,6 +247,10 @@ enum K {
     ExistentialMetatype,
     ProtocolList,
     ProtocolListWithAnyObject,
+    ProtocolListWithClass,
+    Isolated,
+    ExistentialShape,
+    ConstrainedExistential,
     Builtin,
     GenericParam,
     GenericSignature,
@@ -506,6 +548,7 @@ impl<'a> Machine<'a> {
             b'Y' => match self.next() {
                 Some(b'a') => self.node(K::Async, None, vec![]),
                 Some(b'b') => self.node(K::Sendable, None, vec![]),
+                Some(b'i') => self.wrap_type(K::Isolated),
                 Some(b'c') => {
                     let actor = self
                         .pop_kind(K::Type)
@@ -585,6 +628,9 @@ impl<'a> Machine<'a> {
             .ok_or("symbolic reference overflows")?;
         let name = resolver(kind, target)
             .ok_or_else(|| format!("unresolved symbolic reference {kind:#x} to {target:#x}"))?;
+        if matches!(kind, 0x0a | 0x0b) {
+            return self.node(K::ExistentialShape, Some(&name), vec![]);
+        }
         let node = self.node(K::SymbolicName, Some(&name), vec![])?;
         let ty = self.ty(node)?;
         self.substitutions.push(ty.clone());
@@ -873,6 +919,25 @@ impl<'a> Machine<'a> {
             let args = lists.pop().unwrap_or_default();
             let list = self.node(K::TypeList, None, args)?;
             self.node(K::BoundGeneric, None, vec![base, list])?
+        } else if nominal.kind == K::SymbolicName {
+            // A descriptor resolves to a single qualified name, with no
+            // context nodes for bind_nested to visit. Rebuild just the
+            // named levels that have argument lists, keeping empty lists.
+            let name = nominal.text.as_deref().ok_or("unnamed generic type")?;
+            let parts: Vec<_> = name.rsplitn(lists.len() + 1, '.').collect();
+            if parts.len() != lists.len() + 1 || parts.iter().any(|part| part.is_empty()) {
+                return Err("generic levels disagree with the symbolic context".into());
+            }
+            let mut context = self.node(K::SymbolicName, Some(parts[lists.len()]), vec![])?;
+            for i in (0..lists.len()).rev() {
+                let ident = self.node(K::Identifier, Some(parts[i]), vec![])?;
+                context = self.node(K::DependentMemberType, None, vec![context, ident])?;
+                if !lists[i].is_empty() {
+                    let args = self.node(K::TypeList, None, std::mem::take(&mut lists[i]))?;
+                    context = self.node(K::BoundGeneric, None, vec![context, args])?;
+                }
+            }
+            context
         } else {
             // Lists run innermost first; outer types take the later lists.
             self.bind_nested(nominal, &lists, 0)?
@@ -997,6 +1062,26 @@ impl<'a> Machine<'a> {
                 let list = self.protocol_list()?;
                 let any = self.node(K::ProtocolListWithAnyObject, None, vec![list])?;
                 self.ty(any)
+            }
+            Some(b'c') => {
+                let class = self.pop_kind(K::Type).ok_or("Xc without a superclass")?;
+                if !matches!(
+                    class.children[0].kind,
+                    K::Class | K::SymbolicName | K::BoundGeneric
+                ) {
+                    return Err("invalid superclass in a protocol composition".into());
+                }
+                let list = self.protocol_list()?;
+                let composition = self.node(K::ProtocolListWithClass, None, vec![class, list])?;
+                self.ty(composition)
+            }
+            Some(b'j') => {
+                let argument = self.pop_kind(K::Type).ok_or("Xj without a substitution")?;
+                let shape = self
+                    .pop_kind(K::ExistentialShape)
+                    .ok_or("Xj without a shape")?;
+                let node = self.node(K::ConstrainedExistential, None, vec![shape, argument])?;
+                self.ty(node)
             }
             Some(b'w') => self.wrap_type(K::Weak),
             Some(b'o') => self.wrap_type(K::Unowned),
@@ -1856,13 +1941,39 @@ impl Printer {
                     self.list(&node.children, " & ", d)?;
                 }
             }
+            K::Isolated => {
+                self.text("isolated ");
+                self.node(&node.children[0], d)?;
+            }
+            K::ProtocolListWithClass => {
+                self.node(&node.children[0], d)?;
+                let list = &node.children[1];
+                if !list.children.is_empty() {
+                    self.text(" & ");
+                    self.list(&list.children, " & ", d)?;
+                }
+            }
+            K::ConstrainedExistential => {
+                let path = node.children[0]
+                    .text
+                    .as_deref()
+                    .ok_or("missing constraint")?;
+                let (base, _) = path.rsplit_once('.').ok_or("unqualified constraint")?;
+                self.text("any ");
+                self.text(base);
+                self.text("<Self.");
+                self.text(path);
+                self.text(" == ");
+                self.node(&node.children[1], d)?;
+                self.text(">");
+            }
             K::ProtocolListWithAnyObject => {
                 let list = &node.children[0];
                 if !list.children.is_empty() {
                     self.list(&list.children, " & ", d)?;
                     self.text(" & ");
                 }
-                self.text("AnyObject");
+                self.text("Swift.AnyObject");
             }
             K::GenericParam => self.text(&generic_param_name(node.depth, node.index)),
             K::DependentMemberType => {

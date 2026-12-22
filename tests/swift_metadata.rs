@@ -185,6 +185,84 @@ fn parsed(m: &MachO) -> swift::SwiftMetadata {
     swift::parse(&meta, &PlainPointers { meta: &meta })
 }
 
+fn shape_field(m: &MachO) -> Option<String> {
+    parsed(m)
+        .types
+        .into_iter()
+        .find(|ty| ty.name.as_deref() == Some("Shape"))?
+        .fields
+        .into_iter()
+        .next()?
+        .type_name?
+        .demangled
+}
+
+#[test]
+fn objc_protocol_symbolic_reference_needs_agreeing_names() {
+    let mut m = fixture();
+    m.section("__DATA_CONST", "__objc_protorefs", 0x3000, 8, 0);
+    m.section("__DATA", "__data", 0x3100, 96, 0);
+    m.section("__TEXT", "__objc_classname", 0x3200, 64, S_CSTRING_LITERALS);
+    m.bytes(a(0x2830), &[0x0c]);
+    m.rel(a(0x2831), a(0x2130));
+    m.string(a(0x2835), "_pSgXw");
+    m.rel(a(0x2130), a(0x3000));
+    m.rel(a(0x2134), a(0x2800));
+    m.u64(a(0x3000), a(0x3100));
+    m.u64(a(0x3108), a(0x3200));
+    m.u32(a(0x3140), 96);
+    m.string(a(0x3200), "NSCopying");
+    m.string(a(0x2800), "So9NSCopying_p");
+    assert_eq!(
+        shape_field(&m).as_deref(),
+        Some("weak Swift.Optional<__C.NSCopying>")
+    );
+    m.string(a(0x3200), "_TtP4main8Drawable_");
+    assert_eq!(shape_field(&m), None);
+    m.string(a(0x2800), "4main8Drawable_p");
+    assert_eq!(
+        shape_field(&m).as_deref(),
+        Some("weak Swift.Optional<main.Drawable>")
+    );
+    m.u32(a(0x3140), 8);
+    assert_eq!(shape_field(&m), None);
+    m.u32(a(0x3140), 96);
+    m.u64(a(0x3000), 0);
+    assert_eq!(shape_field(&m), None);
+    m.u64(a(0x3000), a(0x3100));
+    m.rel(a(0x2130), a(0x3180));
+    assert_eq!(shape_field(&m), None);
+}
+
+#[test]
+fn constrained_existential_shapes_need_one_verified_substitution() {
+    for (kind, offset) in [(0x0a, 0), (0x0b, 4)] {
+        let mut m = fixture();
+        m.section("__TEXT", "__swift5_typeref", 0x3000, 96, 0);
+        m.bytes(a(0x2830), &[kind]);
+        m.rel(a(0x2831), a(0x2140));
+        m.string(a(0x2835), "SiXj");
+        let shape = a(0x2140 + offset);
+        m.u32(shape, 0x1900);
+        m.rel(shape + 4, a(0x3000));
+        m.u32(shape + 8, 0x20002);
+        m.u32(shape + 12, 3);
+        for i in [16, 20, 24] {
+            m.u32(shape + i, 1);
+        }
+        m.string(a(0x3000), "4main8Drawable_px5ImageAaBPRts_XP");
+        assert_eq!(
+            shape_field(&m).as_deref(),
+            Some("any main.Drawable<Self.main.Drawable.Image == Swift.Int>")
+        );
+        m.string(a(0x3000), "4main8Drawable_px5Image4main5OtherPRts_XP");
+        assert_eq!(shape_field(&m), None);
+        m.string(a(0x3000), "4main8Drawable_px5ImageAaBPRts_XP");
+        m.u16(shape + 10, 3);
+        assert_eq!(shape_field(&m), None);
+    }
+}
+
 #[test]
 fn conformance_binds_need_an_exact_nominal_descriptor() {
     use zword::macho_meta::{PointerSource, PtrRead};
@@ -218,6 +296,38 @@ fn conformance_binds_need_an_exact_nominal_descriptor() {
         assert_eq!(c.conforming_type.as_deref(), expected);
         assert_eq!(c.type_descriptor, None);
         assert_eq!(c.status == MetaStatus::Complete, expected.is_some());
+    }
+
+    // An indirect field reference can name a protocol as well as a nominal
+    // type. An accessor, a shifted bind or an arbitrary import is not a type.
+    let mut field = fixture();
+    field.bytes(a(0x2830), &[0x02]);
+    field.rel(a(0x2831), a(0x2180));
+    field.string(a(0x2835), "_pSg");
+    let meta = MachoMeta::from_file_bytes(&field.finish()).unwrap();
+    for (symbol, addend, expected) in [
+        ("_$ss5ErrorMp", 0, Some("Swift.Optional<Swift.Error>")),
+        ("_$ss5ErrorMp", 4, None),
+        ("_$ss5ErrorMp.unrelated", 0, None),
+        ("_$s4main3FooVMa", 0, None),
+        ("_other", 0, None),
+    ] {
+        let result = swift::parse(&meta, &Bound(symbol, addend));
+        let shape = result
+            .types
+            .iter()
+            .find(|ty| ty.name.as_deref() == Some("Shape"))
+            .unwrap();
+        assert_eq!(
+            shape.fields[0]
+                .type_name
+                .as_ref()
+                .unwrap()
+                .demangled
+                .as_deref(),
+            expected,
+            "{symbol}"
+        );
     }
 }
 

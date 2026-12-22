@@ -28,6 +28,36 @@ fn closure_fields_keep_global_actor_sendability_and_effects() {
 }
 
 #[test]
+fn nested_symbolic_generics_keep_outer_arguments() {
+    let resolve = |_, _| Some("main.Box.Inner".to_owned());
+    for (suffix, expected) in [
+        ("ySi_G", Some("main.Box<Swift.Int>.Inner")),
+        ("y_SSG", Some("main.Box.Inner<Swift.String>")),
+        ("ySi_SSG", Some("main.Box<Swift.Int>.Inner<Swift.String>")),
+        ("ySi_SS_SbG", None),
+    ] {
+        let bytes = [b"\x01\0\0\0\0".as_slice(), suffix.as_bytes()].concat();
+        assert_eq!(demangle_type(&bytes, 0, Some(&resolve)).text(), expected);
+    }
+    assert_eq!(full("$syXl"), "Swift.AnyObject");
+}
+
+#[test]
+fn isolated_arguments_and_class_bound_compositions() {
+    assert_eq!(
+        full("$sy4main5StoreCYiYaYbKc"),
+        "@Sendable (isolated main.Store) async throws -> ()"
+    );
+    assert_eq!(
+        full("$sSo9NSCopying_So8NSObjectCXc"),
+        "__C.NSObject & __C.NSCopying"
+    );
+    for bad in ["Yi", "Xc", "So9NSCopying_SiXc", "SiXj"] {
+        assert!(demangle_type(bad.as_bytes(), 0, None).text().is_none());
+    }
+}
+
+#[test]
 fn swift_reference_storage_qualifiers() {
     for (suffix, spelling) in [("Xw", "weak"), ("Xo", "unowned"), ("Xu", "unowned(unsafe)")] {
         assert_eq!(
