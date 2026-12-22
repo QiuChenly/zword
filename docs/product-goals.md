@@ -39,7 +39,7 @@
 
 ## 已验证的入口与范围
 
-- 已在 Intel Mac 构建并校验本地 ad-hoc 签名的应用包，内置引擎版本 `9b6036616a34`。Release 与同一提交的调试版跑完 12/12 组自建回归，逐项结果一致。使用 `--baseline-engine` 对照的 12/12 份工程没有丢失表达式。包内 CLI 在 x86_64、arm64 各 31/31 个支持的方法入口上，首次文本、详细 JSON 和导出视图一致。含带符号与去符号版本的重复方法。这是查询一致性检查。原生窗口测试脚本已做类型检查，当前锁屏和显示器休眠，未完成原生交互验收。
+- 已在 Intel Mac 构建并校验本地 ad-hoc 签名的应用包，内置引擎版本 `6a5bb788e739`。Release 与同一提交的调试版跑完 12/12 组自建回归，逐项结果一致。使用 `--baseline-engine` 对照的 12/12 份工程没有丢失表达式。包内 CLI 在 x86_64、arm64 各 31/31 个支持的方法入口上，首次文本、详细 JSON 和导出视图一致。Swift macOS 15 直接访问器 3/3 保持具体类型，macOS 13 仍 0/3 并保留 `swift_partial`。Qt dispatcher 的 local case 证据已在两个架构保存，未增加独立方法分母。带符号与去符号版本的字段、调用、指令证据一致。这是查询一致性检查。原生窗口测试脚本已做类型检查，当前锁屏和显示器休眠，未完成原生交互验收。
 - `cargo test --lib` 默认测试在并行负载下通过 4,461 项、超时 1 项、忽略 30 项。`function_index::tests::twenty_thousand_costly_names_are_indexed_within_a_fixed_bound_on_work` 保持 60 秒限制单独复测通过，耗时 52.60 秒。另有 29/29 项定向测试（含本地 TrailBook）和 95/95 项集成测试通过。`rust-objcopy` 仍有加载 `libLLVM.dylib` 的警告。
 - 从[桌面说明](../desktop/README.md)执行 `scripts/verify-studio-fixtures.py`。x86_64、arm64 各自的 TrailBook 纯 Swift 声明和字段为 67/68、混合项目为 70/71。以导出方法列表为分母，纯 Swift 可读表达式 7/15，混合 9/25（8 条 Swift、1 条 Objective-C）。每个版本各有 6 条 Swift 访问器来自 IR。原生分析完整行仍分别为 0/15、1/25。未把独立列出的 override 描述符当作已恢复的实现。FieldBook 源码字段 121/121、独立 ABI 122/122。
 - `scripts/compare-studio-views.py` 用相同二进制逐方法对照。相对 `095369611245`，两种架构各自的纯 Swift、混合、Accessors、Plan 分别新增 4、4、6、2 个表达式，没有丢失。两种 TrailBook 各有 2 个整数访问器从文本识别改为 IR 验证。原始 Accessors 5/13 行、加入 Ledger 后 10/19 行、Plan 2/3 行可读。5/5 与 1/1 个反例保留原始逻辑。每个切片的 Ledger 5/6 个方法在 Intel Mac 宿主完成 11,600/11,600 次对照，Plan 2/3 个方法完成 4,640/4,640 次。仅解释自建样本的受限表达式，与单独编译的原始 Objective-C 实现比较。未执行 Arm 目标库。
