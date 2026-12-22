@@ -18,6 +18,103 @@ pub struct Project {
     qt: bool,
 }
 
+/// Only project-issued IDs carry a declaration index and a method index.
+/// Native C++ IDs use method:<address>:<name>, including names with `::`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MethodKey<'a> {
+    pub group: &'a str,
+    pub owner: &'a str,
+    index: usize,
+}
+
+impl<'a> MethodKey<'a> {
+    pub fn parse(id: &'a str) -> Option<Self> {
+        let (owner, index) = id.strip_prefix("method:")?.rsplit_once(':')?;
+        let (group, decl) = owner.split_once(':')?;
+        if !matches!(group, "swift" | "objc" | "qt")
+            || ![decl, index]
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        decl.parse::<usize>().ok()?;
+        Some(Self {
+            group,
+            owner,
+            index: index.parse().ok()?,
+        })
+    }
+}
+
+#[test]
+fn project_method_keys_require_a_known_group_and_two_indices() {
+    for group in ["swift", "objc", "qt"] {
+        let id = format!("method:{group}:20:7");
+        let key = MethodKey::parse(&id).unwrap();
+        assert_eq!(key.owner, format!("{group}:20"));
+        assert_eq!(key.index, 7);
+    }
+    for id in [
+        "method:0x1234:Demo::read",
+        "method:-:foo",
+        "method:objc:1:",
+        "method:swift:1:2:3",
+        "method:qt:1:-1",
+        "method:cpp:1:2",
+        "method:objc::2",
+        "slot:0x111:0",
+    ] {
+        assert!(MethodKey::parse(id).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn qt_links_keep_unresolved_methods_and_distinguish_shared_overloads() {
+    let workspace = tempfile::tempdir().unwrap();
+    let tree = workspace.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("Demo.hpp"), "struct Demo;\n").unwrap();
+    let project = Project {
+        workspace,
+        qt: true,
+        index: json!({"declarations":[{
+            "name":"Demo", "path":"Demo.hpp", "dispatcher":"0x2000", "methods":[
+                {"name":"select","arguments":[{"ty":"int"}], "target":"0x2000", "code_kind":"dispatcher"},
+                {"name":"select","arguments":[{"ty":"QString"}], "target":"0x2000", "code_kind":"dispatcher"},
+                {"name":"refresh","arguments":[]}
+            ]
+        }]}),
+    };
+    let data = project.declaration(&Target::default(), "qt:0").unwrap();
+    let links = rows(&data["related"]);
+    assert_eq!(links.len(), 3);
+    for (i, ty) in ["int", "QString"].iter().enumerate() {
+        let key = MethodKey::parse(links[i]["id"].as_str().unwrap()).unwrap();
+        assert!(
+            links[i]["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("select({ty})"))
+        );
+        assert_eq!(
+            project.method(key, "0x2000").unwrap().1["arguments"][0]["ty"],
+            *ty
+        );
+        assert!(project.method(key, "0x2004").is_err());
+    }
+    assert_eq!(links[2]["name"], "refresh");
+    assert!(links[2].get("address").is_none());
+}
+
+fn declaration_methods(row: &Value) -> impl Iterator<Item = &Value> {
+    let methods = &row["methods"];
+    rows(&methods["instance"])
+        .iter()
+        .chain(rows(&methods["class"]))
+        .chain(rows(methods))
+}
+
 fn belongs(row: &Value, section: &str) -> bool {
     let objc = row["kind"].as_str().is_some_and(|s| s.starts_with("objc_"));
     match section {
@@ -207,11 +304,7 @@ impl Project {
         } else {
             "swift"
         };
-        let mut methods = Vec::new();
-        for slot in ["instance", "class"] {
-            methods.extend(rows(&row["methods"][slot]));
-        }
-        methods.extend(rows(&row["methods"]));
+        let methods: Vec<_> = declaration_methods(row).take(513).collect();
         let mut accessors = std::collections::HashMap::<String, Vec<Value>>::new();
         let observed = lock(&target.accesses);
         let descriptor = address(row).unwrap_or_default();
@@ -221,13 +314,33 @@ impl Project {
                 .or(m["synthetic_name"].as_str())
                 .or(m["name"].as_str());
             let address = hex(&m["target"]).or_else(|| hex(&m["imp"]));
-            if let (Some(name), Some(pc)) = (name, address) {
-                let detail = m["code_kind"]
-                    .as_str()
-                    .or(m["signature"].as_str())
-                    .or(m["kind"].as_str())
-                    .unwrap_or("method");
-                let mut link = json!({"kind":"method","id":format!("method:{key}:{j}"),"name":name,"parent":row["name"],"address":pc,"detail":detail});
+            if let Some(name) = name.filter(|s| !s.is_empty()) {
+                let detail = if self.qt {
+                    let args = rows(&m["arguments"])
+                        .iter()
+                        .map(|a| a["ty"].as_str().unwrap_or("?"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let kind = match m["code_kind"].as_str() {
+                        Some("dispatcher") => "共享分发器",
+                        Some("method") => "独立方法",
+                        _ => "仅声明",
+                    };
+                    format!("{name}({args}) · {kind}")
+                } else {
+                    m["signature"]
+                        .as_str()
+                        .or(m["kind"].as_str())
+                        .unwrap_or("method")
+                        .to_owned()
+                };
+                let mut link = json!({"kind":"method","id":format!("method:{key}:{j}"),"name":name,"parent":row["name"],"detail":detail});
+                let Some(pc) = address else {
+                    link["detail"] = json!(format!("{detail} · 未定位入口"));
+                    related.push(link);
+                    continue;
+                };
+                link["address"] = json!(pc);
                 if row["kind"] == "objc_class" && j < rows(&row["methods"]["instance"]).len() {
                     let binding = m["backing_ivar"].as_str();
                     let access = observed
@@ -268,7 +381,7 @@ impl Project {
             notes.push("仅列出前 512 个方法链接。".into());
         }
         if self.qt
-            && related.is_empty()
+            && !related.iter().any(|m| m["address"].is_string())
             && let Some(pc) = hex(&row["dispatcher"])
         {
             related.push(json!({"name":"qt_static_metacall","id":pc,"address":pc,"kind":"method","parent":row["name"],"detail":"共享分发器"}));
@@ -336,46 +449,36 @@ impl Project {
         )
     }
 
-    // Resolve only a method from a host-known declaration. Never interpolate a
-    // frontend-supplied name or path into the export command or file reader.
+    // Check the exact row and target before attaching even the owner link.
+    // A stale bookmark must not lend fields from a different declaration.
+    pub fn method(&self, key: MethodKey<'_>, pc: &str) -> Result<(&Value, &Value)> {
+        let (decl, _) = self.get(key.owner)?;
+        let method = declaration_methods(decl)
+            .nth(key.index)
+            .filter(|m| hex(&m["target"]).or_else(|| hex(&m["imp"])).as_deref() == Some(pc))
+            .ok_or("当前工程中方法与入口地址不匹配")?;
+        Ok((decl, method))
+    }
+
+    // Only pass rows resolved by the host above, never renderer-supplied data.
     pub fn method_source(
         &self,
         job: &Job,
         prepared: &Prepared,
         pc: &str,
-        item: &Value,
+        (decl, method): (&Value, &Value),
     ) -> Result<Option<String>> {
-        let Some(key) = item["id"]
-            .as_str()
-            .and_then(|k| k.strip_prefix("method:"))
-            .and_then(|s| s.rsplit_once(':').map(|p| p.0))
-        else {
-            return Ok(None);
-        };
-        let (decl, _) = self.get(key)?;
         if self.qt {
-            let body = rows(&decl["methods"])
-                .iter()
-                .find(|m| hex(&m["target"]).as_deref() == Some(pc))
-                .and_then(|m| m["body_path"].as_str());
-            return body.map(|path| self.file(path)).transpose();
+            // Several methods can share the same dispatcher. The address
+            // alone cannot identify which overload was selected.
+            return method["body_path"]
+                .as_str()
+                .map(|path| self.file(path))
+                .transpose();
         }
-        let methods = &decl["methods"];
-        let Some(index) = item["id"]
+        let Some(name) = method["selector"]
             .as_str()
-            .and_then(|id| id.rsplit_once(':'))
-            .and_then(|(_, i)| i.parse::<usize>().ok())
-        else {
-            return Ok(None);
-        };
-        let method = rows(&methods["instance"])
-            .iter()
-            .chain(rows(&methods["class"]))
-            .chain(rows(methods))
-            .nth(index)
-            .filter(|m| hex(&m["target"]).or_else(|| hex(&m["imp"])).as_deref() == Some(pc));
-        let Some(name) =
-            method.and_then(|m| m["selector"].as_str().or(m["synthetic_name"].as_str()))
+            .or(method["synthetic_name"].as_str())
         else {
             return Ok(None);
         };

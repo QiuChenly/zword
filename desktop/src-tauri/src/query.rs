@@ -471,26 +471,29 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                 }
                 if let Some(key) = r.item["id"]
                     .as_str()
-                    .and_then(|s| s.strip_prefix("method:"))
-                    .and_then(|s| s.rsplit_once(':').map(|p| p.0))
+                    .and_then(crate::project::MethodKey::parse)
                 {
-                    let project = target.project(job, binary, key.starts_with("qt:"))?;
-                    if source.is_none()
-                        && (!key.starts_with("objc:") || method["swift_class"] != false)
-                    {
-                        match project.method_source(job, binary, &pc, &r.item) {
-                            Ok(s) => source = s,
-                            Err(e) => {
-                                job.check()?;
-                                notes.push(e);
-                            }
+                    // Project enrichment is optional. Never discard a usable
+                    // listing if a declaration or the additional export fails.
+                    let enrichment = (|| -> Result<()> {
+                        let project = target.project(job, binary, key.group == "qt")?;
+                        let selected = project.method(key, &pc)?;
+                        if selected.1["code_kind"] == "dispatcher" {
+                            notes.push("当前为 Qt 共享分发器，不能据此确定单独的方法实现。".into());
                         }
-                    }
-                    if let Ok(declaration) = project.declaration(target, key) {
+                        let declaration = project.declaration(target, key.owner)?;
                         fields = rows(&declaration["fields"]).to_vec();
-                        if let Some((group, _)) = key.split_once(':') {
-                            related.push(json!({"id":key,"kind":group,"name":declaration["title"],"address":declaration["address"],"detail":"返回所属类型"}));
+                        related.push(json!({"id":key.owner,"kind":key.group,"name":declaration["title"],"address":declaration["address"],"detail":"返回所属类型"}));
+                        if source.is_none()
+                            && (key.group != "objc" || method["swift_class"] != false)
+                        {
+                            source = project.method_source(job, binary, &pc, selected)?;
                         }
+                        Ok(())
+                    })();
+                    if let Err(e) = enrichment {
+                        job.check()?;
+                        notes.push(format!("无法补充工程信息 · {e}"));
                     }
                 }
             }

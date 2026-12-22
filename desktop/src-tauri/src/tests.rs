@@ -278,10 +278,31 @@ fn real_ipc() {
         .unwrap();
         assert!(list["total"].as_u64().unwrap() > 0, "{section}: {list}");
         let mut methods = 0;
+        let mut checked_cpp_method = false;
         for item in state::rows(&list["items"]) {
             let content=ipc(&window,"analyze",json!({"request":{"id":file["id"],"section":section,"operation":"view","view":"declaration","item":item}})).unwrap();
             methods += state::rows(&content["related"]).len();
+            if section == "classes"
+                && !checked_cpp_method
+                && let Some(link) = state::rows(&content["related"]).iter().find(|m| {
+                    m["address"].is_string()
+                        && matches!(m["kind"].as_str(), Some("slot" | "method"))
+                })
+            {
+                // A stripped fixture may expose only slots. Exercise the ordinary
+                // C++ method ID with the same proven target, including namespace separators.
+                let pc = link["address"].as_str().unwrap();
+                let method = json!({"id":format!("method:{pc}:Demo::value"),"name":"Demo::value","address":pc,"kind":"method"});
+                let q = json!({"request":{"id":file["id"],"operation":"view","section":"classes","view":"decompile","item":method}});
+                let code = ipc(&window, "analyze", q).unwrap();
+                assert!(code["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+                let input = host.session(file["id"].as_str().unwrap()).unwrap();
+                let target = input.select(None).unwrap().1;
+                assert!(state::lock(&target.swift).is_none() && state::lock(&target.qt).is_none());
+                checked_cpp_method = true;
+            }
         }
+        assert!(section != "classes" || checked_cpp_method);
         assert!(methods > 0);
         println!(
             "{section}: {} classes with {methods} method links",
