@@ -2,6 +2,8 @@ open class Board: Displayable {
     public var title: String
     public var budget: Int
     public let step: Double
+    public weak var delegate: Board?
+    public var onChange: (@MainActor @Sendable () -> Void)?
     public init(_ title: String, budget: Int, step: Double) {
         self.title = title
         self.budget = budget

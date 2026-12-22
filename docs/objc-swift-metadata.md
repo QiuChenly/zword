@@ -61,6 +61,23 @@ For a protocol method with an Objective-C block argument, `types` can contain on
 
 Parsed metadata is kept per process (four images); it is not persisted in the store: reading it takes one pass over the metadata sections.
 
+## Swift and Objective-C project trees
+
+```sh
+zword swift-project ./AppBinary --image x86_64 --output ./Recovered
+zword swift-project ./ThinBinary --filter Catalog --method-limit 0 --output ./CatalogOnly
+```
+
+Choose an executable inside the app bundle. Use `--image` only for a universal input. The output directory must be new and its parent must exist. The CLI creates a linked `README.md`, a machine-readable `index.json`, Swift fragments under `Sources/<module>/<context>/`, and Objective-C declarations under `Headers/`. Filenames are sanitized and disambiguated. The index preserves the original names and descriptor addresses. If a command fails midway, the new directory can contain an incomplete tree. Check for a successful exit and the final index.
+
+The tree follows runtime contexts. It cannot reproduce original filenames, access control, inlined functions or stripped generic constraints. Protocol requirements are counted. Synthetic slots have placeholder names. Synchronous methods with code addresses can include comments containing native pseudocode. The default budget is 16 methods, with an allowed range of 0 to 4096. The analyzer may emit only part of a body. Check `methods[].body_status` separately from the descriptor status. Filtering is useful on large images. The exporter limits a fragment to 1 MiB, the project to 256 MiB and the selection to 32,768 declarations.
+
+`metadata --kind swift_type --name Row` returns `ambiguous` and paged candidates when a name occurs in multiple contexts. Use the qualified name or the candidate's hexadecimal descriptor as `--name`. A local conformance is attached by descriptor identity. An external nominal descriptor bind keeps its original symbol in `type_symbol`. The summary's `swift.incomplete_records` counts incomplete descriptors separately from undecoded field manglings. The latter retain their raw spelling and state in `index.json`.
+
+`layout` reports the ABI's stored field count, field offset vector position in metadata words, or enum tag counts and payload size position. The vector position does not specify instance field offsets. A case with a zero-sized associated value may use an empty runtime tag. Consult its reflection field record for the associated type.
+
+On macOS with Xcode, run `python3 tests/fixtures/swift_project/check.py target/release/zword /tmp/TrailBook-check --arch x86_64` with a fresh destination. Repeat with `--arch arm64` and a different destination. The harness builds pure Swift and mixed fixtures with whole-module optimization, strips the executables and checks the index against explicit source expectations over three rounds. The score includes one fact per qualified Swift declaration and one per stored field or enum case with its type and storage. Checks for inheritance, linked headers, methods and collisions run separately. This score does not measure executable equivalence or recovered source lines.
+
 ## Chained fixups
 
 In an image with loader fixups (`LC_DYLD_CHAINED_FIXUPS` or `LC_DYLD_INFO` opcodes), a pointer slot holds a chain entry or a placeholder. `pointer_source` reads such slots through the decoded fixup table of `src/macho_fixups.rs` (`FixupPointers`): a rebase gives its target and, on arm64e, its signing key and discriminator; a bind gives the imported symbol (`_OBJC_CLASS_$_NSObject` becomes the superclass `NSObject`). When the table is partial, a slot it does not list is reported unreadable instead of being taken at its stored value; when it failed or is missing, the answer is `unsupported` with only the observed section facts (declared list sizes, stub addresses).

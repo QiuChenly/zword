@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Score structural recovery against source expectations, separately from body recovery."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import statistics
+import subprocess
+import time
+
+# Written from Models.swift, Engine.swift and Runner.swift. Include Runner even if
+# WMO removes its type descriptor. Storage, field name and type must all agree.
+T = 'TrailBook.'
+ROW = T + 'Catalog.Row'
+DRAFT = T + 'Draft.Row'
+EXPECTED = {
+    'Board': ('class', ['title:Swift.String', 'budget:Swift.Int', 'let step:Swift.Double',
+        'delegate:weak Swift.Optional<TrailBook.Board>',
+        'onChange:Swift.Optional<@Swift.MainActor @Sendable () -> ()>']),
+    'Timeline': ('class', [f'cache:Swift.Dictionary<Swift.Int, {ROW}>',
+        'history:Swift.Array<TrailBook.Phase>',
+        'last:Swift.Optional<Swift.Result<Swift.String, TrailBook.Problem>>']),
+    'Bucket': ('struct', ['let key:A', 'values:Swift.Array<B>',
+        'grouped:Swift.Dictionary<A, Swift.Array<Swift.Optional<B>>>',
+        'transform:Swift.Optional<(B) -> Swift.Bool>']),
+    'Catalog': ('struct', ['let revision:Swift.UInt32', f'entries:Swift.Array<{ROW}>',
+        f'index:Swift.Dictionary<Swift.Int, {ROW}>']),
+    'Catalog.Row': ('struct', ['let id:Swift.Int', 'title:Swift.String', 'tags:Swift.Array<Swift.String>',
+        'metrics:Swift.Dictionary<Swift.String, Swift.Optional<Swift.Double>>', 'note:Swift.Optional<Swift.String>']),
+    'Draft': ('struct', [f'points:Swift.Array<{DRAFT}>', 'isModified:Swift.Bool']),
+    'Draft.Row': ('struct', ['let position:(x: Swift.Int, y: Swift.Int)', 'selected:Swift.Bool']),
+    'Canvas': ('struct', ['opacity:Swift.Float', 'scale:Swift.Double', 'extent:Swift.ClosedRange<Swift.Int>',
+        'grid:Swift.Array<Swift.Array<Swift.Int>>', 'accents:Swift.Set<Swift.String>',
+        f'focus:Swift.Optional<{DRAFT}>', 'center:(Swift.Double, Swift.Double)']),
+    'Dashboard': ('struct', ['let board:TrailBook.Board', 'canvas:TrailBook.Canvas', 'source:TrailBook.Catalog',
+        'draft:TrailBook.Draft', 'state:TrailBook.Phase', f'tree:TrailBook.Tree<{ROW}>',
+        f'selected:TrailBook.Bucket<Swift.String, {ROW}>', 'display:Swift.Optional<TrailBook.Displayable>',
+        'sortKey:TrailBook.Catalog.SortKey']),
+    'Catalog.SortKey': ('enum', ['title:', 'date:', 'weight:']),
+    'Phase': ('enum', ['loading:', 'ready:TrailBook.Catalog', 'failed:TrailBook.Problem', 'idle:']),
+    'Problem': ('enum', ['missing:', 'rejected:(code: Swift.Int, reason: Swift.String)']),
+    'Tree': ('enum', ['indirect item:A', 'indirect pair:(TrailBook.Tree<A>, TrailBook.Tree<A>)', 'empty:']),
+    'Runner': ('enum', []),
+    'Displayable': ('protocol', []),
+    'RecordStore': ('protocol', []),
+}
+
+
+def facts(name, kind, fields):
+    yield (name, kind)
+    for field in fields:
+        yield (name, kind, field)
+
+
+def score(root, mixed):
+    data = json.loads((root / 'index.json').read_text())
+    declarations = data['declarations']
+    expected = dict(EXPECTED)
+    if mixed:
+        expected['Presenter'] = ('class', ['caption:Swift.String', f'current:Swift.Optional<{ROW}>'])
+    truth = Counter(f for name, shape in expected.items() for f in facts(T + name, *shape))
+    found = Counter()
+    paths = set()
+    by_name = {}
+    for item in declarations:
+        path = root / item['path']
+        assert path.resolve().is_relative_to(root.resolve()) and path.is_file()
+        assert item['path'].lower() not in paths
+        paths.add(item['path'].lower())
+        by_name[item['name']] = item
+        if item['kind'].startswith('objc_'):
+            continue
+        fields = []
+        for f in item.get('fields', []):
+            storage = 'indirect ' if f['indirect_case'] else ''
+            if item['kind'] != 'enum' and not f['is_var']:
+                storage = 'let '
+            ty = f.get('type_name', {}).get('demangled', '')
+            fields.append(storage + f['name'] + ':' + ty)
+        found.update(facts(item['name'], item['kind'], fields))
+    hits = sum((truth & found).values())
+    print('structural matches', hits, '/', sum(truth.values()), 'unexpected', sum((found - truth).values()),
+          'missing', list((truth - found).elements())[:6])
+    assert hits / sum(truth.values()) >= .95 and hits / max(1, sum(found.values())) >= .95
+    assert not any(len(k) == 3 for k in truth - found), 'wrong or missing field'
+    assert by_name[T+'Timeline']['superclass']['demangled'] == T+'Board'
+    assert T+'RecordStore' in by_name[T+'Timeline']['conformances']
+    assert by_name[T+'RecordStore']['associated_types'] == ['Record']
+    assert by_name[T+'Catalog.Row']['path'] == 'Sources/TrailBook/Catalog/Row.swift'
+    assert by_name[T+'Draft.Row']['path'] == 'Sources/TrailBook/Draft/Row.swift'
+    assert by_name[T+'Tree']['generic'] and by_name[T+'Tree']['layout']['payload_cases'] == 2
+    if mixed:
+        assert by_name['TBPresenter']['swift_descriptor'] == by_name[T+'Presenter']['descriptor']
+        badge = by_name['TBBadge']
+        assert badge['kind'] == 'objc_class' and 'TBLabel' in badge['protocols']
+        assert 'formattedTitle' in (root / badge['path']).read_text()
+        assert 'decorate:' in (root / by_name['TBPresenter']['path']).read_text()
+        # Apple ld can fold category implementations into the class.
+        assert any('widthForScale:' in p.read_text() for p in root.glob('Headers/*/*.h'))
+    print('method fragments',data['method_bodies'],'/',data['methods_attempted'])
+    assert data['method_bodies'] > 0
+    return data
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('zword', type=Path)
+    parser.add_argument('output', type=Path, help='new directory for the fixture and projects')
+    parser.add_argument('--arch', choices=['x86_64', 'arm64'], default='x86_64')
+    parser.add_argument('--rounds', type=int, default=3)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error('at least one round is required')
+    out = args.output.resolve()
+    subprocess.run([Path(__file__).with_name('build.sh').resolve(), out, args.arch], check=True)
+    for variant in ['Pure', 'Mixed']:
+        image = out / variant
+        nm = subprocess.check_output(['xcrun', 'nm', '-U', image], text=True)
+        assert '$s9TrailBook' not in nm and 'TrailBook' not in nm
+        print(args.arch, variant, 'remaining defined symbols', len(nm.splitlines()))
+        project = [args.zword.resolve(), 'swift-project', image, '--store', out / 'store', '--method-limit', '16']
+        times = []
+        baseline = None
+        for i in range(args.rounds):
+            root = out / f'{variant}-{i + 1}'
+            start = time.perf_counter()
+            subprocess.run(project + ['--output', root], stdout=subprocess.PIPE, check=True)
+            times.append(time.perf_counter() - start)
+            score(root, variant == 'Mixed')
+            result = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+            if baseline is None:
+                baseline = result
+            assert baseline == result, 'project changed across identical runs'
+        first = out / (variant + '-1')
+        snapshot = (first / 'index.json').read_bytes()
+        again = subprocess.run(project + ['--output', first], capture_output=True)
+        assert again.returncode != 0 and snapshot == (first / 'index.json').read_bytes()
+        cmd = [args.zword.resolve(), 'metadata', image, '--store', out / 'store', '--kind', 'swift_type', '--name']
+        collision = json.loads(subprocess.check_output(cmd + ['Row']))
+        assert collision['status'] == 'ambiguous' and collision['total'] == 2
+        for row in collision['candidates']:
+            chosen = json.loads(subprocess.check_output(cmd + [row['descriptor']]))
+            assert chosen['type']['qualified_name'] == row['name']
+        print('first seconds', round(times[0], 3), 'repeat median seconds',
+              round(statistics.median(times[1:]), 3) if len(times) > 1 else 'n/a')
+
+
+if __name__ == '__main__':
+    main()

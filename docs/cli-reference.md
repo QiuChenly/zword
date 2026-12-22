@@ -6,6 +6,7 @@ This is the detailed command reference and per-format behaviour that used to be 
 
 ```text
 zword inspect <path> [--offset N] [--limit N]
+zword swift-project <path-or-id> --output NEW_DIR [--image ARCH] [--filter TEXT] [--method-limit N] [--store DIR]
 zword i64-inspect <path | binary-id --store DIR> [--section ranges|flags|records|functions|names|types] [--offset N] [--limit N]
 zword dyld-image <binary-id> <image-index> [--subcache BINARY_ID]... [--store DIR]
 zword dyld-select <binary-id> <image-index> [--subcache BINARY_ID]... [--store DIR]
@@ -215,6 +216,12 @@ assumes nothing and names every value a function leaves outside D0. See
 [Motorola 68000 family](m68k.md) for what is supported.
 
 `kernel` reads an IM4P, raw or fileset kernelcache and answers about its kexts, system calls, Mach traps, MIG routines, IOKit classes and vtables, fixed-up pointers and callers across kexts; names derived from tables and vtables are labelled inferred with their source. `kernel-sweep` runs resumable per-kext sweeps. `dyld-cache` reads a split dyld shared cache (subcaches and `.symbols`, slide info v1-v5, cross-image stubs, ObjC tables) and `select` returns a cache-aware image view. `firmware` handles iBoot, SecureROM, SEP, DeviceTree, trust caches and IM4M, with an inferred load base and its evidence; `decrypt` needs a user-supplied IV and key. `apple` reads IPSW and OTA components, APFS OS volumes (sealed, snapshots, firmlinks, compressed, sparse and cloned files), pbzx, xz, Apple Archive and AEA containers and RTKit firmware; AEA profile 1 is decrypted only with `--aea-key` or `--aea-private-key`. Run `zword <command> --help` for each command's operations and options. The MCP tools are `kernelcache`, `kernelcache_select_kext`, `dyld_cache`, `apple_firmware` and `apple_platform`.
+
+## Swift project output and coverage notes
+
+See [Swift and Objective-C project trees](objc-swift-metadata.md#swift-and-objective-c-project-trees) for the directory layout and a stripped release test. `swift-project` writes files locally through the CLI. The `metadata` query works through both CLI and MCP.
+
+For a partial native analysis with an inferred `next_start` extent, `decompilation.unreached_tail` reports a suffix of at least 16 bytes beyond the last recovered instruction. This is a coverage hint. The bytes may be padding, data or detached code. A small partial Mach-O leaf with only stores may report `decompilation.scalar_store_inputs` with the exact low lane widths it stores. The source type remains uncertain. Neither hint modifies a saved graph. `find-string` moves sites that cannot be attributed to the proposed `next_start` owner into `other_references` with an ownership reason.
 
 ## One-call questions
 

@@ -1,0 +1,19 @@
+# Swift project regression
+
+Run from the repository root on macOS with Xcode, Python 3.9 or newer, and a built CLI. Give each run a fresh output directory. The test leaves the builds, stores and generated project trees available for inspection.
+
+```sh
+cargo build --release --locked --bin zword
+python3 tests/fixtures/swift_project/check.py target/release/zword /tmp/TrailBook-Intel --arch x86_64
+python3 tests/fixtures/swift_project/check.py target/release/zword /tmp/TrailBook-Apple --arch arm64
+```
+
+`Models.swift`, `Engine.swift` and `Runner.swift` form one executable. The mixed configuration adds `Badge.m`, a bridging header, a class exported under a different runtime name, and a protocol conformance on an imported type. Both configurations enable whole-module optimization, omit DWARF and dead strip at link time. Apple `strip` removes defined symbols that the executable can discard. `nm -U` checks the result. The test never executes the binaries. It gives Zword only the stripped executable, with no source lookup or symbol sidecar.
+
+Open `Mixed-1/README.md` to navigate the first mixed result. Inspect `Sources/TrailBook/Catalog/Row.swift`, `Sources/TrailBook/Draft/Row.swift` and `Headers/objc_class/TBPresenter.h`. Some linkers merge the category into `TBBadge`. The test accepts either location for its method. The original extension boundary is not inferred.
+
+## Scoring
+
+Each qualified Swift declaration with its kind earns one match. Each stored property or enum case earns one match only when its owner, name, type, and storage or indirection agree. Generic parameters are normalized to positional placeholders. Constraints, protocol requirements and source method bodies are outside this metric. Incorrect extras count against precision. The test requires at least 95 percent precision and recall plus all expected members. It separately checks same-name disambiguation, superclass, associated type, protocol conformance, nested file paths, Objective-C selectors, descriptor identity, body presence, repeatability and refusal to overwrite a project.
+
+On Swift 6.3.2 the optimized executable retains no `Runner` descriptor in `__swift5_types`. It stays in the denominator. The pure fixture contains 16 declaration facts and 52 member facts. The mixed one contains 17 and 54. A `partial` method body is still an inferred fragment and earns no source-level credit.
