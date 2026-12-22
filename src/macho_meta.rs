@@ -38,6 +38,9 @@ pub const MAX_COMMANDS: u32 = 16_384;
 pub const MAX_SECTIONS: usize = 4_096;
 /// Bytes of one section copied.
 pub const MAX_SECTION_BYTES: u64 = 32 * 1024 * 1024;
+/// Swift descriptor names can share a large read-only section with constants
+/// unrelated to reflection. Copy these sections last, within the same pool.
+const MAX_SWIFT_CONST_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes of all copied sections together.
 pub const MAX_TOTAL_BYTES: u64 = 192 * 1024 * 1024;
 /// Bytes of the chained-fixups payload copied.
@@ -226,7 +229,19 @@ impl MachoMeta {
         // entry past the earlier copy is lost; MAX_TOTAL_BYTES bounds what
         // such partial overlaps can add.
         let mut copied = BTreeMap::<u64, u64>::new();
-        for index in (0..meta.sections.len()).filter(|_| runtime) {
+        let swift_names = meta
+            .sections
+            .iter()
+            .any(|s| s.name == "__swift5_types" && s.size >= 4);
+        let mut order: Vec<_> = (0..meta.sections.len()).filter(|_| runtime).collect();
+        let deferred = |s: &MetaSection| {
+            swift_names
+                && s.size > MAX_SECTION_BYTES
+                && s.segment == "__TEXT"
+                && s.name == "__const"
+        };
+        order.sort_by_key(|&i| deferred(&meta.sections[i]));
+        for index in order {
             let section = &meta.sections[index];
             if !wanted(&section.segment, &section.name, section.flags) || section.size == 0 {
                 continue;
@@ -244,7 +259,12 @@ impl MachoMeta {
                 meta.warnings.push(note);
                 continue;
             }
-            if section.size > MAX_SECTION_BYTES || total + section.size > MAX_TOTAL_BYTES {
+            let limit = if deferred(section) {
+                MAX_SWIFT_CONST_BYTES
+            } else {
+                MAX_SECTION_BYTES
+            };
+            if section.size > limit || total + section.size > MAX_TOTAL_BYTES {
                 let note = format!(
                     "{},{} ({} bytes) exceeds the metadata copy limit and was not read",
                     section.segment, section.name, section.size
@@ -658,6 +678,61 @@ mod tests {
         row[32..40].copy_from_slice(&address.to_le_bytes());
         row[40..48].copy_from_slice(&size.to_le_bytes());
         row
+    }
+
+    #[test]
+    fn large_swift_constant_sections_are_bounded_and_read_last() {
+        let mut rows = Vec::new();
+        for (name, address, length) in [
+            ("__const", 0x1000, MAX_SECTION_BYTES + 4),
+            ("__const", 0x500_0000, MAX_SWIFT_CONST_BYTES + 4),
+            ("__cstring", 0xb00_0000, MAX_SECTION_BYTES + 4),
+            ("__swift5_types", 0xe00_0000, 4),
+        ] {
+            let mut row = section_row(name, address, length);
+            row[16..22].copy_from_slice(b"__TEXT");
+            rows.extend(row);
+        }
+        let size = 72 + rows.len();
+        let mut header = Vec::new();
+        for word in [
+            MH_MAGIC_64,
+            CPU_TYPE_X86_64,
+            0,
+            6,
+            1,
+            size as u32,
+            0,
+            0,
+            LC_SEGMENT_64,
+            size as u32,
+        ] {
+            header.extend(word.to_le_bytes());
+        }
+        header.extend(*b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+        for v in [0_u64, 0xf00_0000, 0, 0xf00_0000] {
+            header.extend(v.to_le_bytes());
+        }
+        for v in [5_u32, 5, 4, 0] {
+            header.extend(v.to_le_bytes());
+        }
+        header.extend(rows);
+        let mut calls = Vec::new();
+        // Deliberately leave the large region unbacked. We need only the
+        // first request to distinguish a skipped section from a read attempt.
+        let meta = MachoMeta::parse(&header, &mut |at, n| {
+            calls.push(at);
+            (n == 4).then(|| vec![0; 4])
+        })
+        .unwrap();
+        assert_eq!(calls, [0xe00_0000, 0x1000]);
+        assert_eq!(
+            meta.warnings
+                .iter()
+                .filter(|w| w.contains("copy limit"))
+                .count(),
+            2
+        );
     }
 
     #[test]
