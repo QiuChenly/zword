@@ -24,6 +24,7 @@ use crate::dyld_code::{SelectorAt, StubKind, decode_objc_stub};
 use crate::macho_meta::{MachoMeta, MetaStatus, PointerSource, PtrRead};
 use crate::objc_types;
 pub mod ivar_layout;
+mod property;
 
 /// Classes, categories or protocols read from one list section.
 pub const MAX_LIST_ENTRIES: usize = 262_144;
@@ -126,6 +127,13 @@ pub struct ObjcMethod {
     /// Readable form of the type string, when it decodes unambiguously.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Unique property whose accessor selector and ABI agree with this method.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
+    /// Explicit V attribute matched to a unique, type-compatible instance slot.
+    /// This describes storage, not proof that the implementation touched it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backing_ivar: Option<String>,
     /// The implementation address (absent for protocol requirements).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imp: Option<u64>,
@@ -550,6 +558,8 @@ impl<'a> Parser<'a> {
                 types,
                 extended_types: None,
                 signature: None,
+                property: None,
+                backing_ivar: None,
                 imp,
             });
         }
@@ -820,6 +830,12 @@ impl<'a> Parser<'a> {
         if self.class_names.len() < MAX_LIST_ENTRIES {
             self.class_names.insert(address, class.name.clone());
         }
+        property::refine(
+            &class.properties,
+            &mut class.methods.instance,
+            Some((&class.ivars, class.instance_start, class.instance_size)),
+        );
+        property::refine(&class.class_properties, &mut class.methods.class, None);
         class.status = status;
         class.problems = list;
         class

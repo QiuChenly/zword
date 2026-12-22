@@ -276,6 +276,9 @@ pub fn list_classes(
             if let Some(kind) = entry.kind {
                 row["kind"] = json!(kind);
             }
+            if let Some(callable) = super::local_callable::describe(entry, None) {
+                row["callable"] = callable;
+            }
             if !entry.demangled {
                 row["demangled"] = json!(false);
             }
@@ -524,6 +527,9 @@ pub fn read_class(
         row["lists_cut_at"] = json!(MAX_LISTED);
     }
     row["raw_name"] = json!(entry.raw_name);
+    if let Some(callable) = super::local_callable::describe(entry, Some(&model)) {
+        row["callable"] = callable;
+    }
     if !entry.demangled {
         row["demangled"] = json!(false);
     }

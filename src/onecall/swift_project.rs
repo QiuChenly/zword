@@ -13,6 +13,10 @@ use std::path::Path;
 
 #[path = "swift_layout.rs"]
 mod layout;
+
+pub(super) fn short_class(name: &str) -> Option<&str> {
+    layout::runtime_class(name)
+}
 #[path = "swift_view.rs"]
 mod view;
 
@@ -256,11 +260,30 @@ fn header_members(
             if let Some(pc) = m.imp {
                 write!(text, "  // IMP {pc:#x}")?;
                 let entry = &implementations[key][i];
+                if let Some(prop) = m.property.as_deref() {
+                    write!(text, " · property {}", line(prop))?;
+                    if let Some(field) = m.backing_ivar.as_deref() {
+                        write!(text, " · declared storage {}", line(field))?;
+                    }
+                }
+                let access = &entry["field_access"];
+                if let (Some(op), Some(field), Some(site)) = (
+                    access["operation"].as_str(),
+                    access["field"].as_str(),
+                    access["instruction"].as_str(),
+                ) {
+                    write!(text, " · {op} {} @ {site}", line(field))?;
+                }
                 if let Some(path) = entry["body_path"].as_str() {
                     let status = entry["body_status"].as_str().unwrap_or("unverified");
                     write!(text, " · {path} ({status})")?;
                     if let Some(source) = entry["source_path"].as_str() {
-                        write!(text, " · Swift: {source}")?;
+                        let lang = if source.ends_with(".m") {
+                            "Objective-C"
+                        } else {
+                            "Swift"
+                        };
+                        write!(text, " · {lang}: {source}")?;
                     }
                 }
             }
@@ -359,6 +382,7 @@ impl Project<'_> {
 }
 
 struct Methods<'a> {
+    metadata: &'a crate::macho_meta_query::ImageMetadata,
     wanted: Option<&'a str>,
     limit: usize,
     attempted: usize,
@@ -371,12 +395,13 @@ impl Methods<'_> {
         &mut self,
         project: &mut Project<'_>,
         session: &Session<'_>,
-        meta: &MachoMeta,
+        objc: bool,
         owner: &str,
         name: &str,
         pc: Option<u64>,
         context: Option<view::Context<'_>>,
     ) -> Result<Value> {
+        let meta = &self.metadata.meta;
         let Some(pc) = pc.filter(|pc| {
             meta.sections
                 .iter()
@@ -432,7 +457,27 @@ impl Methods<'_> {
             "- [{}]({path}) · `{pc:#x}` · {state}",
             label.replace(['[', ']', '<', '>', '`', '\\'], "_")
         )?;
+        if objc
+            && d["complete_text"] == true
+            && let Some(method) =
+                super::semantic::for_project(session, self.metadata, pc, options.max_bytes)
+            && method["selector"] == name
+        {
+            if method["kind"] != "objc_method"
+                && let Some(source) = method["text"].as_str()
+            {
+                let source_path = format!("{}.m", path.trim_end_matches(".c"));
+                project.write(
+                    &source_path,
+                    format!("// Native listing: {path}\n{source}").as_bytes(),
+                )?;
+                write!(self.links, " · [Objective-C interpretation]({source_path})")?;
+                entry["source_path"] = json!(source_path);
+            }
+            entry["method_view"] = method;
+        }
         if d["complete_text"] == true
+            && entry.get("source_path").is_none()
             && let Some(ctx) = context
             && let Some(view) = view::infer(ctx, meta.is_x86_64(), name, body)
         {
@@ -455,7 +500,6 @@ impl Methods<'_> {
         &mut self,
         project: &mut Project<'_>,
         session: &Session<'_>,
-        meta: &MachoMeta,
         owner: &str,
         group: &crate::objc::MethodGroup,
         row: &mut Value,
@@ -466,12 +510,15 @@ impl Methods<'_> {
                 let evidence = self.recover(
                     project,
                     session,
-                    meta,
+                    true,
                     owner,
                     &m.selector,
                     m.imp,
                     context.filter(|_| key == "instance"),
                 )?;
+                if let Some(access) = evidence["method_view"].get("field_access") {
+                    row["methods"][key][i]["field_access"] = access.clone();
+                }
                 for k in ["body_status", "body_path", "complete_text", "source_path"] {
                     if let Some(v) = evidence.get(k) {
                         row["methods"][key][i][k] = v.clone();
@@ -664,6 +711,7 @@ pub fn export(
         ),
     };
     let mut code = Methods {
+        metadata: md,
         wanted: method,
         limit: method_limit,
         attempted: 0,
@@ -689,7 +737,7 @@ pub fn export(
             let mut item = code.recover(
                 &mut project,
                 session,
-                &md.meta,
+                false,
                 name,
                 &label,
                 m.implementation.filter(|_| !m.is_async),
@@ -863,7 +911,6 @@ pub fn export(
         code.objc(
             &mut project,
             session,
-            &md.meta,
             &display,
             &class.methods,
             &mut row,
@@ -897,7 +944,6 @@ pub fn export(
         code.objc(
             &mut project,
             session,
-            &md.meta,
             &name,
             &category.methods,
             &mut row,

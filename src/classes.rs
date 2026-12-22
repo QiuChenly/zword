@@ -42,6 +42,7 @@ use crate::{
 
 pub mod demangle;
 mod itanium;
+mod local_callable;
 mod msvc;
 pub mod persist;
 pub mod present;

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Run the bundled Darwin Studio fixtures on x86_64 and arm64 with a trusted local CLI.
+
+Requires macOS, Xcode and Python 3.10+. Use a fresh directory under a private
+parent. Only the bundled fixtures are built. The C++ and Qt behavior checks
+recompile recovered code on the host. Swift checks are structural and static.
+Exit 0 means all requested checks passed, 1 means a check failed, 2 means a
+usage or preflight error. Omitting --qt records a partial run.
+"""
+import argparse
+import json
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / 'tests' / 'fixtures'
+SWIFT = FIXTURES / 'swift_project'
+ARCHES = ('x86_64', 'arm64')
+
+
+def index(folder, arch):
+    data = json.loads((folder / 'index.json').read_text())
+    if data['architecture'] != arch:
+        raise ValueError(f'{folder.name} expected {arch}, got {data["architecture"]}')
+    return data
+
+
+def numbers(text, pattern):
+    match = re.search(pattern, text, re.MULTILINE)
+    if not match:
+        raise ValueError(f'missing fixture result matching {pattern!r}')
+    return [int(n) for n in match.groups()]
+
+
+def swift_methods(data):
+    # Count metadata rows, including skipped entries and bridge methods.
+    # These are neither distinct addresses nor a source method inventory.
+    rows = 0
+    for decl in data['declarations']:
+        methods = decl.get('methods', [])
+        if isinstance(methods, dict):
+            rows += sum(len(methods.get(key, [])) for key in ('instance', 'class'))
+        else:
+            rows += len(methods)
+    bodies = data['implementations']
+    attempted = data['methods_attempted']
+    if not (len(bodies) == data['method_bodies'] <= attempted <= rows):
+        raise ValueError('inconsistent Swift method counts')
+    return {'attempted_per_row': [attempted, rows], 'fragments_per_attempt': [len(bodies), attempted],
+            'complete_per_row': [sum(m['body_status'] == 'complete' for m in bodies), rows],
+            'expressions_per_row': [sum('source_view' in m for m in bodies), rows],
+            'objc_ir_expressions_per_row': [sum(m.get('method_view', {}).get('kind') in
+                                                ('objc_super_send', 'objc_field_access') for m in bodies), rows]}
+
+
+def swift_score(folder, arch, log):
+    result = {}
+    for variant in ('Pure', 'Mixed'):
+        # The checker verifies repeated exports byte for byte. Count each variant once.
+        part = log.split(f'{arch} {variant} remaining defined symbols', 1)[1].split('first seconds', 1)[0]
+        hits, total, extra = numbers(part, r'^structural matches (\d+) / (\d+) unexpected (\d+)')
+        data = index(folder / f'{variant}-1', arch)
+        result[variant] = {'declaration_and_field_facts': [hits, total], 'unexpected': extra,
+                           'methods': swift_methods(data)}
+    return result
+
+
+def storage_score(folder, arch, log):
+    result = {}
+    for deployment in ('15', '13'):
+        tag = f'{arch}-{deployment}'
+        resolved, total, matched, count = numbers(
+            log, rf'^{tag} mutex (\d+) / (\d+), storage (\d+) / (\d+), expressions ')
+        data = index(folder / tag / 'Project', arch)
+        # A partial Mutex type is allowed on macOS 13 and stays in the denominator.
+        result[deployment] = {'mutex_types': [resolved, total], 'storage': [matched, count],
+                              'methods': swift_methods(data)}
+    return result
+
+
+def accessor_score(folder, arch, log):
+    verified, negative, total = numbers(log, rf'^{arch} expressions verified (\d+) negative controls (\d+) implementation rows (\d+)')
+    data = index(folder / arch / 'Project', arch)
+    if total != len(data['implementations']):
+        raise ValueError('inconsistent accessor method counts')
+    return {'methods': swift_methods(data), 'checked_expressions_per_fragment': [verified, total],
+            'negative_controls': negative}
+
+
+def cpp_score(folder, arch, log):
+    report = json.loads((folder / arch / 'score.json').read_text())
+    score = report['totals']
+    # The checker records an error for every slot that could not be compared.
+    compared = sum('error' not in method for method in report['methods'])
+    return {'types_and_layout': {k: score[k] for k in
+                                 ('classes', 'bases', 'direct_fields', 'indexed_words', 'extents')},
+            'virtual_slots': score['slots'], 'complete_methods': score['complete'],
+            'host_behavior': {'methods_compared': [compared, score['behavior'][1]],
+                              'methods_matching': score['behavior'], 'vectors': score['vectors']}}
+
+
+def qt_score(folder, arch, log):
+    data = index(folder / 'Recovered', arch)
+    methods = [m for c in data['declarations'] for m in c['methods']]
+    classes, reflected, properties, enums = numbers(
+        log, r'^moc records verified: (\d+) classes, (\d+) methods, (\d+) properties, (\d+) enum')
+    results = json.loads((folder / 'behavior.json').read_text())
+    behavior = results['host_behavior']
+    if (len(methods) != reflected or results['architecture'] != arch
+            or behavior['methods_compared'][1] != reflected or behavior['methods_matching'][1] != reflected):
+        raise ValueError('inconsistent Qt method denominators')
+    dispatchers = {m['target'] for m in methods if m.get('code_kind') == 'dispatcher'}
+    direct = sum(m.get('code_kind') == 'method' and 'body_path' in m for m in methods)
+    return {'moc_verified': {'classes': classes, 'methods': reflected, 'properties': properties,
+                             'enums': enums},
+            'stripped': {'shared_dispatchers': len(dispatchers), 'direct_methods': [direct, reflected]},
+            'symbol_bearing_host_behavior': behavior}
+
+
+def ivar_score(folder, arch, log):
+    return {'source_field_types': numbers(log, rf'^{arch} source field matches (\d+) / (\d+)')}
+
+
+def abi_score(folder, arch, log):
+    # The independent ABI check also covers compiler-generated fields.
+    data = json.loads(log.strip().splitlines()[-1])
+    return {'abi_fields': [data['matched'], data['total']], 'extra': data['extra']}
+
+
+def run_check(root, name, arches, command, score):
+    path = root / f'{name}.log'
+    result = {'status': 'failed', 'log': path.name, 'targets': {}}
+    try:
+        with path.open('x') as stream:
+            proc = subprocess.run([sys.executable, '-I', '-B', '-u', *command], cwd=root,
+                                  stdout=stream, stderr=subprocess.STDOUT)
+        result['exit_code'] = proc.returncode
+        text = path.read_text(errors='replace')
+    except OSError as error:
+        result['error'] = str(error)
+        return result
+    # Keep scores already produced when a later target fails in a shared checker.
+    for arch in arches:
+        try:
+            result['targets'][arch] = score(root / name, arch, text)
+        except (OSError, ValueError, LookupError, TypeError) as error:
+            result['targets'][arch] = {'error': str(error)}
+    if proc.returncode == 0 and all('error' not in target for target in result['targets'].values()):
+        result['status'] = 'passed'
+    return result
+
+
+def verify(args):
+    root, engine = args.output, args.engine
+    checks = {}
+
+    def check(name, arches, command, score, skip=None):
+        if skip:
+            checks[name] = {'status': 'skipped', 'reason': skip, 'architectures': list(arches)}
+        else:
+            checks[name] = run_check(root, name, arches, command, score)
+        row = checks[name]
+        detail = row.get('reason') or str(root / row['log'])
+        print(f'{name} {row["status"]}  {detail}', file=sys.stderr, flush=True)
+
+    # Each of these scripts owns its entire target matrix.
+    check('accessors', ARCHES, [SWIFT / 'check_accessors.py', engine, root / 'accessors'], accessor_score)
+    check('cpp', ARCHES, [FIXTURES / 'cpp_recovery/check.py', engine, root / 'cpp'], cpp_score)
+    check('storage', ARCHES, [SWIFT / 'check_storage.py', engine, root / 'storage'], storage_score)
+    for arch in ARCHES:
+        swift, ivars, qt = (f'{suite}-{arch}' for suite in ('swift', 'ivars', 'qt'))
+        check(swift, [arch], [SWIFT / 'check.py', engine, root / swift, '--arch', arch,
+                               '--rounds', str(args.rounds)], swift_score)
+        fields = root / ivars
+        check(ivars, [arch], [SWIFT / 'check_ivar_types.py', engine, fields, '--arch', arch], ivar_score)
+        check(f'abi-{arch}', [arch], [ROOT / 'scripts/check-macho-ivars.py', fields / 'FieldBook.dylib',
+                                      fields / 'Recovered', '--arch', arch], abi_score,
+              None if checks[ivars]['status'] == 'passed' else f'{ivars} failed')
+        check(qt, [arch], [FIXTURES / 'qt_project/check.py', engine, args.qt, root / qt, '--arch', arch],
+              qt_score, None if args.qt else '--qt omitted')
+    return checks
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--engine', type=Path, default=ROOT / 'target/release/zword', help='trusted zword executable')
+    parser.add_argument('--expect-version', help='required substring of the engine version, e.g. a commit prefix')
+    parser.add_argument('--qt', type=Path, help='optional Qt 6 SDK with libexec/moc and lib/QtCore.framework')
+    parser.add_argument('--output', type=Path, required=True, help='new directory under an existing private parent')
+    parser.add_argument('--rounds', type=int, default=3, help='Swift project exports per variant (default 3)')
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error('--rounds must be positive')
+    if args.qt:
+        args.qt = args.qt.resolve()
+        if not (args.qt / 'libexec/moc').is_file() or not (args.qt / 'lib/QtCore.framework').is_dir():
+            parser.error('--qt must contain libexec/moc and lib/QtCore.framework')
+    args.engine = args.engine.resolve()
+    try:
+        version = subprocess.check_output([args.engine, '--version'], text=True, timeout=15).strip()
+        if not version.startswith('zword ') or (args.expect_version and args.expect_version not in version):
+            parser.error(f'unexpected engine version {version!r}')
+        args.output.mkdir(mode=0o700)  # Reject existing directories and symlinks before resolving.
+        args.output = args.output.resolve()
+    except (OSError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+    checks = verify(args)
+    statuses = {item['status'] for item in checks.values()}
+    status = 'failed' if 'failed' in statuses else 'partial' if 'skipped' in statuses else 'passed'
+    summary = {'status': status, 'engine': version, 'host': platform.machine(), 'swift_rounds': args.rounds,
+               'ratios': '[observed, total]', 'checks': checks}
+    path = args.output / 'summary.json'
+    path.write_text(json.dumps(summary, indent=2) + '\n')
+    print(f'{status}  {path}')
+    return int(status == 'failed')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -695,7 +695,18 @@ impl OneCallTarget {
         let mut text = None;
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
         self.run_with(shape, task, Some(task), |_, result| {
-            text = result["pseudocode"].as_str().map(str::to_owned);
+            text = result["import_view"]["text"]
+                .as_str()
+                .or_else(|| {
+                    matches!(
+                        result["method_view"]["kind"].as_str(),
+                        Some("objc_super_send" | "objc_field_access")
+                    )
+                    .then(|| result["method_view"]["text"].as_str())
+                    .flatten()
+                })
+                .or_else(|| result["pseudocode"].as_str())
+                .map(str::to_owned);
             if text.is_some()
                 && let Some(warning) = result["entry_warning"].as_str()
             {
@@ -4676,6 +4687,19 @@ fn run(command: Command) -> Result<()> {
                 probe_limit,
             )?;
             let mut reply = serde_json::to_value(&found)?;
+            if let Some(rows) = reply["functions"].as_array_mut() {
+                for row in rows {
+                    if let Some(raw) = row["name"].as_str() {
+                        if let Some(display) = onecall::objc_display_name(raw) {
+                            row["display_name"] = serde_json::json!(display);
+                        } else if raw.starts_with("_$s")
+                            && let Some((display, _)) = zword::symbols::demangle(raw)
+                        {
+                            row["display_name"] = serde_json::json!(display);
+                        }
+                    }
+                }
+            }
             if let Some(selection) = selection {
                 reply["image_selection"] = selection;
             }

@@ -1,0 +1,204 @@
+//! Separate a proven receiver-relative access from the stronger claim that it
+//! describes the entire getter or setter. Only a complete value flow can emit
+//! an expression. A prefix read followed by a call remains useful evidence.
+use crate::{
+    ir::{
+        BinaryOp, Effect, EffectiveAddress, FunctionIr, InstructionIr, LiftStatus, Location, Value,
+    },
+    objc::{ObjcClass, ObjcIvar, ObjcMethod},
+};
+use serde::Serialize;
+
+#[derive(Serialize)]
+pub(super) struct Access<'a> {
+    pub field: &'a str,
+    pub offset: u32,
+    pub size: u32,
+    pub instruction: String,
+    pub operation: &'static str,
+    pub agrees_with_storage: Option<bool>,
+    pub expression: Option<String>,
+}
+
+fn register(loc: &Location, name: &str) -> bool {
+    matches!(loc, Location::Register { slice } if slice.root == name && slice.low_bit == 0 && slice.bits == 64)
+}
+fn reads(v: &Value, name: &str) -> bool {
+    matches!(v, Value::Read {location} if register(location, name))
+}
+fn displacement(addr: &EffectiveAddress, name: &str) -> Option<i64> {
+    let r = addr.base.as_ref()?;
+    (r.root == name
+        && r.low_bit == 0
+        && r.bits == 64
+        && addr.address_bits == 64
+        && addr.segment.is_none()
+        && addr.index.is_none()
+        && addr.absolute.is_none()
+        && addr.linear_bits.is_none_or(|bits| bits == 64))
+    .then_some(addr.displacement)
+}
+fn memory(loc: &Location, name: &str) -> Option<i64> {
+    let Location::Memory { address, bits: 64 } = loc else {
+        return None;
+    };
+    displacement(address, name)
+}
+fn delta(effect: &Effect, op: BinaryOp) -> bool {
+    matches!(effect, Effect::Write {destination, value: Value::Binary {left,right,op:actual,bits:64}, ..}
+        if register(destination, "rsp") && *actual == op && reads(left, "rsp")
+            && matches!(right.as_ref(), Value::Constant {value:8,bits:64}))
+}
+fn saved_frame(push: &InstructionIr, mov: &InstructionIr, pop: &InstructionIr) -> bool {
+    matches!(push.effects.as_slice(), [Effect::Write{destination,value,..}, adjust]
+        if memory(destination,"rsp") == Some(-8) && reads(value,"rbp") && delta(adjust,BinaryOp::Subtract))
+        && matches!(mov.effects.as_slice(), [Effect::Write{destination,value,..}]
+        if register(destination,"rbp") && reads(value,"rsp"))
+        && matches!(pop.effects.as_slice(), [adjust, Effect::Write{destination,value:Value::Read{location},..}]
+        if delta(adjust,BinaryOp::Add) && register(destination,"rbp") && memory(location,"rsp")==Some(0))
+}
+
+fn sole_transfer(ir: &FunctionIr, intel: bool, pc: u64) -> bool {
+    let [block] = ir.blocks.as_slice() else {
+        return false;
+    };
+    if !block.successors.is_empty()
+        || block
+            .instructions
+            .iter()
+            .any(|i| i.status != LiftStatus::Exact)
+    {
+        return false;
+    }
+    let Some((ret, body)) = block.instructions.split_last() else {
+        return false;
+    };
+    let returns = match ret.effects.as_slice() {
+        [Effect::Return { stack_pop_bytes: 0 }] => intel,
+        [Effect::RegisterReturn { target }] => !intel && reads(target, "x30"),
+        _ => false,
+    };
+    returns
+        && match body {
+            [transfer] => transfer.address == pc,
+            [push, mov, transfer, pop] => {
+                intel && transfer.address == pc && saved_frame(push, mov, pop)
+            }
+            _ => false,
+        }
+}
+
+fn slot(class: &ObjcClass, offset: u32) -> Option<&ObjcIvar> {
+    let end = offset.checked_add(8)?;
+    if offset < class.instance_start || end > class.instance_size || offset % 8 != 0 {
+        return None;
+    }
+    let mut overlaps = class.ivars.iter().filter(|f| {
+        f.offset
+            .is_some_and(|n| n < end && n.saturating_add(f.size) > offset)
+    });
+    let field = overlaps.next()?;
+    (overlaps.next().is_none()
+        && field.offset == Some(offset)
+        && field.size == 8
+        && field.alignment == 8
+        && class.ivars.iter().filter(|f| f.name == field.name).count() == 1)
+        .then_some(field)
+}
+
+pub(super) fn infer<'a>(
+    ir: &FunctionIr,
+    intel: bool,
+    class: &'a ObjcClass,
+    method: &ObjcMethod,
+) -> Option<Access<'a>> {
+    let (receiver, arg, ret) = if intel {
+        ("rdi", "rdx", "rax")
+    } else {
+        ("x0", "x2", "x0")
+    };
+    let block = ir.blocks.iter().find(|b| b.start == ir.entry)?;
+    // Until the first call or overwrite the incoming receiver and argument
+    // are known. Never attribute an access via a different object to self.
+    for ins in block.instructions.iter().take(16) {
+        if ins.status != LiftStatus::Exact || ins.effects.is_empty() {
+            return None;
+        }
+        if let [
+            Effect::Write {
+                destination,
+                value: Value::Read { location },
+                ..
+            },
+        ] = ins.effects.as_slice()
+        {
+            let read = memory(location, receiver);
+            let write = memory(destination, receiver);
+            if let Some(n) = read.or(write) {
+                let offset = u32::try_from(n).ok()?;
+                let field = slot(class, offset)?;
+                let agrees = method
+                    .backing_ivar
+                    .as_deref()
+                    .map(|name| name == field.name);
+                let is_store = write.is_some();
+                let ty = field.types.as_deref()?;
+                let methods = crate::objc_types::method_types(method.types.as_deref()?)?;
+                let scalar = matches!(ty, "q" | "Q");
+                let abi = if scalar {
+                    field.decoded_type.as_deref()?
+                } else {
+                    "id"
+                };
+                let compatible = if is_store {
+                    scalar && register(location, arg) && methods == ["void", "id", "SEL", abi]
+                } else {
+                    (scalar || ty.starts_with("@\""))
+                        && register(destination, ret)
+                        && methods == [abi, "id", "SEL"]
+                };
+                let identifier = !field.name.is_empty()
+                    && field.name.bytes().enumerate().all(|(i, b)| {
+                        b == b'_' || b.is_ascii_alphabetic() || (i != 0 && b.is_ascii_digit())
+                    });
+                let expression = (compatible
+                    && identifier
+                    && agrees != Some(false)
+                    && sole_transfer(ir, intel, ins.address))
+                .then(|| {
+                    if is_store {
+                        format!("self->{} = arg1;", field.name)
+                    } else {
+                        format!("return self->{};", field.name)
+                    }
+                });
+                return Some(Access {
+                    field: &field.name,
+                    offset,
+                    size: field.size,
+                    instruction: super::hex(ins.address),
+                    operation: if is_store { "write" } else { "read" },
+                    agrees_with_storage: agrees,
+                    expression,
+                });
+            }
+        }
+        for effect in &ins.effects {
+            match effect {
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    ..
+                } if slice.root != receiver && slice.root != arg => (),
+                Effect::Write {
+                    destination: Location::Memory { .. },
+                    ..
+                }
+                | Effect::StorePair { .. }
+                | Effect::Flags { .. }
+                | Effect::Nop => (),
+                _ => return None,
+            }
+        }
+    }
+    None
+}

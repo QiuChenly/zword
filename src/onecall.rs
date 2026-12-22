@@ -1075,6 +1075,8 @@ pub struct Session<'a> {
     opened: OnceCell<Opened>,
     /// A function index loaded from the store before `functions` asked.
     loaded: OnceCell<Arc<FunctionIndex>>,
+    /// Lazy runtime associations for this selected image only.
+    methods: OnceCell<semantic::MethodIndex>,
     worked: Cell<bool>,
     /// The stored lines the last `decompile` of this session returned.
     returned: RefCell<Option<Arc<ReturnedLines>>>,
@@ -1241,6 +1243,7 @@ impl<'a> Session<'a> {
             progress: None,
             opened: OnceCell::new(),
             loaded: OnceCell::new(),
+            methods: OnceCell::new(),
             worked: Cell::new(false),
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
@@ -2313,6 +2316,9 @@ fn function_json(index: &FunctionIndex, function: &Function) -> Value {
     });
     if let Some(name) = name {
         row["name"] = json!(name.name);
+        if let Some(label) = semantic::display_name(name.name) {
+            row["display_name"] = json!(label);
+        }
         if let Some(detail) = name.detail {
             let key = if name.kind == NameKind::ImportThunk {
                 "library"
@@ -7451,6 +7457,17 @@ fn decompile_function(
         result["lines"] = json!(evidence);
     } else {
         result["pseudocode"] = json!(text);
+        if result["complete_text"] == true
+            && let Some(import) = import_view::describe(&result["function"], options.max_bytes)
+        {
+            result["import_view"] = import;
+        } else if result["complete_text"] == true
+            && !options.assume_entry
+            && let Some(method) =
+                semantic::infer(session, entry, &result["function"], options.max_bytes)
+        {
+            result["method_view"] = method;
+        }
     }
     result["next"] = json!(match next_offset {
         Some(_) =>
@@ -7925,6 +7942,8 @@ mod brief {
                 "next_offset",
                 "next_call",
                 "pseudocode",
+                "import_view",
+                "method_view",
                 "lines",
                 "instruction_evidence",
                 "fragment_of",
@@ -8570,6 +8589,9 @@ pub mod emulate;
 pub mod debugger;
 
 mod coverage_notes;
+mod import_view;
+mod semantic;
+pub use semantic::display_name as objc_display_name;
 /// Read-only recovery of a Swift project tree in a new output directory.
 pub mod swift_project;
 

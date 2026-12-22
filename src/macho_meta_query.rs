@@ -292,6 +292,8 @@ fn method_json(class: &str, category: Option<&str>, is_class: bool, method: &Obj
         "imp": method.imp.map(hex),
         "types": method.types,
         "signature": method.signature,
+        "property": method.property,
+        "backing_ivar": method.backing_ivar,
     })
 }
 
