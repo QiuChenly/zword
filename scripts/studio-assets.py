@@ -6,6 +6,7 @@ import hashlib
 import xml.etree.ElementTree as ET
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import shutil
@@ -294,13 +295,38 @@ def parse_lines(lines, rel, lang, module, arch):
         yield record
 
 
+def sdk_name(sdk):
+    # Xcode can return a versioned symlink to MacOSX.sdk. Keep the identity
+    # from the actual SDK settings even after resolving the source path.
+    versions = set()
+    for name in ('SDKSettings.json', 'SDKSettings.plist'):
+        path = sdk / name
+        if path.is_file() and not path.is_symlink():
+            data = json.loads(path.read_text()) if name.endswith('.json') else plistlib.loads(path.read_bytes())
+            if data.get('Version') is not None:
+                versions.add(str(data['Version']))
+    match = re.fullmatch(r'MacOSX(\d+(?:\.\d+)*)?\.sdk', sdk.name)
+    if not match:
+        raise ValueError('provide a macOS SDK directory')
+    if match[1] and not versions:
+        versions.add(match[1])
+    if len(versions) != 1 or not re.fullmatch(r'\d+(?:\.\d+)*', next(iter(versions))):
+        raise ValueError('missing or conflicting SDK version')
+    return 'MacOSX' + versions.pop() + '.sdk'
+
+
 def measure_layouts(assets, stage):
     # Only probe explicit instantiations. Never propagate vector<int>'s size
     # to a different allocator, specialization or standard-library version.
     sdk = Path(xcrun('--sdk', 'macosx', '--show-sdk-path')).resolve()
-    sdk_origin = 'SDKs/Apple/' + sdk.name
+    sdk_origin = 'SDKs/Apple/' + sdk_name(sdk)
     if not (assets / sdk_origin).is_dir():
-        raise ValueError('--measure requires the active SDK copy')
+        legacy = assets / 'SDKs/Apple/MacOSX.sdk'
+        if not legacy.is_dir() or sdk_name(legacy) != sdk_name(sdk):
+            raise ValueError('--measure requires the active SDK copy')
+        sdk_origin = legacy.relative_to(assets).as_posix()
+    if sdk_name(assets / sdk_origin) != sdk_name(sdk):
+        raise ValueError('active SDK and copied SDK version disagree')
     qt_roots = sorted((assets/'Libraries'/'Qt').glob('*/macos'))
     for arch in ('x86_64', 'arm64'):
         target = arch+'-apple-macos13.0'
@@ -354,11 +380,25 @@ def measure_layouts(assets, stage):
 
 
 def index_files(assets):
+    # Preserve previous generations and edited legacy files. Do not present
+    # identical declarations twice after adding the first versioned copy.
+    legacy = assets / 'SDKs/Apple/MacOSX.sdk'
+    versioned = None
+    if legacy.is_dir() and not legacy.is_symlink():
+        try:
+            versioned = legacy.with_name(sdk_name(legacy))
+        except ValueError:
+            pass
     for folder, dirs, files in os.walk(assets, onerror=walk_error):
         dirs.sort()
         for name in sorted(files):
             source = Path(folder) / name
             if not source.is_symlink() and source.is_file():
+                if versioned and source.is_relative_to(legacy):
+                    other = versioned / source.relative_to(legacy)
+                    if (other.is_file() and not other.is_symlink() and other.resolve().is_relative_to(assets)
+                            and digest(source) == digest(other)):
+                        continue
                 yield source
 
 
@@ -459,9 +499,7 @@ def main():
     if not args.rebuild:
         if not args.no_sdk:
             sdk = (args.sdk or Path(xcrun('--sdk', 'macosx', '--show-sdk-path'))).resolve(strict=True)
-            if not sdk.name.endswith('.sdk'):
-                raise ValueError('provide the versioned .sdk directory')
-            install(sdk, Path('SDKs/Apple') / sdk.name, 'sdk')
+            install(sdk, Path('SDKs/Apple') / sdk_name(sdk), 'sdk')
         if args.fetch_qt:
             downloads = home / 'Downloads/Qt/6.8.1'
             packages = list(qt_archives(downloads, args.fetch_qt, args.archive_cache))

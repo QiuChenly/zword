@@ -58,6 +58,6 @@ python3 -I scripts/verify-studio-fixtures.py --engine "$ZWORD_ENGINE" --qt "$QT_
   --rounds 2 --output "$HOME/Library/Caches/zword/verify-$(date +%s)"
 ```
 
-浏览器测试使用模拟 IPC。`check-ipc.sh` 使用 Tauri 模拟窗口、实际命令处理器和真实 CLI，另可设置 `ZWORD_TEST_ASSETS=1` 检查 Apple 和 QtCore 实测资料，或设置 `ZWORD_TEST_CPP` 和 `ZWORD_TEST_QT` 指定自建薄切片。详见[宿主测试说明](src-tauri/README.md)。原生文件对话框和 Finder 拖入仍需独立走查。
+浏览器测试使用模拟 IPC。`check-ipc.sh` 使用 Tauri 模拟窗口、实际命令处理器和真实 CLI，另可设置 `ZWORD_TEST_ASSETS=1` 检查 Apple 和 QtCore 实测资料，或设置 `ZWORD_TEST_CPP` 和 `ZWORD_TEST_QT` 指定自建薄切片。详见[宿主测试说明](src-tauri/README.md)。原生文件对话框和 Finder 拖入仍需独立走查。macOS 14+ 可在已解锁、已获辅助功能与屏幕录制权限的本地会话运行 `xcrun swift desktop/tests/native-smoke.swift --picker`。该试验性脚本单独启动打包版，向该进程发送快捷键，通过本机视觉框架检查欢迎页和快捷键窗口。`--picker` 还要求检测到指定标题的系统选择框并取消，未选文件。机器锁定、休眠、缺少权限或系统未公开该窗口时无法验证。
 
 综合回归只为仓库内受控样本构建行为对照。结果在新目录的 `summary.json`。省略 `--qt` 时标记为部分验证。字段一致、方法片段、可读表达式和宿主重编行为分开计数，范围见[验收清单](../docs/product-goals.md)和[语义分析说明](../docs/semantic-reconstruction.md)。

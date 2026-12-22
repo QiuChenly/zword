@@ -100,6 +100,35 @@ class StudioAssets(unittest.TestCase):
         self.assertEqual(manifest['declarations'], 4)
         self.assertEqual(manifest['packs']['Libraries/Qt/6.9.1/macos'], ['QtCore'])
 
+    def test_versioned_sdk_symlink_never_merges_two_xcode_releases(self):
+        physical = self.root / 'MacOSX.sdk'
+        settings = put(physical / 'SDKSettings.json', '{"Version":"15.1"}')
+        header = put(physical / 'usr/include/types.h', 'typedef int Count;')
+        alias = self.root / 'MacOSX15.1.sdk'
+        alias.symlink_to(physical, target_is_directory=True)
+        legacy = self.home / 'Assets/SDKs/Apple/MacOSX.sdk'
+        put(legacy / 'SDKSettings.json', settings.read_text())
+        original = put(legacy / 'usr/include/types.h', header.read_text())
+        initial = self.cli('--sdk', alias)
+        self.assertEqual([r['pack_id'] for r in self.rows(initial)], ['SDKs/Apple/MacOSX15.1.sdk'])
+        self.assertEqual(initial, self.cli('--rebuild'))
+        put(settings, '{"Version":"16.0"}')
+        next_index = self.cli('--sdk', physical)
+        self.assertEqual({r['pack_id'] for r in self.rows(next_index)},
+                         {'SDKs/Apple/MacOSX15.1.sdk', 'SDKs/Apple/MacOSX16.0.sdk'})
+        self.assertEqual(original.read_text(), header.read_text())
+        put(original, 'typedef int LocalEdit;')
+        self.assertIn('LocalEdit', [r['name'] for r in self.rows(self.cli('--rebuild'))])
+
+    def test_unknown_sdk_version_cannot_overwrite_a_previous_pack(self):
+        sdk = self.root / 'MacOSX.sdk'
+        put(sdk / 'usr/include/types.h', 'typedef int Count;')
+        for contents in ['{}', '{"Version":"../old"}']:
+            put(sdk / 'SDKSettings.json', contents)
+            with self.assertRaisesRegex(ValueError, 'SDK version'):
+                self.cli('--sdk', sdk)
+        self.assertFalse(self.home.exists())
+
     def test_shared_qt_headers_are_owned_per_source(self):
         one, two = self.root / 'one', self.root / 'two'
         shared = Path('include/QtCore/shared.h')

@@ -39,9 +39,10 @@
 
 ## 已验证的入口与范围
 
-- 从[桌面说明](../desktop/README.md)执行 `scripts/verify-studio-fixtures.py`。双架构 TrailBook 各自的纯 Swift 声明和字段 67/68、混合项目 70/71，Swift 可读表达式分别 3/15、4/25 个元数据方法行。FieldBook 源码字段 121/121、独立 ABI 122/122。仅上述自建样本的结果可复现这些数字。
+- 已在 Intel Mac 构建并校验本地 ad-hoc 签名的应用包，内置引擎版本 `6ae760f20fa8`。Release 与同一提交的调试版跑完 11/11 组自建回归，逐项结果一致。`desktop/tests/native-smoke.swift` 已做类型检查与锁屏退出检查，原生窗口创建后因锁屏无法验证可见内容或交互。
+- 从[桌面说明](../desktop/README.md)执行 `scripts/verify-studio-fixtures.py`。双架构 TrailBook 各自的纯 Swift 声明和字段 67/68、混合项目 70/71，Swift 可读表达式分别 3/15、4/25 个元数据方法行。混合项目还有 1/25 行来自 Objective-C IR，两类表达式合计 5/25。独立 Accessors 样本的 IR 表达式 4/13，负例 5/5 保留原始逻辑。FieldBook 源码字段 121/121、独立 ABI 122/122。仅上述自建样本的结果可复现这些数字。
 - Intel Mac 上 `desktop/tests/workbench.spec.ts` 模拟 IPC 交互 10/10，通过本机 Chrome 复测。`desktop/src-tauri/check-ipc.sh` 启用本机资料包后，Tauri 模拟窗口配真实 CLI 10/10。包含双架构字段与汇编跳转、9,000 个函数和 28,000 个字符串的末页、取消与重试。仍需单独完成 Finder 拖入、系统选择框和原生窗口交互走查。
-- 可选资料提取回归 `tests/fixtures/studio_assets/` 11/11。`F1` 支持简单限定名及显式泛型实参，实测布局不会套到其他模板或架构。尚未把文档候选自动转成方法类型推断。
+- 可选资料提取回归 `tests/fixtures/studio_assets/` 13/13。Xcode 的版本化软链接通过 `SDKSettings` 识别。Apple SDK 26.5 与 Qt 6.8.1 本机副本重建后分片一致，22,762 份文件中有 369,544 条去重声明候选，另有 x86_64、arm64 各 25 个编译器布局记录。`F1` 支持简单限定名及显式泛型实参，实测布局不会套到其他模板或架构。尚未把文档候选自动转成方法类型推断。
 
 ## 工作方式
 
