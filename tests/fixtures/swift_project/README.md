@@ -12,6 +12,10 @@ python3 tests/fixtures/swift_project/check.py target/release/zword /tmp/TrailBoo
 
 Open `Mixed-1/README.md` to navigate the first mixed result. Inspect `Sources/TrailBook/Catalog/Row.swift`, `Sources/TrailBook/Draft/Row.swift` and `Headers/objc_class/TBPresenter.h`. Some linkers merge the category into `TBBadge`. The test accepts either location for its method. The original extension boundary is not inferred.
 
+Use the focused export to inspect one method. `Focused/README.md` links to the native pseudocode for `decorate:`. The full `Mixed-1` project also contains `Headers/objc_class/Timeline.h` with its original mangled runtime spelling in a comment. `TBPresenter.h` gets its Swift field spellings from the matching descriptor and its instance size from the Objective-C record.
+
+The harness separately builds and runs `LayoutOracle.swift` with `Models.swift` and `Engine.swift` on the host. This small reference program uses Swift `MemoryLayout` to check nine fixed layouts and 28 field offsets. Cross-target comparisons here assume both targets use the same 64-bit Darwin layouts for these models. Zword never receives the oracle's executable or output.
+
 ## Scoring
 
 Each qualified Swift declaration with its kind earns one match. Each stored property or enum case earns one match only when its owner, name, type, and storage or indirection agree. Generic parameters are normalized to positional placeholders. Constraints, protocol requirements and source method bodies are outside this metric. Incorrect extras count against precision. The test requires at least 95 percent precision and recall plus all expected members. It separately checks same-name disambiguation, superclass, associated type, protocol conformance, nested file paths, Objective-C selectors, descriptor identity, body presence, repeatability and refusal to overwrite a project.

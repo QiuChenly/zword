@@ -6,7 +6,7 @@ This is the detailed command reference and per-format behaviour that used to be 
 
 ```text
 zword inspect <path> [--offset N] [--limit N]
-zword swift-project <path-or-id> --output NEW_DIR [--image ARCH] [--filter TEXT] [--method-limit N] [--store DIR]
+zword swift-project <path-or-id> --output NEW_DIR [--image ARCH] [--filter TEXT] [--method SELECTOR-OR-SLOT] [--method-limit N] [--store DIR]
 zword i64-inspect <path | binary-id --store DIR> [--section ranges|flags|records|functions|names|types] [--offset N] [--limit N]
 zword dyld-image <binary-id> <image-index> [--subcache BINARY_ID]... [--store DIR]
 zword dyld-select <binary-id> <image-index> [--subcache BINARY_ID]... [--store DIR]
