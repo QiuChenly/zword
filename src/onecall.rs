@@ -7352,19 +7352,27 @@ fn decompile_function(
         });
     }
     let partial = artifact.status == crate::decompile::DecompilationStatus::Partial;
-    if partial || artifact.coverage.rendered_opaque > 0 {
-        let unknowns = decomp_store::read_decompilation_diagnostics(
-            session.root,
-            session.binary_id,
-            entry,
-            &artifact.artifact_id,
-        )?;
+    let inspect_extent =
+        analysis_status == "partial" && result["function"]["extent"] == "next_start";
+    let inspect_lanes =
+        partial && quick.graph.block_count == 1 && quick.graph.instruction_count <= 32;
+    if partial || artifact.coverage.rendered_opaque > 0 || inspect_extent {
+        let unknowns = if partial || artifact.coverage.rendered_opaque > 0 {
+            decomp_store::read_decompilation_diagnostics(
+                session.root,
+                session.binary_id,
+                entry,
+                &artifact.artifact_id,
+            )?
+        } else {
+            Vec::new()
+        };
         let graph_gap = quick.graph.status == "partial"
             && unknowns
                 .iter()
                 .any(|unknown| unknown.reason == source_partial());
         let mut warnings = Vec::new();
-        if (graph_gap || artifact.coverage.rendered_opaque > 0)
+        if (graph_gap || inspect_lanes || inspect_extent || artifact.coverage.rendered_opaque > 0)
             && let Ok((graph, _)) = store::load_function_graph(
                 session.root,
                 session.binary_id,
@@ -7376,6 +7384,15 @@ fn decompile_function(
         {
             if graph_gap {
                 warnings = crate::decompile::pipeline::coverage_warnings(&graph);
+            }
+            if inspect_extent
+                && let Some(size) = result["function"]["size"].as_u64()
+                && let Some(tail) = coverage_notes::unreached_tail(&graph, size)
+            {
+                result["decompilation"]["unreached_tail"] = tail;
+            }
+            if inspect_lanes && let Some(inputs) = coverage_notes::scalar_stores(&graph) {
+                result["decompilation"]["scalar_store_inputs"] = inputs;
             }
             if artifact.coverage.rendered_opaque > 0
                 && let Some((listed, total)) = unmodeled_instructions(&unknowns, &graph)
@@ -7971,6 +7988,8 @@ mod brief {
                         "x87_result",
                         "unmodeled_instructions",
                         "unmodeled_instruction_count",
+                        "scalar_store_inputs",
+                        "unreached_tail",
                     ],
                 )),
             );
@@ -8549,6 +8568,8 @@ pub mod emulate;
 
 /// The live-debugger tools: a GDB remote protocol connection per binary.
 pub mod debugger;
+
+mod coverage_notes;
 
 /// Excerpts of saved pseudocode around listed uses.
 pub mod excerpt;

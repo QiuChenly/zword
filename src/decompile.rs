@@ -176,7 +176,7 @@ pub mod structure_tail;
 pub mod summary;
 pub mod switch;
 #[cfg(test)]
-mod system_float_values_tests;
+pub(crate) mod system_float_values_tests;
 pub(crate) mod tail_entry;
 #[cfg(test)]
 mod tail_mixed_tests;
