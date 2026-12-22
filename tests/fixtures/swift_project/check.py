@@ -104,6 +104,11 @@ def score(root, mixed, layouts):
     assert by_name['Timeline']['runtime_name'] == '_TtC9TrailBook8Timeline'
     timeline = (root / by_name['Timeline']['path']).read_text()
     assert '@interface Timeline : Board' in timeline and '// Runtime name: _TtC9TrailBook8Timeline' in timeline
+    assert '// Superclass runtime name: _TtC9TrailBook5Board' in timeline
+    board = (root / by_name['Board']['path']).read_text()
+    assert '@interface Board : _SwiftObject' in board
+    assert '// Superclass runtime name: _TtCs12_SwiftObject' in board
+    assert by_name['Board']['display_superclass'] == '_SwiftObject'
     assert by_name[T+'Bucket']['value_layout'] is None
     for name, expected in layouts.items():
         layout = by_name[name]['value_layout']
@@ -119,7 +124,9 @@ def score(root, mixed, layouts):
         assert 'Swift.String caption;' in presenter and 'Swift.Optional<TrailBook.Catalog.Row> current;' in presenter
         assert [(v['offset'], v['size']) for v in by_name['TBPresenter']['ivars']] == [(8, 16), (24, 56)]
         assert by_name['TBPresenter']['instance_size'] == 80
-        assert any(m['method'] == 'decorate:' and m['owner'] == 'TBPresenter' for m in data['implementations'])
+        method = next(m for m in data['implementations'] if m['method'] == 'decorate:' and m['owner'] == 'TBPresenter')
+        signature = next(line for line in presenter.splitlines() if 'decorate:' in line)
+        assert method['body_path'] in signature and method['body_status'] in signature
         badge = by_name['TBBadge']
         assert badge['kind'] == 'objc_class' and 'TBLabel' in badge['protocols']
         assert 'formattedTitle' in (root / badge['path']).read_text()
@@ -156,6 +163,19 @@ def main():
                            check=True, capture_output=True)
             methods = json.loads((single / 'index.json').read_text())['implementations']
             assert [m['method'] for m in methods] == ['decorate:']
+            header = (single / 'Headers/objc_class/TBPresenter.h').read_text()
+            assert header.count('Implementations/') == 1 and methods[0]['body_path'] in header
+            body = (single / methods[0]['body_path']).read_text().split('\n', 2)[2]
+            direct = subprocess.check_output([args.zword.resolve(), 'decompile', image, methods[0]['target'],
+                                              '--store', out / 'store', '--text'], text=True)
+            assert body.rstrip('\n') == direct.rstrip('\n')
+        else:
+            single = out / 'FocusedSwift'
+            subprocess.run(project + ['--filter', 'Board', '--method', 'method_13', '--output', single],
+                           check=True, capture_output=True)
+            methods = json.loads((single / 'index.json').read_text())['implementations']
+            assert [(m['owner'], m['method']) for m in methods] == [(T+'Board', 'method_13')]
+            assert methods[0]['body_path'] in (single / 'Sources/TrailBook/Board.swift').read_text()
         times = []
         baseline = None
         for i in range(args.rounds):

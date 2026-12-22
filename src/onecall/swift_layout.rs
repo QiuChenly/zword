@@ -149,22 +149,22 @@ pub(super) fn values(
     results
 }
 
-/// Old ObjC runtime names use length-prefixed module and class names. Only
-/// accept a complete simple identifier sequence. Prefer descriptor identity.
-pub(super) fn runtime_name(raw: &str) -> Option<String> {
-    let mut rest = raw.strip_prefix("_TtC")?;
-    let mut parts = Vec::new();
-    while !rest.is_empty() && parts.len() < 3 {
-        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let len = rest.get(..n)?.parse::<usize>().ok()?;
-        if len == 0 {
-            return None;
-        }
-        let (name, tail) = rest.get(n..)?.split_at_checked(len)?;
-        parts.push(name);
-        rest = tail;
+/// Fall back to the short class name only for a complete legacy spelling.
+/// The Swift standard-library module uses `s` instead of a length prefix.
+pub(super) fn runtime_class(raw: &str) -> Option<&str> {
+    fn identifier(input: &str) -> Option<(&str, &str)> {
+        let n = input.bytes().take_while(u8::is_ascii_digit).count();
+        let len = input.get(..n)?.parse::<usize>().ok()?;
+        let (name, rest) = input.get(n..)?.split_at_checked(len)?;
+        (len > 0 && name.chars().all(|c| c == '_' || c.is_alphanumeric())).then_some((name, rest))
     }
-    (parts.len() == 2 && rest.is_empty()).then(|| parts.join("."))
+    let rest = raw.strip_prefix("_TtC")?;
+    let class = match rest.strip_prefix('s') {
+        Some(class) => class,
+        None => identifier(rest)?.1,
+    };
+    let (name, tail) = identifier(class)?;
+    tail.is_empty().then_some(name)
 }
 
 #[cfg(test)]
@@ -172,17 +172,18 @@ mod tests {
     use super::*;
     #[test]
     fn runtime_names_consume_the_whole_identifier() {
-        assert_eq!(
-            runtime_name("_TtC9TrailBook8Timeline").as_deref(),
-            Some("TrailBook.Timeline")
-        );
+        assert_eq!(runtime_class("_TtC9TrailBook8Timeline"), Some("Timeline"));
+        assert_eq!(runtime_class("_TtCs12_SwiftObject"), Some("_SwiftObject"));
         for name in [
             "_TtC9TrailBook8TimelineX",
+            "_TtCs12_SwiftObjectX",
+            "_TtCs0",
             "_TtC1a2b",
+            "_TtC1a3b.c",
             "_TtC999999999999999999999x",
             "TBPresenter",
         ] {
-            assert_eq!(runtime_name(name), None);
+            assert_eq!(runtime_class(name), None);
         }
     }
 }

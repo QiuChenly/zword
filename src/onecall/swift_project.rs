@@ -178,6 +178,7 @@ fn header_members(
     text: &mut String,
     properties: &[crate::objc::ObjcProperty],
     group: &crate::objc::MethodGroup,
+    implementations: &Value,
 ) -> Result<()> {
     for property in properties {
         writeln!(
@@ -187,8 +188,11 @@ fn header_members(
             line(&property.attributes)
         )?;
     }
-    for (sign, methods) in [("-", &group.instance), ("+", &group.class)] {
-        for m in methods {
+    for (sign, key, methods) in [
+        ("-", "instance", &group.instance),
+        ("+", "class", &group.class),
+    ] {
+        for (i, m) in methods.iter().enumerate() {
             if let Some(signature) = &m.signature {
                 write!(text, "{};", line(signature))?;
             } else {
@@ -200,6 +204,11 @@ fn header_members(
             }
             if let Some(pc) = m.imp {
                 write!(text, "  // IMP {pc:#x}")?;
+                let entry = &implementations[key][i];
+                if let Some(path) = entry["body_path"].as_str() {
+                    let status = entry["body_status"].as_str().unwrap_or("unverified");
+                    write!(text, " · {path} ({status})")?;
+                }
             }
             text.push('\n');
             ensure!(
@@ -405,11 +414,31 @@ fn display_class(
         return Some(name.clone());
     }
     let name = target.name()?;
-    Some(
-        layout::runtime_name(name)
-            .and_then(|q| q.rsplit('.').next().map(str::to_owned))
-            .unwrap_or_else(|| name.to_owned()),
-    )
+    Some(layout::runtime_class(name).unwrap_or(name).to_owned())
+}
+
+// Only rewrite a complete class pointer from an ObjC encoding. Keep the
+// encoding and its original decoded_type in the index for disambiguation.
+fn runtime_pointer(ty: &str) -> Option<(&str, String)> {
+    let raw = ty.strip_suffix(" *")?;
+    let class = layout::runtime_class(raw)?;
+    Some((raw, format!("{class} *")))
+}
+
+#[test]
+fn simple_runtime_pointer_preserves_original_class() {
+    let raw = "_TtC9TrailBook8Timeline";
+    assert_eq!(
+        runtime_pointer(&format!("{raw} *")),
+        Some((raw, "Timeline *".into()))
+    );
+    for ty in [
+        "NSString *",
+        "_TtC9TrailBook8Timeline **",
+        "_TtC9TrailBook8TimelineX *",
+    ] {
+        assert_eq!(runtime_pointer(ty), None);
+    }
 }
 
 /// Build a new project from a selected image. File creation is exclusive.
@@ -498,9 +527,7 @@ pub fn export(
         let display = if name.starts_with("_Tt") {
             swift_link
                 .and_then(|ty| ty.name.clone())
-                .or_else(|| {
-                    layout::runtime_name(name).and_then(|q| q.rsplit('.').next().map(str::to_owned))
-                })
+                .or_else(|| layout::runtime_class(name).map(str::to_owned))
                 .unwrap_or_else(|| name.to_owned())
         } else {
             name.to_owned()
@@ -677,8 +704,14 @@ pub fn export(
                     .or_insert(f.type_name.as_ref().and_then(|t| t.demangled.as_deref()));
             }
         }
+        let superclass = display_class(&class.superclass, &runtime_names);
+        if let Some(raw_base) = class.superclass.name()
+            && superclass.as_deref().is_some_and(|base| base != raw_base)
+        {
+            writeln!(text, "// Superclass runtime name: {}", line(raw_base))?;
+        }
         write!(text, "@interface {}", line(&display))?;
-        if let Some(base) = display_class(&class.superclass, &runtime_names) {
+        if let Some(base) = superclass {
             write!(text, " : {}", line(&base))?;
             row["display_superclass"] = json!(base);
         }
@@ -698,14 +731,25 @@ pub fn export(
                     (_, Some(t)) if !t.is_empty() && t != "?" => (t, "ObjC encoding"),
                     _ => ("/* unresolved */", "no type evidence"),
                 };
+                let pointer = if swift.is_none() {
+                    runtime_pointer(ty)
+                } else {
+                    None
+                };
                 let offset = ivar.offset.map(|n| format!("+{n}, ")).unwrap_or_default();
-                writeln!(
+                let display_type = pointer.as_ref().map_or(ty, |(_, name)| name.as_str());
+                write!(
                     text,
                     "    {} {}; // {offset}{} bytes, {basis}",
-                    line(ty),
+                    line(display_type),
                     line(&ivar.name),
                     ivar.size
                 )?;
+                if let Some((raw_type, name)) = pointer {
+                    write!(text, ", runtime name: {}", line(raw_type))?;
+                    row["ivars"][i]["display_type"] = json!(name);
+                }
+                text.push('\n');
                 ensure!(
                     text.len() <= MAX_FRAGMENT,
                     "ivar listing size limit exceeded"
@@ -713,8 +757,6 @@ pub fn export(
             }
             text.push_str("}\n");
         }
-        header_members(&mut text, &class.properties, &class.methods)?;
-        text.push_str("@end\n");
         code.objc(
             &mut project,
             session,
@@ -723,6 +765,13 @@ pub fn export(
             &class.methods,
             &mut row,
         )?;
+        header_members(
+            &mut text,
+            &class.properties,
+            &class.methods,
+            &row["methods"],
+        )?;
+        text.push_str("@end\n");
         project.add(&display, class.address, "objc_class", &text, row)?;
     }
     for category in categories {
@@ -735,8 +784,6 @@ pub fn export(
             line(&owner),
             line(label)
         );
-        header_members(&mut text, &category.properties, &category.methods)?;
-        text.push_str("@end\n");
         let name = format!("{owner}+{label}");
         let mut row = serde_json::to_value(category)?;
         code.objc(
@@ -747,14 +794,21 @@ pub fn export(
             &category.methods,
             &mut row,
         )?;
+        header_members(
+            &mut text,
+            &category.properties,
+            &category.methods,
+            &row["methods"],
+        )?;
+        text.push_str("@end\n");
         project.add(&name, category.address, "objc_category", &text, row)?;
     }
     for proto in objc_protocols {
         let name = proto.name.as_deref().unwrap_or("Unknown");
         let mut text = format!("@protocol {}\n@required\n", line(name));
-        header_members(&mut text, &proto.properties, &proto.required)?;
+        header_members(&mut text, &proto.properties, &proto.required, &Value::Null)?;
         text.push_str("@optional\n");
-        header_members(&mut text, &[], &proto.optional)?;
+        header_members(&mut text, &[], &proto.optional, &Value::Null)?;
         text.push_str("@end\n");
         project.add(
             name,
