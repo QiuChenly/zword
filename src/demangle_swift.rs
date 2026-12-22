@@ -199,6 +199,9 @@ enum K {
     EmptyList,
     VariadicMarker,
     InOut,
+    Weak,
+    Unowned,
+    Unmanaged,
     Owned,
     Shared,
     Metatype,
@@ -986,6 +989,9 @@ impl<'a> Machine<'a> {
                 let any = self.node(K::ProtocolListWithAnyObject, None, vec![list])?;
                 self.ty(any)
             }
+            Some(b'w') => self.wrap_type(K::Weak),
+            Some(b'o') => self.wrap_type(K::Unowned),
+            Some(b'u') => self.wrap_type(K::Unmanaged),
             Some(b'p') => self.wrap_type(K::ExistentialMetatype),
             _ => Err("unknown X production".into()),
         }
@@ -1812,6 +1818,14 @@ impl Printer {
             }
             K::InOut => {
                 self.text("inout ");
+                self.node(&node.children[0], d)?;
+            }
+            K::Weak | K::Unowned | K::Unmanaged => {
+                self.text(match node.kind {
+                    K::Weak => "weak ",
+                    K::Unowned => "unowned ",
+                    _ => "unowned(unsafe) ",
+                });
                 self.node(&node.children[0], d)?;
             }
             K::Owned => {

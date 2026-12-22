@@ -127,6 +127,48 @@ pub struct SwiftType {
     pub problems: Vec<String>,
 }
 
+/// Fixed words of a nominal descriptor. The vector is located in runtime
+/// metadata, in words. It does not give the byte offsets of instance fields.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(untagged)]
+pub enum NominalLayout {
+    Stored {
+        stored_fields: u32,
+        field_offset_vector_words: u32,
+    },
+    Enum {
+        payload_cases: u32,
+        empty_cases: u32,
+        payload_size_offset_words: u8,
+    },
+}
+
+impl SwiftType {
+    pub fn layout(&self, meta: &MachoMeta) -> Option<NominalLayout> {
+        let offset = match self.kind {
+            "class" => 36,
+            "struct" | "enum" => 20,
+            _ => return None,
+        };
+        meta.bytes(self.address, offset + 8)?;
+        let at = self.address.checked_add(offset as u64)?;
+        let first = meta.u32(at)?;
+        let second = meta.u32(at.checked_add(4)?)?;
+        Some(if self.kind == "enum" {
+            NominalLayout::Enum {
+                payload_cases: first & 0x00ff_ffff,
+                empty_cases: second,
+                payload_size_offset_words: (first >> 24) as u8,
+            }
+        } else {
+            NominalLayout::Stored {
+                stored_fields: first,
+                field_offset_vector_words: second,
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SwiftProtocol {
     pub address: u64,
@@ -150,6 +192,12 @@ pub struct SwiftConformance {
     pub type_reference: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conforming_type: Option<String>,
+    /// Identity of a local type. Different contexts can print the same name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_descriptor: Option<u64>,
+    /// Original bind, retained even if the demangler cannot verify its kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub witness_table: Option<u64>,
     pub flags: u32,
@@ -408,7 +456,7 @@ impl<'a> Parser<'a> {
             ));
             return out;
         };
-        let _ = kind;
+        let enum_cases = matches!(kind, 2 | 3);
         if size < 12 || count > MAX_MEMBERS {
             problems.add(format!(
                 "field descriptor {address:#x} has record size {size} and {count} fields"
@@ -430,6 +478,13 @@ impl<'a> Parser<'a> {
             let flags = self.meta.u32(record).unwrap_or(0);
             let name = self.relative_string(record + 8);
             let type_name = self.relative_type_name(record + 4);
+            // A payload-free enum case has a null type reference. A broken
+            // non-null reference must never be presented as an empty case.
+            if type_name.is_none() && !(enum_cases && self.meta.i32(record + 4) == Some(0)) {
+                problems.add(format!(
+                    "field {index} of {address:#x} has an unreadable type"
+                ));
+            }
             let Some(name) = name else {
                 problems.add(format!("field {index} of {address:#x} has no name"));
                 continue;
@@ -492,6 +547,35 @@ impl<'a> Parser<'a> {
         if let Some(fields) = ty.field_descriptor {
             ty.fields = self.field_descriptor(fields, &mut problems);
             self.names.insert(fields, ty.qualified_name.clone());
+        }
+        match ty.layout(self.meta) {
+            None => problems.add("truncated nominal type descriptor"),
+            Some(layout) if ty.field_descriptor.is_some() => {
+                let count = ty.fields.len() as u64;
+                match layout {
+                    NominalLayout::Stored { stored_fields, .. }
+                        if u64::from(stored_fields) != count =>
+                    {
+                        problems.add("stored field count disagrees with reflection records");
+                    }
+                    NominalLayout::Enum {
+                        payload_cases,
+                        empty_cases,
+                        ..
+                    } => {
+                        // The ABI counts payload storage. A source case with
+                        // a zero-sized associated value can use an empty tag.
+                        if u64::from(payload_cases) + u64::from(empty_cases) != count {
+                            problems.add("enum case counts disagree with reflection records");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(_) if self.meta.i32(address + 16) != Some(0) => {
+                problems.add("unreadable relative field descriptor");
+            }
+            Some(_) => {}
         }
         if kind == 16 {
             self.class_members(address, flags, &mut ty, &mut problems);
@@ -659,6 +743,8 @@ impl<'a> Parser<'a> {
                 _ => "unknown",
             },
             conforming_type: None,
+            type_descriptor: None,
+            type_symbol: None,
             witness_table: None,
             flags,
             retroactive: flags & (1 << 6) != 0,
@@ -688,18 +774,37 @@ impl<'a> Parser<'a> {
             None => None,
         };
         let type_field = address + 4;
+        let relative = self.meta.relative_nonnull(type_field).flatten();
+        let mut imported = None;
+        conformance.type_descriptor = match reference {
+            0 => relative,
+            1 => match relative.map(|slot| self.pointers.read_ptr(slot)) {
+                Some(PtrRead::Target { address, .. }) => Some(address),
+                Some(PtrRead::Bind {
+                    symbol: Some(symbol),
+                    addend: 0,
+                    ..
+                }) => {
+                    // The slot can bind a descriptor in a different image. A
+                    // metadata accessor or a pointer into a descriptor is not
+                    // evidence of a nominal type name.
+                    if let Demangled::Full(text) = demangle_swift::demangle(&symbol) {
+                        imported = text
+                            .strip_prefix("nominal type descriptor for ")
+                            .map(str::to_owned);
+                    }
+                    conformance.type_symbol = Some(symbol);
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         conformance.conforming_type = match reference {
-            0 => self
-                .meta
-                .relative_nonnull(type_field)
-                .flatten()
-                .and_then(|target| self.context_name(target, 0)),
-            1 => self
-                .meta
-                .relative_nonnull(type_field)
-                .flatten()
-                .and_then(|slot| self.pointers.read_ptr(slot).target())
-                .and_then(|target| self.context_name(target, 0)),
+            0 | 1 => conformance
+                .type_descriptor
+                .and_then(|target| self.context_name(target, 0))
+                .or(imported),
             2 => self.relative_string(type_field),
             3 => self
                 .meta

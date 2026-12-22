@@ -1,8 +1,7 @@
 //! Swift reflection and runtime metadata on a synthetic Mach-O laid out by
 //! hand from the Swift ABI (`docs/ABI/TypeMetadata.rst`,
-//! `include/swift/ABI/Metadata.h`, `RemoteInspection/Records.h`). There is
-//! no Swift binary in the local corpus and no Swift compiler on this host,
-//! so these fixtures are the only check of the Swift section readers.
+//! `include/swift/ABI/Metadata.h`, `RemoteInspection/Records.h`). The companion
+//! `tests/fixtures/swift_project` exercises real release binaries on macOS.
 //! Expected values are the values written into the fixture.
 
 #[path = "objc_builder.rs"]
@@ -184,6 +183,94 @@ fn fixture() -> MachO {
 fn parsed(m: &MachO) -> swift::SwiftMetadata {
     let meta = MachoMeta::from_file_bytes(&m.finish()).expect("fixture parses");
     swift::parse(&meta, &PlainPointers { meta: &meta })
+}
+
+#[test]
+fn conformance_binds_need_an_exact_nominal_descriptor() {
+    use zword::macho_meta::{PointerSource, PtrRead};
+    struct Bound(&'static str, i64);
+    impl PointerSource for Bound {
+        fn read_ptr(&self, slot: u64) -> PtrRead {
+            assert_eq!(slot, a(0x2180));
+            PtrRead::Bind {
+                ordinal: 0,
+                symbol: Some(self.0.into()),
+                addend: self.1,
+            }
+        }
+        fn describe(&self) -> &'static str {
+            "test bind"
+        }
+    }
+    let mut m = fixture();
+    m.u32(a(0x210C), 1 << 3);
+    m.rel(a(0x2104), a(0x2180));
+    let meta = MachoMeta::from_file_bytes(&m.finish()).unwrap();
+    for (symbol, addend, expected) in [
+        ("_$s4main3FooVMn", 0, Some("main.Foo")),
+        ("_$s4main3FooVMa", 0, None),
+        ("_$s4main3FooVMn", 4, None),
+        ("_$s4main3FooVMn", -4, None),
+        ("_other", 0, None),
+    ] {
+        let result = swift::parse(&meta, &Bound(symbol, addend));
+        let c = &result.conformances[0];
+        assert_eq!(c.conforming_type.as_deref(), expected);
+        assert_eq!(c.type_descriptor, None);
+        assert_eq!(c.status == MetaStatus::Complete, expected.is_some());
+    }
+}
+
+#[test]
+fn metadata_distinguishes_empty_payloads_from_invalid_records() {
+    let mut m = fixture();
+    // A zero-sized associated value has a type in reflection and uses an empty tag.
+    m.rel(a(0x2A58), a(0x2820));
+    assert_eq!(parsed(&m).types[2].status, MetaStatus::Complete);
+    m.rel(a(0x2A58), a(0x40000));
+    assert_eq!(parsed(&m).types[2].status, MetaStatus::Partial);
+    m.u32(a(0x2024), 3);
+    assert_eq!(parsed(&m).types[0].status, MetaStatus::Partial);
+}
+
+#[test]
+fn collisions_are_paged_and_conformances_follow_the_descriptor() {
+    use zword::macho_meta_query::{ImageMetadata, Request, answer};
+    let mut m = fixture();
+    m.rel(a(0x2048), a(0x2C08));
+    let md = ImageMetadata {
+        meta: MachoMeta::from_file_bytes(&m.finish()).unwrap(),
+        objc: Default::default(),
+        swift: parsed(&m),
+    };
+    let query = |name: &str, offset| {
+        answer(
+            "fixture",
+            &md,
+            &Request {
+                kind: "swift_type".into(),
+                name: Some(name.into()),
+                offset,
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let ambiguous = query("Point", 0);
+    assert_eq!(ambiguous["status"], "ambiguous");
+    assert_eq!(ambiguous["total"], 2);
+    assert_eq!(ambiguous["next_offset"], 1);
+    assert!(ambiguous.get("type").is_none());
+    for slot in 0..2 {
+        let page = query("main.Point", slot);
+        let result = query(page["candidates"][0]["descriptor"].as_str().unwrap(), 0);
+        assert_eq!(
+            result["type"]["conformances"].as_array().unwrap().len(),
+            1 - slot
+        );
+        assert_eq!(result["type"]["layout"]["stored_fields"], 2 - slot);
+    }
 }
 
 #[test]

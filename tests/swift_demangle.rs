@@ -14,6 +14,20 @@ fn full(symbol: &str) -> String {
 }
 
 #[test]
+fn swift_reference_storage_qualifiers() {
+    for (suffix, spelling) in [("Xw", "weak"), ("Xo", "unowned"), ("Xu", "unowned(unsafe)")] {
+        assert_eq!(
+            full(&format!("$sSo8NSWindowC{suffix}")),
+            format!("{spelling} __C.NSWindow")
+        );
+    }
+    assert!(matches!(
+        demangle_type(b"Xw", 0, None),
+        Demangled::Partial { .. }
+    ));
+}
+
+#[test]
 fn prefixes_and_non_swift_names() {
     assert!(is_swift_symbol("$s4main3FooCMa"));
     assert!(is_swift_symbol("_$s4main3FooCMa"));

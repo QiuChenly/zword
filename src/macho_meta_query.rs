@@ -374,6 +374,11 @@ pub fn answer(binary_id: &str, md: &ImageMetadata, request: &Request) -> Result<
                 "types": swift.types.len(),
                 "protocols": swift.protocols.len(),
                 "conformances": swift.conformances.len(),
+                "incomplete_records": {
+                    "types": swift.types.iter().filter(|t| t.status != MetaStatus::Complete).count(),
+                    "protocols": swift.protocols.iter().filter(|t| t.status != MetaStatus::Complete).count(),
+                    "conformances": swift.conformances.iter().filter(|t| t.status != MetaStatus::Complete).count(),
+                },
                 "associated_type_records": swift.associated_types.len(),
                 "builtin_types": swift.builtin_types.len(),
                 "capture_descriptors": swift.captures.len(),
@@ -763,12 +768,26 @@ pub fn answer(binary_id: &str, md: &ImageMetadata, request: &Request) -> Result<
         }
         "swift_type" => {
             let wanted = need_name()?;
-            let found = swift.types.iter().find(|t| {
-                t.qualified_name.as_deref() == Some(wanted) || t.name.as_deref() == Some(wanted)
-            });
-            match found {
-                Some(t) => {
+            let descriptor = wanted
+                .strip_prefix("0x")
+                .and_then(|s| u64::from_str_radix(s, 16).ok());
+            let candidates: Vec<_> = swift
+                .types
+                .iter()
+                .filter(|t| match descriptor {
+                    Some(address) => t.address == address,
+                    None => {
+                        t.qualified_name.as_deref() == Some(wanted)
+                            || t.name.as_deref() == Some(wanted)
+                    }
+                })
+                .collect();
+            match candidates.as_slice() {
+                [t] => {
                     let mut value = serde_json::to_value(t)?;
+                    if let Some(layout) = t.layout(&md.meta) {
+                        value["layout"] = serde_json::to_value(layout)?;
+                    }
                     value["descriptor"] = json!(hex(t.address));
                     value["access_function"] = json!(t.access_function.map(hex));
                     if let Some(rows) = value["vtable"].as_array_mut() {
@@ -779,7 +798,7 @@ pub fn answer(binary_id: &str, md: &ImageMetadata, request: &Request) -> Result<
                     let conformances: Vec<&str> = swift
                         .conformances
                         .iter()
-                        .filter(|c| c.conforming_type.as_deref() == t.qualified_name.as_deref())
+                        .filter(|c| c.type_descriptor == Some(t.address))
                         .filter_map(|c| c.protocol.as_deref())
                         .collect();
                     value["conformances"] = json!(conformances);
@@ -790,10 +809,31 @@ pub fn answer(binary_id: &str, md: &ImageMetadata, request: &Request) -> Result<
                         "partial"
                     });
                 }
-                None => {
+                [] => {
                     out["status"] = json!("not_found");
                     out["message"] =
-                        json!(format!("no Swift type named {wanted} in __swift5_types"));
+                        json!(format!("no Swift type matching {wanted} in __swift5_types"));
+                }
+                _ => {
+                    let (shown, next) = page(&candidates, offset, limit);
+                    out["status"] = json!("ambiguous");
+                    out["total"] = json!(candidates.len());
+                    out["next_offset"] = json!(next);
+                    out["candidates"] = Value::Array(
+                        shown
+                            .iter()
+                            .map(|t| {
+                                json!({
+                                    "name": t.qualified_name.as_ref().or(t.name.as_ref()),
+                                    "kind": t.kind,
+                                    "descriptor": hex(t.address),
+                                })
+                            })
+                            .collect(),
+                    );
+                    out["message"] = json!(
+                        "Multiple Swift types match. Use a qualified name or a hexadecimal descriptor address."
+                    );
                 }
             }
         }
