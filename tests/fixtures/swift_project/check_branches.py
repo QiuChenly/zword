@@ -10,7 +10,8 @@ import re
 import subprocess
 
 SOURCE = Path(__file__).resolve().with_name('Branching.m')
-METHODS = ('quote:limit:', 'change:limit:')
+MERGED = 'settle:limit:'
+METHODS = ('quote:limit:', 'change:limit:', MERGED)
 NEGATIVE = 'post:limit:'
 MASK = (1 << 64) - 1
 
@@ -62,25 +63,30 @@ def parse(expression):
     statement = re.fullmatch(r'\s*return\s+(.+?)\s*;\s*', expression, re.DOTALL)
     if not statement:
         raise ValueError('expected a single return statement')
-    for body in (statement[1], ungroup(statement[1])):
+    # The common addition applies only when parentheses enclose the whole choice.
+    merged = re.fullmatch(r'\(([^()]+)\)\s*\+\s*' + ATOM, statement[1])
+    choice, addend = merged.groups() if merged else (statement[1], None)
+    for body in (choice, ungroup(choice)):
         condition, _, arms = body.partition('?')
         yes, _, no = arms.partition(':')
         test = TEST.fullmatch(ungroup(condition))
         left = ARM.fullmatch(ungroup(yes))
         right = ARM.fullmatch(ungroup(no))
         if test and left and right:
-            return test.groups(), left.groups(), right.groups()
+            return test.groups(), left.groups(), right.groups(), addend
     raise ValueError(f'unsupported conditional return: {expression!r}')
 
 
 def interpret(tree, args):
     values = dict(zip(('self->_fee', 'self->_balance', 'arg1', 'arg2'), args))
-    (a, comparison, b), yes, no = tree
+    (a, comparison, b), yes, no, addend = tree
     x, operation, y = yes if COMPARE[comparison](values[a], values[b]) else no
-    if operation is None:
-        return values[x]
-    fn = {'+': operator.add, '-': operator.sub}[operation]
-    return fn(values[x], values[y]) & MASK
+    value = values[x]
+    if operation is not None:
+        value = {'+': operator.add, '-': operator.sub}[operation](value, values[y])
+    if addend is not None:
+        value += values[addend]
+    return value & MASK
 
 
 def compare(expressions, reference):
@@ -121,7 +127,7 @@ def check(cli, out, arch, reference):
         raise ValueError(f'unexpected Plan fields: {slots}')
     methods = [m for m in data['implementations'] if m['owner'] == 'Plan']
     by_name = {m['method']: m for m in methods}
-    if len(methods) != 3 or set(by_name) != {*METHODS, NEGATIVE}:
+    if len(methods) != len(METHODS) + 1 or set(by_name) != {*METHODS, NEGATIVE}:
         raise ValueError(f'unexpected Plan methods: {list(by_name)}')
     expressions, failures = {}, {}
     for selector in (*METHODS, NEGATIVE):
@@ -146,7 +152,10 @@ def check(cli, out, arch, reference):
             reads = view.get('field_accesses') or []
             if view.get('basis') != 'integer_cfg':
                 failures[selector] = f"expected integer_cfg, got {view.get('basis')!r}"
-            elif {r['field'] for r in reads} != set(slots) or not all(
+            elif selector == MERGED and (view.get('branch', {}).get('shape') != 'merge' or
+                                        not view['branch'].get('merge')):
+                failures[selector] = 'missing shared return block'
+            elif len(reads) != 2 or {r['field'] for r in reads} != set(slots) or not all(
                     r['operation'] == 'read' and r['size'] == 8 and r['offset'] == slots[r['field']]
                     for r in reads):
                 failures[selector] = f'unexpected branch field accesses: {reads}'

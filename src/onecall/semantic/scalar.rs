@@ -232,6 +232,10 @@ impl<'a> Builder<'a> {
                 yes,
                 no,
             } => {
+                if seen[id] {
+                    return None;
+                }
+                seen[id] = true;
                 let a = self.render(left, 4, seen, budget, accesses)?;
                 let b = self.render(right, 4, seen, budget, accesses)?;
                 let y = self.render(yes, 0, seen, budget, accesses)?;
@@ -319,7 +323,7 @@ pub(super) fn infer(
             evaluate(&mut b, access::leaf(ir, intel)?)?;
             (*b.regs.get(b.result())?, None)
         }
-        3 => {
+        3 | 4 => {
             let (root, evidence) = branch::conditional(&mut b, ir)?;
             (root, Some(evidence))
         }
@@ -342,6 +346,18 @@ pub(super) fn infer(
     let mut seen = vec![false; b.nodes.len()];
     let mut reads = Vec::new();
     let text = b.render(root, 0, &mut seen, &mut 48, &mut reads)?;
+    // A branch view must account for the choice exactly once. Dropping the
+    // choice or rendering several independent tests obscures the control flow.
+    if branch.is_some()
+        && b.nodes
+            .iter()
+            .zip(&seen)
+            .filter(|(node, used)| **used && matches!(node, Expr::Conditional { .. }))
+            .count()
+            != 1
+    {
+        return None;
+    }
     (reads.len() == loads).then_some(Expression {
         statement: format!("return {text};"),
         reads,
@@ -351,7 +367,7 @@ pub(super) fn infer(
 
 fn evaluate(b: &mut Builder<'_>, body: &[crate::ir::InstructionIr]) -> Option<()> {
     let intel = b.intel;
-    if body.is_empty() || body.len() > 24 {
+    if body.len() > 24 {
         return None;
     }
     for ins in body {

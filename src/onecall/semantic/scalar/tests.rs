@@ -100,6 +100,145 @@ fn parentheses_and_two_loads_survive_but_gaps_and_hidden_effects_do_not() {
 }
 
 #[test]
+fn a_pure_fork_can_join_before_return_and_keeps_unknown_arms_out() {
+    let (cls, m) = sample(false, 2);
+    let ir = diamond(
+        true,
+        &[
+            "4839ca", "7706", // cmp rcx, rdx and ja to taken
+            "488b4710", "eb06", // fall: self->b and jump to return
+            "488b4708", "eb00", // taken: self->a and jump to return
+            "c3",
+        ],
+        [0, 2, 4, 6],
+        3,
+    );
+    let view = infer(&ir, true, &cls, &m).unwrap();
+    assert_eq!(view.statement, "return arg1 > arg2 ? self->a : self->b;");
+    assert_eq!(
+        view.branch.as_ref().and_then(|v| v.get("shape")),
+        Some(&json!("merge"))
+    );
+
+    let mut unknown = ir.clone();
+    unknown.blocks[1].instructions[0].effects = vec![Effect::Nop];
+    assert!(infer(&unknown, true, &cls, &m).is_none());
+    let mut cycle = ir;
+    cycle.blocks[1].successors = vec![cycle.entry];
+    assert!(infer(&cycle, true, &cls, &m).is_none());
+}
+
+// Block indices below are in address order, independent of execution order.
+fn diamond(intel: bool, code: &[&str], starts: [usize; 4], join: usize) -> FunctionIr {
+    let mut ir = lift(intel, code);
+    let instructions = ir.blocks.pop().unwrap().instructions;
+    let taken = match join {
+        2 => 3,
+        3 => 2,
+        _ => panic!("the join must follow the fall-through arm"),
+    };
+    for (i, &index) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(instructions.len());
+        let successors = match i {
+            0 => vec![
+                instructions[starts[1]].address,
+                instructions[starts[taken]].address,
+            ],
+            n if n == join => vec![],
+            _ => vec![instructions[starts[join]].address],
+        };
+        ir.blocks.push(IrBlock {
+            start: instructions[index].address,
+            instructions: instructions[index..end].to_vec(),
+            successors,
+        });
+    }
+    ir
+}
+
+#[test]
+fn merge_keeps_shared_load_once_and_rejects_malformed_tails() {
+    let (cls, m) = sample(false, 2);
+    let ir = diamond(
+        true,
+        &[
+            "55", "4889e5", "4839ca", "7705", // frame, cmp, ja
+            "4889d0", "eb03", "4889c8", // select rdx or rcx
+            "48034708", "5d", "c3", // common add, pop, ret
+        ],
+        [0, 4, 6, 7],
+        3,
+    );
+    let run = |ir: &FunctionIr| infer(ir, true, &cls, &m);
+    let view = run(&ir).unwrap();
+    assert_eq!(
+        view.statement,
+        "return (arg1 > arg2 ? arg2 : arg1) + self->a;"
+    );
+    assert_eq!(view.reads.len(), 1);
+    assert_eq!(view.reads[0]["instruction"], hex(ir.blocks[3].start));
+    let mut shuffled = ir.clone();
+    shuffled.blocks[0].successors.reverse();
+    shuffled.blocks.reverse();
+    assert_eq!(run(&shuffled).unwrap().statement, view.statement);
+    for index in [1, 2, 3] {
+        let mut bad = ir.clone();
+        bad.blocks[index].instructions[0].effects = lift(true, &["48895708"]).blocks[0]
+            .instructions[0]
+            .effects
+            .clone();
+        assert!(run(&bad).is_none()); // a store on either edge or after the join
+    }
+    let mut bad = ir.clone();
+    bad.blocks[3].instructions[1].address += 1;
+    assert!(run(&bad).is_none());
+    let mut bad = ir.clone();
+    bad.blocks[3].instructions[2].status = crate::ir::LiftStatus::Partial;
+    assert!(run(&bad).is_none());
+    let mut bad = ir.clone();
+    bad.blocks[2].instructions[0].size += 1;
+    assert!(run(&bad).is_none()); // overlapping fall-through
+    let mut bad = ir;
+    bad.blocks[3].instructions[1].effects = vec![Effect::Nop];
+    assert!(run(&bad).is_none()); // unbalanced frame
+}
+
+#[test]
+fn arm_cold_path_can_jump_back_to_the_shared_add_without_a_loop() {
+    let (cls, m) = sample(false, 2);
+    let ir = diamond(
+        false,
+        &[
+            "5f0003eb", "88000054", // cmp x2,x3 and b.hi to cold arm
+            "080840f9", // fall: ldr x8,[x0,#16]
+            "0001028b", "c0035fd6", // common add x0,x8,x2 and ret
+            "080440f9", "fdffff17", // taken: ldr x8,[x0,#8] and b to add
+        ],
+        [0, 2, 3, 5],
+        2,
+    );
+    let run = |ir: &FunctionIr| infer(ir, false, &cls, &m);
+    let view = run(&ir).unwrap();
+    assert_eq!(
+        view.statement,
+        "return (arg1 > arg2 ? self->a : self->b) + arg1;"
+    );
+    assert_eq!(view.reads.len(), 2);
+    assert_eq!(view.branch.unwrap()["merge"], hex(ir.blocks[2].start));
+    let mut bad = ir.clone();
+    bad.blocks[3].instructions[1].effects = lift(false, &["40000094"]).blocks[0].instructions[0]
+        .effects
+        .clone();
+    assert!(run(&bad).is_none());
+    let mut bad = ir.clone();
+    bad.blocks[3].instructions[0].effects = vec![Effect::Nop];
+    assert!(run(&bad).is_none());
+    let mut bad = ir;
+    bad.blocks[2].successors.push(bad.entry);
+    assert!(run(&bad).is_none());
+}
+
+#[test]
 fn arm_return_and_field_width_are_part_of_the_expression() {
     let (cls, m) = sample(false, 1);
     let code = ["080440f9", "0001028b", "c0035fd6"]; // ldr x8,[x0,#8]; add x0,x8,x2; ret

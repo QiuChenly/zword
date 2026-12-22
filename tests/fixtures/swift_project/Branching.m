@@ -11,6 +11,7 @@
 - (uint64_t)quote:(uint64_t)amount limit:(uint64_t)limit;
 - (uint64_t)change:(uint64_t)amount limit:(uint64_t)limit;
 - (uint64_t)post:(uint64_t)amount limit:(uint64_t)limit;
+- (uint64_t)settle:(uint64_t)amount limit:(uint64_t)limit;
 @end
 
 @implementation Plan
@@ -38,6 +39,25 @@
     }
     return _balance + amount;
 }
+
+// Empty register constraints keep the loads on their respective edges and
+// the addition in a common tail. The reference uses plain Objective-C.
+- (uint64_t)settle:(uint64_t)amount limit:(uint64_t)limit {
+#ifdef PLAN_ORACLE
+    return (amount > limit ? _fee : _balance) + amount;
+#else
+    uint64_t selected;
+    if (__builtin_expect(amount > limit, 0)) {
+        selected = _fee;
+        __asm__ volatile("" : "+r"(selected));
+    } else {
+        selected = _balance;
+        __asm__ volatile("" : "+r"(selected));
+    }
+    __asm__ volatile("" : "+r"(selected));
+    return selected + amount;
+#endif
+}
 @end
 
 #ifdef PLAN_ORACLE
@@ -51,8 +71,9 @@ int main(void) {
         while (scanf("%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64,
                      &fee, &balance, &amount, &limit) == 4) {
             [plan resetFee:fee balance:balance];
-            printf("%" PRIu64 " %" PRIu64 "\n",
-                   [plan quote:amount limit:limit], [plan change:amount limit:limit]);
+            printf("%" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                   [plan quote:amount limit:limit], [plan change:amount limit:limit],
+                   [plan settle:amount limit:limit]);
         }
     }
     return 0;

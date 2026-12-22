@@ -1,7 +1,7 @@
-//! A bounded fork with two independent returns. Resolve the taken edge from
-//! the instruction, never from block order. Keep each read inside its arm.
+//! A bounded fork with two independent returns or a shared return block.
+//! Resolve the taken edge from the instruction, never from block order.
 use super::{Builder, Expr, Id, Json, access, evaluate, hex, json};
-use crate::ir::{Aarch64Condition, ControlTarget, Effect, FunctionIr};
+use crate::ir::{Aarch64Condition, ControlTarget, Effect, FunctionIr, InstructionIr, IrBlock};
 
 #[derive(Clone, Copy)]
 pub(super) enum Relation {
@@ -55,57 +55,128 @@ impl Relation {
     }
 }
 
-pub(super) fn conditional(b: &mut Builder<'_>, ir: &FunctionIr) -> Option<(Id, Json)> {
-    let entry = ir.blocks.iter().find(|x| x.start == ir.entry)?;
-    let [frame @ .., cmp, jump] = entry.instructions.as_slice() else {
-        return None;
-    };
-    let (target, op) = match jump.effects.as_slice() {
+fn conditional_jump(jump: &InstructionIr, b: &Builder<'_>) -> Option<(u64, Relation)> {
+    match jump.effects.as_slice() {
         [
             Effect::Branch {
                 target: ControlTarget::Direct { address },
                 condition: Some(code),
             },
-        ] if b.intel => (*address, Relation::x86(code, b.signed)?),
+        ] if b.intel => Some((*address, Relation::x86(code, b.signed)?)),
         [
             Effect::Aarch64Branch {
                 target,
                 condition: Aarch64Condition::Nzcv { code },
             },
-        ] if !b.intel => (*target, Relation::arm(*code, b.signed)?),
+        ] if !b.intel => Some((*target, Relation::arm(*code, b.signed)?)),
+        _ => None,
+    }
+}
+
+fn returning<'a>(
+    block: &'a IrBlock,
+    frame: &[InstructionIr],
+    intel: bool,
+) -> Option<&'a [InstructionIr]> {
+    match (frame, access::returning(block, intel)?) {
+        ([], body) => Some(body),
+        ([push, mov], [inner @ .., pop]) if intel && access::saved_frame(push, mov, pop) => {
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+fn incoming_body(block: &IrBlock, merge: u64) -> Option<&[InstructionIr]> {
+    let (last, body) = block.instructions.split_last()?;
+    match last.effects.as_slice() {
+        [
+            Effect::Branch {
+                target: ControlTarget::Direct { address },
+                condition: None,
+            },
+        ] if *address == merge => Some(body),
+        _ if last.address.checked_add(u64::from(last.size))? == merge => Some(&block.instructions),
+        _ => None,
+    }
+}
+
+pub(super) fn conditional(b: &mut Builder<'_>, ir: &FunctionIr) -> Option<(Id, Json)> {
+    let entry = ir.blocks.iter().find(|x| x.start == ir.entry)?;
+    let [frame @ .., cmp, jump] = entry.instructions.as_slice() else {
+        return None;
+    };
+    let (target, op) = conditional_jump(jump, b)?;
+    let (taken, fall) = access::fork(ir, target)?;
+    let intel = b.intel;
+    let mut evidence = json!({"compare":hex(cmp.address),"instruction":hex(jump.address),
+        "taken":hex(target),"fallthrough":hex(fall.start),"condition":op.symbol(),"signed":b.signed});
+    let (yes_body, no_body, tail) = match (
+        ir.blocks.len(),
+        taken.successors.as_slice(),
+        fall.successors.as_slice(),
+    ) {
+        (3, [], []) => (
+            returning(taken, frame, intel)?,
+            returning(fall, frame, intel)?,
+            None,
+        ),
+        (4, [a], [c]) if a == c && ![ir.entry, target, fall.start].contains(a) => {
+            let merge = ir.blocks.iter().find(|block| block.start == *a)?;
+            evidence["shape"] = json!("merge");
+            evidence["merge"] = json!(hex(*a));
+            (
+                incoming_body(taken, *a)?,
+                incoming_body(fall, *a)?,
+                Some(returning(merge, frame, intel)?),
+            )
+        }
         _ => return None,
     };
-    let (taken, fall) = access::fork(ir, target)?;
-    let next = fall.start;
     evaluate(b, std::slice::from_ref(cmp))?;
     let (left, right) = b.comparison.take()?;
-    // Share only immutable expression nodes between paths. A definition in
-    // one successor must never supply a missing register in the other.
-    let incoming = b.regs.clone();
-    let mut arm = |block| {
-        let body = access::returning(block, b.intel)?;
-        let body = match (frame, body) {
-            ([], _) => body,
-            ([push, mov], [inner @ .., pop]) if b.intel && access::saved_frame(push, mov, pop) => {
-                inner
-            }
-            _ => return None,
-        };
-        b.regs.clone_from(&incoming);
-        b.comparison = None;
-        evaluate(b, body)?;
-        b.regs.get(b.result()).copied()
-    };
-    let yes = arm(taken)?;
-    let no = arm(fall)?;
-    let root = b.push(Expr::Conditional {
+    let choice = |yes, no| Expr::Conditional {
         op,
         left,
         right,
         yes,
         no,
-    })?;
-    let evidence = json!({"compare":hex(cmp.address),"instruction":hex(jump.address),
-        "taken":hex(target),"fallthrough":hex(next),"condition":op.symbol(),"signed":b.signed});
-    Some((root, evidence))
+    };
+
+    // Share only immutable expression nodes. The two paths have independent
+    // register definitions and neither path inherits flags from the other.
+    let incoming = b.regs.clone();
+    evaluate(b, yes_body)?;
+    let taken_regs = std::mem::replace(&mut b.regs, incoming);
+    b.comparison = None;
+    evaluate(b, no_body)?;
+    let Some(tail) = tail else {
+        let root = b.push(choice(
+            *taken_regs.get(b.result())?,
+            *b.regs.get(b.result())?,
+        ))?;
+        return Some((root, evidence));
+    };
+
+    // Merge before interpreting the common tail. Each shared field read is
+    // observed once, even if its value contributes to both possible returns.
+    // An absent receiver register means original self, so never drop a
+    // one-sided overwrite and accidentally restore that identity.
+    let fall_regs = std::mem::take(&mut b.regs);
+    if taken_regs.contains_key(b.receiver) != fall_regs.contains_key(b.receiver) {
+        return None;
+    }
+    for (reg, yes) in taken_regs {
+        if let Some(&no) = fall_regs.get(&reg) {
+            let value = if yes == no {
+                yes
+            } else {
+                b.push(choice(yes, no))?
+            };
+            b.regs.insert(reg, value);
+        }
+    }
+    b.comparison = None;
+    evaluate(b, tail)?;
+    Some((*b.regs.get(b.result())?, evidence))
 }

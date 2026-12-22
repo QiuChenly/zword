@@ -79,19 +79,31 @@ pub(super) fn checked_end(block: &crate::ir::IrBlock) -> Option<u64> {
     Some(next)
 }
 
-/// Check the entire three-block fork, independent of successor list order.
-/// Callers prove the comparison, terminal effects and any external edges.
+/// Verify the two outgoing edges and the full instruction ranges, including
+/// an optional shared return block. A cold arm may follow the shared return.
 pub(super) fn fork(
     ir: &FunctionIr,
     target: u64,
 ) -> Option<(&crate::ir::IrBlock, &crate::ir::IrBlock)> {
-    if ir.blocks.len() != 3 {
+    if !matches!(ir.blocks.len(), 3 | 4) {
         return None;
     }
-    let block = |start| ir.blocks.iter().find(|x| x.start == start);
-    let entry = block(ir.entry)?;
+    let mut ordered: Vec<_> = ir.blocks.iter().collect();
+    ordered.sort_unstable_by_key(|block| block.start);
+    let entry = ordered[0];
+    if entry.start != ir.entry {
+        return None;
+    }
     let next = checked_end(entry)?;
-    if entry.instructions.is_empty()
+    let mut end = next;
+    for block in &ordered[1..] {
+        if block.start < end || block.instructions.is_empty() {
+            return None;
+        }
+        end = checked_end(block)?;
+    }
+    let fall = ordered[1];
+    if fall.start != next
         || target <= next
         || entry.successors.len() != 2
         || !entry.successors.contains(&target)
@@ -99,12 +111,7 @@ pub(super) fn fork(
     {
         return None;
     }
-    let taken = block(target)?;
-    let fall = block(next)?;
-    checked_end(taken)?;
-    if checked_end(fall)? > target {
-        return None;
-    }
+    let taken = ordered.into_iter().find(|block| block.start == target)?;
     Some((taken, fall))
 }
 
