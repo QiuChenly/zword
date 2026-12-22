@@ -508,6 +508,11 @@ impl PtrRead {
 pub trait PointerSource {
     /// What the pointer slot at VM `address` holds.
     fn read_ptr(&self, address: u64) -> PtrRead;
+    /// Unadjusted, pointer-sized import and its two-level install name.
+    /// A weak import identifies the requested symbol, not its availability.
+    fn import_at(&self, _address: u64) -> Option<(&str, &str)> {
+        None
+    }
     /// A short name of the decoding, reported in responses.
     fn describe(&self) -> &'static str;
 }
@@ -568,6 +573,25 @@ pub struct FixupPointers<'a> {
 }
 
 impl PointerSource for FixupPointers<'_> {
+    fn import_at(&self, address: u64) -> Option<(&str, &str)> {
+        // Incomplete tables may have discarded a conflicting write. Neither
+        // the slot nor its import may adjust the symbol, even if they cancel.
+        if !self.table.is_exhaustive() {
+            return None;
+        }
+        let fixup = self.table.at(address)?;
+        let crate::macho_fixups::FixupTarget::Bind { import, addend: 0 } = fixup.target else {
+            return None;
+        };
+        let row = self.table.import(import)?;
+        let index = usize::try_from(row.library_ordinal).ok()?.checked_sub(1)?;
+        let provider = self.table.libraries.get(index)?.as_str();
+        if fixup.width != 8 || row.addend != 0 || row.library.as_deref()? != provider {
+            return None;
+        }
+        Some((row.name.as_deref()?, provider))
+    }
+
     fn read_ptr(&self, address: u64) -> PtrRead {
         use crate::macho_fixups::{FixupTarget, PacKey};
         let Some(fixup) = self.table.at(address) else {

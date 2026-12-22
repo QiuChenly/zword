@@ -19,6 +19,7 @@
 
 mod accessor;
 pub use accessor::AccessorType;
+pub(crate) use accessor::runtime_symbol;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -347,25 +348,24 @@ impl<'a> Parser<'a> {
             self.steps.set(0);
         }
         let resolver = |kind: u8, target: u64| self.resolve_symbolic(kind, target);
-        let accessor = if bytes.len() == 5 && bytes[0] == 0x09 && self.accessor_budget.get() != 0 {
+        let resolved = if bytes.len() == 5 && bytes[0] == 0x09 && self.accessor_budget.get() != 0 {
             self.accessor_budget.set(self.accessor_budget.get() - 1);
             self.read_code.and_then(|read| {
                 let pc = self.meta.relative_nonnull(address.checked_add(1)?)??;
-                accessor::resolve(self.meta, self.pointers, read, pc)
+                accessor::resolve(self.meta, self.pointers, read, pc, &resolver)
             })
         } else {
             None
         };
-        let (spelling, origin) = match &accessor {
-            Some(a) => (
-                a.spelling
-                    .as_deref()
-                    .or_else(|| self.meta.bytes(a.type_ref, a.length))?,
-                a.type_ref,
+        // A partial generic argument is not a field type. Keep the original
+        // symbolic name and its partial state whenever the proof falls short.
+        let (accessor, demangled) = match resolved {
+            Some((proof, name)) => (Some(proof), Demangled::Full(name)),
+            None => (
+                None,
+                demangle_swift::demangle_type(bytes, address, Some(&resolver)),
             ),
-            None => (bytes, address),
         };
-        let demangled = demangle_swift::demangle_type(spelling, origin, Some(&resolver));
         let mut mangled = String::new();
         let mut at = 0;
         while at < bytes.len() {
@@ -1029,7 +1029,7 @@ pub(crate) fn parse_with_code(
         meta,
         pointers,
         read_code,
-        // Each optional accessor read is at most 48 bytes, never a full code section.
+        // Bounded helper chains, each code read at most 84 bytes.
         accessor_budget: Cell::new(4096),
         warnings: BTreeSet::new(),
         names: BTreeMap::new(),

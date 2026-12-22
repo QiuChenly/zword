@@ -10,6 +10,28 @@ TYPES = {'active': 'Swift.Bool', 'titles': 'Swift.Dictionary<Swift.Int, Swift.St
          'selection': 'Swift.Set<Swift.String>'}
 
 
+def check_wrong_provider(tool, out, image, arch):
+    # Change only the provider path in a private, never executed fixture copy.
+    # All symbol names and code remain identical, including the constructor.
+    provider = b'/usr/lib/swift/libswiftSynchronization.dylib'
+    original = image.read_bytes()
+    assert original.count(provider) == 1
+    altered = out / 'OtherProvider.dylib'
+    altered.write_bytes(original.replace(provider, provider.replace(b'Sync', b'Fake')))
+    project = out / 'OtherProvider'
+    subprocess.run([tool, 'swift-project', altered, '--store', out/'negative-store',
+                    '--budget-ms', '60000', '--output', project], check=True, stdout=subprocess.DEVNULL)
+    data = json.loads((project/'index.json').read_text())
+    assert data['architecture'] == arch
+    fields, = [c['fields'] for c in data['declarations'] if c['name'] == 'FieldStore.Snapshot']
+    assert len(fields) == len(TYPES) and {f['name'] for f in fields} == TYPES.keys()
+    for field in fields:
+        ty = field['type_name']
+        assert ty['state'] == 'swift_partial' and ty['mangled'].startswith('\\x09{'), ty
+        assert 'demangled' not in ty and 'accessor' not in ty, ty
+    print(arch, 'unexpected provider rejected', len(fields), '/', len(TYPES))
+
+
 def build(tool, work, arch, deployment):
     out = work / f'{arch}-{deployment}'
     out.mkdir()
@@ -37,20 +59,25 @@ def build(tool, work, arch, deployment):
     assert vec['getter'] == next(m['imp'] for m in classes['StoragePacket']['methods']['instance']
                                  if m['selector'] == 'channels')
     snapshot = classes['FieldStore.Snapshot']['fields']
-    assert {v['name'] for v in snapshot} == TYPES.keys()
+    assert result['architecture'] == arch
+    assert len(snapshot) == len(TYPES) and {v['name'] for v in snapshot} == TYPES.keys()
     resolved = 0
     for f in snapshot:
         ty = f['type_name']
-        assert ty['mangled'].startswith('\\x09{')
-        if deployment == 13 and 'demangled' not in ty:
-            # Direct deployment-target accessors remain unresolved unless the
-            # imported metadata and value-flow proof both identify the type.
-            assert ty['state'] == 'swift_partial'
-            continue
+        assert ty['mangled'].startswith('\\x09{') and ty['state'] == 'swift', ty
         assert ty['demangled'] == f"Synchronization.Mutex<{TYPES[f['name']]}>"
-        assert ty['accessor']['length'] > 0
+        proof = ty['accessor']
+        assert proof['length'] > 0 and proof['type_ref'] > 0 and proof['function'] > 0
+        if deployment == 13:
+            assert proof['constructor'] == 'Synchronization.Mutex'
+            assert proof['helper'] > 0 and proof['helper'] != proof['function']
+            assert ('record' in proof) == (f['name'] != 'active')
+        else:
+            assert proof['record'] > 0
         resolved += 1
-    assert resolved == (3 if deployment == 15 else 0)
+    assert resolved == len(TYPES)
+    if deployment == 13:
+        check_wrong_provider(tool, out, image, arch)
     methods = {m['method']: m for m in result['implementations']}
     for method, field, text in [('format:', 'prefix', 'self.prefix + arg1'),
                                 ('method_7', 'maximum', 'min(arg1, self.maximum)')]:
