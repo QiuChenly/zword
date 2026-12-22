@@ -23,7 +23,7 @@
 - [ ] 扩展到更多 C++ 核心库、容器、复杂继承、调用和优化形态。局部闭包的 RTTI 与类型擦除包装器目前仅作签名证据，捕获布局及实现仍需指令支持。
 - [x] 自建 Qt/C++ 样本的类、属性、信号槽、重载、枚举、分发及单方法伪代码。`tests/fixtures/qt_project/` 使用 Qt 6.8.1 moc 核对每架构 2 个类、10 个方法、3 个属性、1 个枚举。去符号样本的 10 个方法仍明确标为 2 个共享 dispatcher，有符号样本独立定位 6/10 方法，4/10 方法做了宿主行为对照，17,060/17,060 调用匹配。更复杂 Qt 形态仍需扩展。
 - [ ] 对去符号 Qt 项目进一步恢复独立函数、共享分发分支与复杂逻辑。当前行为验证仅在 Intel 宿主重编，未在 Arm 设备执行。
-- [ ] 将已核验的类型、读写、控制流关联接入更多伪代码表达式，保留可对照的原始结果。当前已接入 Objective-C 属性声明、显式 `V` backing ivar、字段读写与 Swift 初始化桥接。`tests/fixtures/swift_project/check_accessors.py` 在两个架构验证 4 个表达式和 5 个负例。通用 CFG 合流、循环、复杂调用和方法级覆盖仍未完成。
+- [ ] 将已核验的类型、读写、控制流关联接入更多伪代码表达式，保留可对照的原始结果。已接入 Objective-C 属性、显式 `V` backing ivar、多字段整数运算、条件选择、入口比较后两路独立返回、Swift 初始化桥接以及整数、字符串和弱引用访问器。`tests/fixtures/swift_project/check_accessors.py` 和 `check_branches.py` 在两个架构分别检查直线计算和条件逻辑。通用 CFG 合流、循环、复杂调用和方法级覆盖仍未完成。Swift 限幅方法与桥接字符串追加仍依赖受限文本识别。
 
 ## 桌面体验
 
@@ -39,9 +39,11 @@
 
 ## 已验证的入口与范围
 
-- 已在 Intel Mac 构建并校验本地 ad-hoc 签名的应用包，内置引擎版本 `6ae760f20fa8`。Release 与同一提交的调试版跑完 11/11 组自建回归，逐项结果一致。`desktop/tests/native-smoke.swift` 已做类型检查与锁屏退出检查，原生窗口创建后因锁屏无法验证可见内容或交互。
-- 从[桌面说明](../desktop/README.md)执行 `scripts/verify-studio-fixtures.py`。双架构 TrailBook 各自的纯 Swift 声明和字段 67/68、混合项目 70/71，Swift 可读表达式分别 3/15、4/25 个元数据方法行。混合项目还有 1/25 行来自 Objective-C IR，两类表达式合计 5/25。独立 Accessors 样本的 IR 表达式 4/13，负例 5/5 保留原始逻辑。FieldBook 源码字段 121/121、独立 ABI 122/122。仅上述自建样本的结果可复现这些数字。
-- Intel Mac 上 `desktop/tests/workbench.spec.ts` 模拟 IPC 交互 12/12，通过本机 Chrome 复测。`desktop/src-tauri/check-ipc.sh` 启用本机资料包后，Tauri 模拟窗口配真实 CLI 的宿主测试合计 15/15。新增任务编号与切片隔离、延迟取消、过期进度、原生 C++ 方法跳转、失效书签及 Qt 共享地址重载选择回归。包含双架构字段与汇编跳转、9,000 个函数和 28,000 个字符串的末页、取消与重试。仍需单独完成 Finder 拖入、系统选择框和原生窗口交互走查。
+- 已在 Intel Mac 构建并校验本地 ad-hoc 签名的应用包，内置引擎版本 `9b6036616a34`。Release 与同一提交的调试版跑完 12/12 组自建回归，逐项结果一致。使用 `--baseline-engine` 对照的 12/12 份工程没有丢失表达式。包内 CLI 在 x86_64、arm64 各 31/31 个支持的方法入口上，首次文本、详细 JSON 和导出视图一致。含带符号与去符号版本的重复方法。这是查询一致性检查。原生窗口测试脚本已做类型检查，当前锁屏和显示器休眠，未完成原生交互验收。
+- `cargo test --lib` 默认测试在并行负载下通过 4,461 项、超时 1 项、忽略 30 项。`function_index::tests::twenty_thousand_costly_names_are_indexed_within_a_fixed_bound_on_work` 保持 60 秒限制单独复测通过，耗时 52.60 秒。另有 29/29 项定向测试（含本地 TrailBook）和 95/95 项集成测试通过。`rust-objcopy` 仍有加载 `libLLVM.dylib` 的警告。
+- 从[桌面说明](../desktop/README.md)执行 `scripts/verify-studio-fixtures.py`。x86_64、arm64 各自的 TrailBook 纯 Swift 声明和字段为 67/68、混合项目为 70/71。以导出方法列表为分母，纯 Swift 可读表达式 7/15，混合 9/25（8 条 Swift、1 条 Objective-C）。每个版本各有 6 条 Swift 访问器来自 IR。原生分析完整行仍分别为 0/15、1/25。未把独立列出的 override 描述符当作已恢复的实现。FieldBook 源码字段 121/121、独立 ABI 122/122。
+- `scripts/compare-studio-views.py` 用相同二进制逐方法对照。相对 `095369611245`，两种架构各自的纯 Swift、混合、Accessors、Plan 分别新增 4、4、6、2 个表达式，没有丢失。两种 TrailBook 各有 2 个整数访问器从文本识别改为 IR 验证。原始 Accessors 5/13 行、加入 Ledger 后 10/19 行、Plan 2/3 行可读。5/5 与 1/1 个反例保留原始逻辑。每个切片的 Ledger 5/6 个方法在 Intel Mac 宿主完成 11,600/11,600 次对照，Plan 2/3 个方法完成 4,640/4,640 次。仅解释自建样本的受限表达式，与单独编译的原始 Objective-C 实现比较。未执行 Arm 目标库。
+- Intel Mac 上 `desktop/tests/workbench.spec.ts` 模拟 IPC 交互 13/13，通过本机 Chrome 复测。已验证推断的整数限幅和常量保持普通文本，字段及原生调用链接仍可用。`desktop/src-tauri/check-ipc.sh` 启用本机资料包后，Tauri 模拟窗口配真实 CLI 的宿主测试合计 15/15。新增任务编号与切片隔离、延迟取消、过期进度、原生 C++ 方法跳转、失效书签及 Qt 共享地址重载选择回归。包含双架构字段与汇编跳转、9,000 个函数和 28,000 个字符串的末页、取消与重试。仍需单独完成 Finder 拖入、系统选择框和原生窗口交互走查。
 - 可选资料提取回归 `tests/fixtures/studio_assets/` 13/13。Xcode 的版本化软链接通过 `SDKSettings` 识别。Apple SDK 26.5 与 Qt 6.8.1 本机副本重建后分片一致，22,762 份文件中有 369,544 条去重声明候选，另有 x86_64、arm64 各 25 个编译器布局记录。`F1` 支持按资料版本筛选、简单限定名及单层标识符泛型实参。先按资料包筛选再截取候选，限定来源的查询不会从其他版本或内置资料回退。实测布局不会套到其他模板或架构。尚未把文档候选自动转成方法类型推断。
 
 ## 工作方式
