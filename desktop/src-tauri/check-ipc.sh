@@ -18,7 +18,8 @@ fi
 for arch in x86_64 arm64; do
   sh "$repo/tests/fixtures/swift_project/build.sh" "$work/$arch" "$arch"
   xcrun clang -target "$arch-apple-macos15.0" -O2 -fobjc-arc -dynamiclib -framework Foundation \
-    "$repo/tests/fixtures/swift_project/Accessors.m" -o "$work/$arch/Accessors.dylib"
+    "$repo/tests/fixtures/swift_project/Accessors.m" "$repo/tests/fixtures/swift_project/Branching.m" \
+    -o "$work/$arch/Accessors.dylib"
   xcrun strip -S -x "$work/$arch/Accessors.dylib"
 done
 export ZWORD_TEST_ACCESSORS="$work/accessors.dylib"

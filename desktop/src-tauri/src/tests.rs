@@ -158,6 +158,59 @@ fn real_ipc() {
             );
             assert_eq!(first["total"], second["total"]);
         }
+        let board = list("swift", "TrailBook.Board", 0);
+        let decl = call(
+            json!({"operation":"view","section":"swift","view":"declaration","item":board["items"][0]}),
+        );
+        let title = state::rows(&decl["related"])
+            .iter()
+            .find(|m| m["name"] == "getter_0")
+            .unwrap();
+        let accessor =
+            call(json!({"operation":"view","section":"swift","view":"decompile","item":title}));
+        assert!(
+            accessor["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("return self.title")),
+            "{accessor}"
+        );
+        assert!(
+            state::rows(&accessor["related"])
+                .iter()
+                .any(|v| v["name"] == "_swift_bridgeObjectRetain" && v["kind"] == "instruction")
+        );
+        let field = state::rows(&accessor["fields"])
+            .iter()
+            .find(|v| v["name"] == "title")
+            .unwrap();
+        assert_eq!(field["accessors"][0]["id"], title["id"]);
+        // Direct function navigation has no project key. It must still return
+        // to the Swift descriptor carrying the same field evidence.
+        let getter = state::rows(&decl["related"])
+            .iter()
+            .find(|m| m["name"] == "getter_3")
+            .unwrap();
+        let raw = json!({"kind":"function","address":getter["address"],"id":getter["address"],"name":"entry"});
+        let budget =
+            call(json!({"operation":"view","section":"functions","view":"decompile","item":raw}));
+        assert!(
+            budget["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("return self.budget")),
+            "{budget}"
+        );
+        let owner = state::rows(&budget["related"])
+            .iter()
+            .find(|m| m["kind"] == "swift")
+            .unwrap();
+        assert_eq!(owner["address"], board["items"][0]["address"]);
+        let back =
+            call(json!({"operation":"view","section":"swift","view":"declaration","item":owner}));
+        let field = state::rows(&back["fields"])
+            .iter()
+            .find(|v| v["name"] == "budget")
+            .unwrap();
+        assert_eq!(field["accessors"][0]["id"], getter["id"]);
         let p = list("objc", "Presenter", 0);
         let c = call(
             json!({"operation":"view","section":"objc","view":"declaration","item":p["items"][0]}),
@@ -240,6 +293,52 @@ fn real_ipc() {
                     .unwrap()["accessors"]
                     .clone()
             };
+            let ledger = call(json!({"operation":"list","section":"objc","query":"Ledger"}));
+            let ledger_item = &ledger["items"][0];
+            let ledger_decl = inspect(ledger_item);
+            let charge = state::rows(&ledger_decl["related"])
+                .iter()
+                .find(|m| m["name"] == "charge:")
+                .unwrap();
+            let cost =
+                call(json!({"operation":"view","section":"objc","view":"decompile","item":charge}));
+            assert!(
+                cost["source"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("return self->_balance - (self->_fee + arg1);")),
+                "{cost}"
+            );
+            assert_eq!(cost["sourceBasis"], "integer_ir");
+            let back = inspect(ledger_item);
+            for field in ["_balance", "_fee"] {
+                assert_eq!(links(&back, field)[0]["id"], charge["id"]);
+            }
+            let plan = call(json!({"operation":"list","section":"objc","query":"Plan"}));
+            let plan_item = &plan["items"][0];
+            let plan_decl = inspect(plan_item);
+            assert!(state::rows(&links(&plan_decl, "_balance")).is_empty());
+            let quote = state::rows(&plan_decl["related"])
+                .iter()
+                .find(|m| m["name"] == "quote:limit:")
+                .unwrap();
+            let branch =
+                call(json!({"operation":"view","section":"objc","view":"decompile","item":quote}));
+            assert!(branch["source"].as_str().is_some_and(|s| s.contains("arg1 > arg2 ? self->_fee : self->_balance + arg1")), "{branch}");
+            assert_eq!(branch["sourceBasis"], "integer_cfg");
+            for name in ["比较操作数", "条件跳转", "条件成立", "条件不成立"] {
+                let site = state::rows(&branch["related"])
+                    .iter()
+                    .find(|m| m["name"] == name)
+                    .unwrap();
+                let asm = call(
+                    json!({"operation":"view","section":"functions","view":"assembly","item":site}),
+                );
+                assert_eq!(asm["address"], site["address"]);
+            }
+            for field in ["_balance", "_fee"] {
+                assert_eq!(links(&inspect(plan_item), field)[0]["id"], quote["id"]);
+                assert_eq!(links(&inspect(ledger_item), field)[0]["id"], charge["id"]);
+            }
             let title = links(&decl, "_label");
             assert_eq!(state::rows(&title).len(), 2);
             assert!(state::rows(&links(&decl, "_contents")).is_empty());

@@ -107,6 +107,16 @@ fn qt_links_keep_unresolved_methods_and_distinguish_shared_overloads() {
     assert!(links[2].get("address").is_none());
 }
 
+pub fn field_accesses(row: &Value) -> &[Value] {
+    if let Some(all) = row["field_accesses"].as_array() {
+        return all;
+    }
+    match row.get("field_access") {
+        Some(first) if first.is_object() => std::slice::from_ref(first),
+        _ => &[],
+    }
+}
+
 fn declaration_methods(row: &Value) -> impl Iterator<Item = &Value> {
     let methods = &row["methods"];
     rows(&methods["instance"])
@@ -263,12 +273,17 @@ impl Project {
     }
 
     fn get(&self, key: &str) -> Result<(&Value, usize)> {
-        if let Some(owner) = key.strip_prefix("objc-owner:").filter(|_| !self.qt) {
-            let mut matches = self
-                .declarations()
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c["kind"] == "objc_class" && c["descriptor"] == owner);
+        if let Some((section @ ("swift" | "objc"), owner)) =
+            key.split_once("-owner:").filter(|_| !self.qt)
+        {
+            let mut matches = self.declarations().iter().enumerate().filter(|(_, c)| {
+                let kind = if section == "swift" {
+                    "class"
+                } else {
+                    "objc_class"
+                };
+                c["kind"] == kind && c["descriptor"] == owner
+            });
             let (i, row) = matches.next().ok_or("当前切片没有该类声明")?;
             if matches.next().is_some() {
                 return Err("同一地址有多条类声明".into());
@@ -287,8 +302,8 @@ impl Project {
     pub fn declaration(&self, target: &Target, key: &str) -> Result<Value> {
         let (row, index) = self.get(key)?;
         let canonical;
-        let key = if key.starts_with("objc-owner:") {
-            canonical = format!("objc:{index}");
+        let key = if let Some((section, _)) = key.split_once("-owner:") {
+            canonical = format!("{section}:{index}");
             canonical.as_str()
         } else {
             key
@@ -341,13 +356,23 @@ impl Project {
                     continue;
                 };
                 link["address"] = json!(pc);
-                if row["kind"] == "objc_class" && j < rows(&row["methods"]["instance"]).len() {
+                if (row["kind"] == "objc_class" && j < rows(&row["methods"]["instance"]).len())
+                    || (key.starts_with("swift:") && m["instance"] == true)
+                {
                     let binding = m["backing_ivar"].as_str();
-                    let access = observed
+                    let accesses = observed
                         .get(&(descriptor.clone(), pc))
-                        .unwrap_or(&m["field_access"]);
-                    let actual = access["field"].as_str();
-                    if let Some(field) = actual {
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_else(|| field_accesses(m));
+                    let mut seen = std::collections::HashSet::new();
+                    for access in accesses {
+                        let Some(field) = access["field"].as_str() else {
+                            continue;
+                        };
+                        if !seen.insert(field) {
+                            continue;
+                        }
                         let op = if access["operation"] == "write" {
                             "写入"
                         } else {
@@ -360,8 +385,11 @@ impl Project {
                             .or_default()
                             .push(link.clone());
                     }
-                    if let Some(field) = binding.filter(|_| binding != actual) {
-                        if actual.is_some() {
+                    if seen.len() > 1 {
+                        link["detail"] = json!(format!("涉及 {} 个字段 · {detail}", seen.len()));
+                    }
+                    if let Some(field) = binding.filter(|f| !seen.contains(f)) {
+                        if !seen.is_empty() {
                             notes
                                 .push(format!("{name} 的声明存储和观察到的字段不同，请核对指令。"));
                         }

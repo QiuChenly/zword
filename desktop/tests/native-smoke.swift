@@ -55,10 +55,12 @@ func run() throws {
     }
     let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     let url = root.appendingPathComponent("target/release/Zword Studio.app").resolvingSymlinksInPath()
-    guard Bundle(url: url)?.bundleIdentifier == "dev.zword.studio" else { throw Failure("Build Studio first") }
-    let previous = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+    let studioID = "dev.zword.studio"
+    guard Bundle(url: url)?.bundleIdentifier == studioID else { throw Failure("Build Studio first") }
+    let existingPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: studioID).map(\.processIdentifier))
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
+    configuration.activates = false // Only focus the returned instance after verifying its PID.
     var launch: Result<NSRunningApplication, Error>?
     NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
         if let app { launch = .success(app) }
@@ -66,11 +68,31 @@ func run() throws {
     }
     let app = try waitFor("Studio launch") { launch }.get()
     let pid = app.processIdentifier
-    guard !previous.contains(pid), app.bundleURL?.resolvingSymlinksInPath().path == url.path else {
+    guard pid > 0, !existingPIDs.contains(pid), !app.isTerminated,
+          app.bundleIdentifier == studioID,
+          app.bundleURL?.resolvingSymlinksInPath().path == url.path else {
         throw Failure("Expected a separate local Studio process")
     }
     defer { app.terminate() }
-    _ = app.activate(options: [])
+    let axApp = AXUIElementCreateApplication(pid)
+    func axWindow() -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
+              let windows = value as? [AXUIElement] else { return nil }
+        return windows.first { window in
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &role) == .success else { return false }
+            return (role as? String) == kAXWindowRole
+        }
+    }
+    func focusTestWindow() throws {
+        guard !app.isTerminated else { throw Failure("Test process exited") }
+        _ = app.activate(options: [.activateAllWindows])
+        let window = try waitFor("Studio accessibility window") { axWindow() }
+        _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+    }
     func windows() -> [[String:Any]] {
         let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String:Any]] ?? []
         return list.filter { $0["kCGWindowOwnerPID"] as? Int32 == pid && $0["kCGWindowLayer"] as? Int == 0 }
@@ -85,11 +107,13 @@ func run() throws {
         }
         return nil
     }
+    try focusTestWindow()
     RunLoop.current.run(until: Date().addingTimeInterval(1))
     func press(_ key: CGKeyCode, _ flags: CGEventFlags = []) throws {
         guard !app.isTerminated, windows().contains(where: { $0["kCGWindowNumber"] as? UInt32 == number }) else {
             throw Failure("Test window disappeared")
         }
+        try focusTestWindow()
         for down in [true,false] {
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) else { throw Failure("No key event") }
             event.flags = flags

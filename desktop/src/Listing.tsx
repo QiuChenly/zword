@@ -38,8 +38,8 @@ const syntax = (s: string, next?: string) => {
 }
 
 type Go = (target: string | Item, origin: HTMLButtonElement) => void
-const Line = memo(function Line({ value, query, go, searchField, fields, symbols }: {
-  value: string; query: string; go: Go; searchField: (name: string) => void; fields: Set<string>; symbols: Map<string, Item | null>
+const Line = memo(function Line({ value, query, go, searchField, fields, symbols, scalar }: {
+  value: string; query: string; go: Go; searchField: (name: string) => void; fields: Set<string>; symbols: Map<string, Item | null>; scalar: boolean
 }) {
   const parts = value.length > 5000 ? [value] : value.match(token) ?? []
   function labelFor(s: string) { return query && s.toLocaleLowerCase().includes(query) ? <mark>{s}</mark> : s }
@@ -54,6 +54,11 @@ const Line = memo(function Line({ value, query, go, searchField, fields, symbols
         const address = j % 2 ? inlineAddress(part) : undefined
         return address ? jumpLink(part, j, address, address) : <Fragment key={j}>{labelFor(part)}</Fragment>
       })}</span>
+    }
+    // Scalar views contain only constants and inline arithmetic. A bound is
+    // rendered as min/max even when there was no call to a function.
+    if (scalar && (className === 'number' || (className === 'fn' && (s === 'min' || s === 'max')))) {
+      return <span key={i} className={className}>{labelFor(s)}</span>
     }
     const target = symbols.get(s)
     const address = inlineAddress(s)
@@ -76,6 +81,7 @@ type Props = {
 const chunk = 350
 export function Listing({ data, text, label, go, find, notify, onField, position, font, children }: Props) {
   const rows = useMemo(() => text.replace(/\n$/, '').split('\n'), [text])
+  const scalar = text === data.source && (data.sourceBasis === 'integer_ir' || data.sourceBasis === 'integer_cfg')
   const fields = useMemo(() => new Set(data.fields?.map(item => item.name)), [data])
   const symbols = useMemo(() => {
     const byName = new Map<string, Item | null>()
@@ -152,7 +158,7 @@ export function Listing({ data, text, label, go, find, notify, onField, position
       if (visible < rows.length && el.scrollHeight - el.scrollTop - el.clientHeight < 500) increase()
     }}>
       <div className="lines">{rows.slice(0, visible).map((row, i) => <div key={i} data-line={i} className={`line ${active === i ? 'finding' : cursor === i ? 'selected' : ''}`} onClick={() => setCursor(i)}>
-        <span className="line-no" aria-hidden="true">{i + 1}</span><code><Line value={row} query={lower} go={go} fields={fields} symbols={symbols} searchField={onField}/></code>
+        <span className="line-no" aria-hidden="true">{i + 1}</span><code><Line value={row} scalar={scalar} query={lower} go={go} fields={fields} symbols={symbols} searchField={onField}/></code>
       </div>)}</div>
       {visible < rows.length && <button className="subtle more-lines" onClick={increase}>继续显示 {Math.min(chunk, rows.length - visible)} 行</button>}
     </div>

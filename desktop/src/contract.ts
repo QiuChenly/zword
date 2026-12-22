@@ -8,7 +8,7 @@ export type Input = { id: string; name: string; path: string; size: number; slic
 export type Item = { id: string; name: string; address?: string; kind: string; detail?: string; parent?: string; size?: number; accessors?: Item[] }
 export type Page = { items: Item[]; total: number; next?: number; status?: string; warnings?: string[] }
 export type Overview = { name: string; arch: string; format: string; binaryId: string; status: string; counts: Record<string, number>; warnings: string[]; entry?: string }
-export type Content = { title: string; address?: string; text: string; language: string; status: string; warnings: string[]; related: Item[]; fields?: Item[]; source?: string }
+export type Content = { title: string; address?: string; text: string; language: string; status: string; warnings: string[]; related: Item[]; fields?: Item[]; source?: string; sourceBasis?: string | null }
 export type Section = 'functions'|'strings'|'classes'|'swift'|'objc'|'qt'|'imports'|'exports'|'segments'
 export type View = 'decompile'|'assembly'|'references'|'callers'|'callees'|'ir'|'bytes'|'declaration'
 // For prepare/export, send a monotonically increasing taskId within this input.

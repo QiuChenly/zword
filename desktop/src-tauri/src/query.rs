@@ -355,6 +355,7 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
     let pc = hex(&r.item["address"]).ok_or("该记录没有可定位的虚拟地址。")?;
     let mut related = Vec::new();
     let mut source = None;
+    let mut source_basis = None;
     let (mut next, mut total) = (None, None);
     let mut fields = Vec::new();
     let mut notes = Vec::new();
@@ -412,36 +413,62 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                     if let (Some(owner), Some(entry)) =
                         (hex(&method["owner_address"]), hex(&method["entry"]))
                     {
+                        let (group, descriptor, label) = match hex(&method["swift_descriptor"]) {
+                            Some(address) => ("swift", address, "所属 Swift 类型"),
+                            None => ("objc", owner, "所属 Objective-C 类型"),
+                        };
                         if !r.item["id"]
                             .as_str()
-                            .is_some_and(|id| id.starts_with("method:objc:"))
+                            .and_then(crate::project::MethodKey::parse)
+                            .is_some_and(|key| key.group == group)
                         {
-                            related.push(json!({"id":format!("objc-owner:{owner}"),"kind":"objc","address":owner,"name":method["display_owner"],"detail":"所属 Objective-C 类型"}));
+                            related.push(json!({"id":format!("{group}-owner:{descriptor}"),"kind":group,"address":descriptor,"name":method["display_owner"],"detail":label}));
                         }
-                        let access = &method["field_access"];
-                        if let (Some(field), Some(site)) =
-                            (access["field"].as_str(), hex(&access["instruction"]))
-                        {
+                        let accesses = crate::project::field_accesses(method);
+                        if !accesses.is_empty() {
                             let mut known = lock(&target.accesses);
-                            if known.len() < 8192 {
-                                known.insert((owner, entry), access.clone());
+                            let key = (descriptor, entry);
+                            if known.len() < 8192 || known.contains_key(&key) {
+                                known.insert(key, Value::Array(accesses.to_vec()));
                             }
+                        }
+                        for (n, access) in accesses.iter().enumerate() {
+                            let (Some(field), Some(site)) =
+                                (access["field"].as_str(), hex(&access["instruction"]))
+                            else {
+                                continue;
+                            };
                             let op = if access["operation"] == "write" {
                                 "写入"
                             } else {
                                 "读取"
                             };
-                            related.push(json!({"id":format!("instruction:{site}"),"kind":"instruction","address":site,"name":format!("{op} {field}"),"detail":format!("查看汇编 · {site}")}));
+                            related.push(json!({"id":format!("instruction:{site}:{n}"),"kind":"instruction","address":site,"name":format!("{op} {field}"),"detail":format!("查看汇编 · {site}")}));
                             let offset = access["offset"].as_u64().unwrap_or_default();
-                            fields.push(json!({"id":format!("access:{site}"),"kind":"field","name":field,"detail":format!("{op} +{offset:#x} @ {site}"),"size":access["size"]}));
+                            fields.push(json!({"id":format!("access:{site}:{n}"),"kind":"field","name":field,"detail":format!("{op} +{offset:#x} @ {site}"),"size":access["size"]}));
                         }
                     }
                     if matches!(
                         method["kind"].as_str(),
-                        Some("objc_super_send" | "objc_field_access")
+                        Some("objc_super_send" | "objc_field_access" | "swift_accessor")
                     ) {
                         source = Some(rendered.to_owned());
+                        source_basis = method["basis"].as_str().map(str::to_owned);
+                        for site in rows(&method["instructions"]).iter().skip(1).filter_map(hex) {
+                            related.push(json!({"id":format!("word:{site}"),"kind":"instruction","address":site,"name":method["field"],"detail":format!("字段传送 · {site}")}));
+                        }
+                        for call in rows(&method["calls"]) {
+                            if let (Some(addr), Some(symbol)) =
+                                (hex(&call["instruction"]), call["symbol"].as_str())
+                            {
+                                related.push(json!({"id":format!("call:{addr}"),"kind":"instruction","address":addr,"name":symbol,"detail":format!("运行时调用 · {addr}")}));
+                            }
+                        }
                         for (site, label) in [
+                            (&method["branch"]["compare"], "比较操作数"),
+                            (&method["branch"]["instruction"], "条件跳转"),
+                            (&method["branch"]["taken"], "条件成立"),
+                            (&method["branch"]["fallthrough"], "条件不成立"),
                             (&method["call_site"], "桥接调用"),
                             (&method["evidence"]["type_query"], "动态类型查询"),
                             (&method["evidence"]["send"], "父类消息发送"),
@@ -581,6 +608,6 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
         _ => return Err("未知的代码视图。".into()),
     }
     Ok(
-        json!({"title":name,"address":pc,"text":text,"language":language,"status":status,"warnings":notes,"related":related,"fields":fields,"source":source,"next":next,"total":total}),
+        json!({"title":name,"address":pc,"text":text,"language":language,"status":status,"warnings":notes,"related":related,"fields":fields,"source":source,"sourceBasis":source_basis,"next":next,"total":total}),
     )
 }
