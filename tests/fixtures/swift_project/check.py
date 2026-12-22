@@ -205,6 +205,7 @@ def main():
             method = rows[label]
             view = method['source_view']
             assert view['basis'] == 'swift_accessor_ir' and view['field'] == field
+            assert view.get('raw_name') is None and '// Original symbol:' not in view['text']
             assert view['field_access']['operation'] == operation and view['instructions'] and view['calls']
             assert view['expression'] in (first/method['source_path']).read_text()
             assert any(f'var {field}:' in line and method['target'] in line for line in board.splitlines())
@@ -217,6 +218,42 @@ def main():
                 assert '· Int\n' in view['text']
         for label in ('modify_2', 'modify_5', 'modify_8', 'getter_9', 'setter_10'):
             assert 'source_view' not in rows[label], label
+        # Export before direct queries create any function index. Resolve names
+        # independently by exact address in the original, symbol-bearing slice.
+        named_image = out / f'{variant}.unstripped'
+        named_root = out / f'{variant}-named'
+        named_store = out / 'named-store'
+        subprocess.run([args.zword.resolve(), 'swift-project', named_image, '--store', named_store,
+                        '--filter', 'Board', '--output', named_root, '--method-limit', '32'],
+                       check=True, stdout=subprocess.DEVNULL)
+        nm = subprocess.check_output(['xcrun', 'nm', '-n', named_image], text=True)
+        symbols = {}
+        for line in nm.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[1] in ('t', 'T') and parts[2].startswith('_$s'):
+                symbols[int(parts[0], 16)] = parts[2]
+        named = [m for m in json.loads((named_root / 'index.json').read_text())['implementations']
+                 if m['owner'] == T+'Board' and m.get('source_view', {}).get('basis') == 'swift_accessor_ir']
+        assert len(named) == 6, named
+        for method in named:
+            pc = method['target']
+            original = symbols[int(pc, 16)]
+            view = method['source_view']
+            assert view.get('raw_name') == original, (pc, original, view)
+            assert f'// Original symbol: {original}\n' in (named_root / method['source_path']).read_text()
+            direct = json.loads(subprocess.check_output([args.zword.resolve(), 'decompile', named_image,
+                                pc, '--store', named_store, '--detail', 'full']))
+            assert direct['method_view'] == view, (pc, direct.get('method_view'), view)
+        single = out / f'{variant}-named-single'
+        example = named[0]
+        subprocess.run([args.zword.resolve(), 'swift-project', named_image, '--store', out / 'single-store',
+                        '--filter', 'Board', '--method', example['method'], '--output', single],
+                       check=True, stdout=subprocess.DEVNULL)
+        only, = json.loads((single / 'index.json').read_text())['implementations']
+        assert only['source_view'] == example['source_view']
+        text = subprocess.check_output([args.zword.resolve(), 'decompile', named_image, only['target'],
+                                        '--store', named_store, '--text'], text=True)
+        assert text.rstrip() == only['source_view']['text'].rstrip()
         again = subprocess.run(project + ['--output', first], capture_output=True)
         assert again.returncode != 0 and snapshot == (first / 'index.json').read_bytes()
         cmd = [args.zword.resolve(), 'metadata', image, '--store', out / 'store', '--kind', 'swift_type', '--name']

@@ -28,6 +28,8 @@ The first two commands generate an optimized mixed library and remove local and 
 
 ## Expression regression
 
+`check.py` compares the same six Board accessors in stripped and symbol-bearing Pure and Mixed builds. Each project is exported before the direct address queries. The exported view must equal the direct result, including transfer sites and runtime calls. For named builds `xcrun nm -n` independently checks the symbol at each address. An unnamed entry must not acquire a synthetic original symbol.
+
 ```sh
 mkdir -p "$HOME/Library/Caches/zword"
 python3 -I tests/fixtures/swift_project/check_accessors.py target/release/zword \

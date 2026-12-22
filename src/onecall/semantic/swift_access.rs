@@ -3,11 +3,37 @@
 use super::{ImageMetadata, Session, hex, swift_fields};
 use crate::macho_meta::pointer_source;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{cell::OnceCell, collections::BTreeMap};
 
 #[derive(Default)]
-pub(in crate::onecall) struct Index(BTreeMap<u64, Option<(usize, usize, usize)>>);
+pub(in crate::onecall) struct Index {
+    slots: BTreeMap<u64, Option<(usize, usize, usize)>>,
+    names: OnceCell<BTreeMap<u64, String>>,
+}
 impl Index {
+    // Project export uses assume_entry and may have no function index. Reuse
+    // the bounded Mach-O symbol reader once per slice, after a proven hit.
+    // Symbol spelling is for display only and never supplies a field identity.
+    fn symbol(&self, image: &crate::image::Image, pc: u64) -> Option<&str> {
+        self.names
+            .get_or_init(|| {
+                let Ok(Some(metadata)) = image.macho_discovery_metadata(250_000) else {
+                    return BTreeMap::new();
+                };
+                metadata
+                    .symbols
+                    .entries
+                    .into_iter()
+                    .filter_map(|(address, symbol)| {
+                        let name = symbol.name?;
+                        (name.starts_with("_$s") && self.slots.get(&address)?.is_some())
+                            .then_some((address, name))
+                    })
+                    .collect()
+            })
+            .get(&pc)
+            .map(String::as_str)
+    }
     fn build(md: &ImageMetadata, image: &crate::image::Image) -> Self {
         let Some(table) = image.macho_fixups() else {
             return Self::default();
@@ -33,7 +59,7 @@ impl Index {
                 let Some(pc) = method.implementation else {
                     continue;
                 };
-                if index.0.len() >= 262_144 {
+                if index.slots.len() >= 262_144 {
                     return Self::default();
                 }
                 let link = classes
@@ -41,12 +67,16 @@ impl Index {
                     .copied()
                     .flatten()
                     .map(|k| (i, j, k));
-                index.0.entry(pc).and_modify(|v| *v = None).or_insert(link);
+                index
+                    .slots
+                    .entry(pc)
+                    .and_modify(|v| *v = None)
+                    .or_insert(link);
             }
         }
         for ty in &md.swift.types {
             for pc in ty.overrides.iter().filter_map(|m| m.implementation) {
-                index.0.remove(&pc);
+                index.slots.remove(&pc);
             }
         }
         for c in &md.objc.classes {
@@ -57,7 +87,7 @@ impl Index {
                 .chain(&c.methods.class)
                 .filter_map(|m| m.imp)
             {
-                index.0.remove(&imp);
+                index.slots.remove(&imp);
             }
         }
         for c in &md.objc.categories {
@@ -68,7 +98,7 @@ impl Index {
                 .chain(&c.methods.class)
                 .filter_map(|m| m.imp)
             {
-                index.0.remove(&imp);
+                index.slots.remove(&imp);
             }
         }
         index
@@ -90,7 +120,7 @@ pub(in crate::onecall) fn render(
         return None;
     }
     let index = session.swift_slots.get_or_init(|| Index::build(md, image));
-    let (ty, slot, owner) = index.0.get(&pc).copied().flatten()?;
+    let (ty, slot, owner) = index.slots.get(&pc).copied().flatten()?;
     let ty = md.swift.types.get(ty)?;
     let class = md.objc.classes.get(owner)?;
     let kind = ty.vtable.get(slot)?.kind;
@@ -118,6 +148,10 @@ pub(in crate::onecall) fn render(
         format!("set {{ self.{field} = newValue }}")
     };
     let mut text = format!("// {name} · {field_type}\n// Runtime class: {runtime}\n");
+    let raw = raw.or_else(|| index.symbol(image, pc));
+    if session.out_of_budget() {
+        return None;
+    }
     if let Some(raw) = raw {
         text.push_str(&format!(
             "// Original symbol: {}\n",
@@ -135,7 +169,7 @@ pub(in crate::onecall) fn render(
     Some(
         json!({"kind":"swift_accessor","basis":"swift_accessor_ir", "language":"swift", "owner":runtime,"display_owner":owner,
         "owner_address":hex(class.address), "swift_descriptor":hex(ty.address), "swift_class":true,"entry":hex(pc),"slot":slot,
-        "name":name,"expression":expression,"text":text, "field":field,"field_type":access.field_type,"size":access.size,"offset":access.offset,
+        "name":name,"raw_name":raw,"expression":expression,"text":text, "field":field,"field_type":access.field_type,"size":access.size,"offset":access.offset,
         "field_access":{"field":field,"operation":access.access,"offset":access.offset,"size":access.size,"instruction":instructions.first()},
         "instructions":instructions,"calls":access.calls.iter().map(|(at,s)|json!({"instruction":hex(*at),"symbol":s})).collect::<Vec<_>>() }),
     )
