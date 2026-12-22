@@ -8570,6 +8570,8 @@ pub mod emulate;
 pub mod debugger;
 
 mod coverage_notes;
+/// Read-only recovery of a Swift project tree in a new output directory.
+pub mod swift_project;
 
 /// Excerpts of saved pseudocode around listed uses.
 pub mod excerpt;

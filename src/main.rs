@@ -1958,6 +1958,20 @@ enum Command {
         #[arg(long, default_value_t = native_preview::MAX_INPUT_BYTES)]
         max_input_bytes: u64,
     },
+    /// Recover Swift declarations and a searchable index in a new directory.
+    SwiftProject {
+        #[command(flatten)]
+        target: OneCallTarget,
+        /// A new directory. Existing directories are never reused.
+        #[arg(long)]
+        output: PathBuf,
+        /// Qualified type or module name substring, case insensitive.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Maximum synchronous vtable implementations to decompile (0 for declarations only).
+        #[arg(long, default_value_t = 16)]
+        method_limit: usize,
+    },
     /// Objective-C and Swift metadata of a Mach-O image (classes, methods,
     /// selectors, protocols, Swift types). One call from a path.
     Metadata {
@@ -4756,6 +4770,17 @@ fn run(command: Command) -> Result<()> {
                     &mut answer,
                 );
                 Ok(answer)
+            })?
+        }
+        Command::SwiftProject {
+            mut target,
+            output,
+            filter,
+            method_limit,
+        } => {
+            target.budget_ms.get_or_insert(onecall::MAX_BUDGET_MS);
+            target.run(|session| {
+                onecall::swift_project::export(session, &output, filter.as_deref(), method_limit)
             })?
         }
         Command::Metadata {
