@@ -700,7 +700,7 @@ impl OneCallTarget {
                 .or_else(|| {
                     matches!(
                         result["method_view"]["kind"].as_str(),
-                        Some("objc_super_send" | "objc_field_access")
+                        Some("objc_super_send" | "objc_field_access" | "swift_accessor")
                     )
                     .then(|| result["method_view"]["text"].as_str())
                     .flatten()

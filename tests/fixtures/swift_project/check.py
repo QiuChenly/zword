@@ -196,6 +196,27 @@ def main():
             assert baseline == result, 'project changed across identical runs'
         first = out / (variant + '-1')
         snapshot = (first / 'index.json').read_bytes()
+        board = (first / 'Sources/TrailBook/Board.swift').read_text()
+        assert '\n    get {' not in board and '\n    set {' not in board
+        rows = {m['method']: m for m in json.loads(snapshot)['implementations'] if m['owner'] == T+'Board'}
+        for label, field, operation in [('getter_0', 'title', 'read'), ('setter_1', 'title', 'write'),
+                                        ('getter_3', 'budget', 'read'), ('setter_4', 'budget', 'write'),
+                                        ('getter_6', 'delegate', 'read'), ('setter_7', 'delegate', 'write')]:
+            method = rows[label]
+            view = method['source_view']
+            assert view['basis'] == 'swift_accessor_ir' and view['field'] == field
+            assert view['field_access']['operation'] == operation and view['instructions'] and view['calls']
+            assert view['expression'] in (first/method['source_path']).read_text()
+            assert any(f'var {field}:' in line and method['target'] in line for line in board.splitlines())
+            direct = json.loads(subprocess.check_output([args.zword.resolve(), 'decompile', image, method['target'],
+                                                         '--store', out/'store', '--detail', 'full']))
+            assert direct['method_view'] == view, (label, direct.get('method_view'), view)
+            if field == 'budget':
+                assert view['field_type'] == 'Swift.Int' and view['size'] == 8
+                assert [c['symbol'] for c in view['calls']] == ['_swift_beginAccess']
+                assert '· Int\n' in view['text']
+        for label in ('modify_2', 'modify_5', 'modify_8', 'getter_9', 'setter_10'):
+            assert 'source_view' not in rows[label], label
         again = subprocess.run(project + ['--output', first], capture_output=True)
         assert again.returncode != 0 and snapshot == (first / 'index.json').read_bytes()
         cmd = [args.zword.resolve(), 'metadata', image, '--store', out / 'store', '--kind', 'swift_type', '--name']

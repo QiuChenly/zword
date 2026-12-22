@@ -1077,6 +1077,7 @@ pub struct Session<'a> {
     loaded: OnceCell<Arc<FunctionIndex>>,
     /// Lazy runtime associations for this selected image only.
     methods: OnceCell<semantic::MethodIndex>,
+    swift_slots: OnceCell<semantic::SwiftIndex>,
     worked: Cell<bool>,
     /// The stored lines the last `decompile` of this session returned.
     returned: RefCell<Option<Arc<ReturnedLines>>>,
@@ -1244,6 +1245,7 @@ impl<'a> Session<'a> {
             opened: OnceCell::new(),
             loaded: OnceCell::new(),
             methods: OnceCell::new(),
+            swift_slots: OnceCell::new(),
             worked: Cell::new(false),
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),

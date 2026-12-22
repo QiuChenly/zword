@@ -2,6 +2,11 @@
 //! never parses the C printer's output or changes a stored artifact.
 mod access;
 mod flow;
+mod scalar;
+mod swift_access;
+mod swift_fields;
+#[cfg(test)]
+mod test_support;
 use super::{RefKind, Session, hex};
 use crate::{
     analysis::{Limits, analyze_function},
@@ -13,6 +18,8 @@ use crate::{
     objc::{ObjcClass, ObjcMethod},
 };
 use serde_json::{Value, json};
+pub(super) use swift_access::Index as SwiftIndex;
+pub(super) use swift_access::render as swift_accessor;
 
 /// Compact per-image IMP index. Class and method counts are bounded by the
 /// metadata parser. Categories participate in ambiguity checks even though
@@ -126,8 +133,11 @@ fn lift(image: &Image, pc: u64) -> Option<ir::FunctionIr> {
         },
     )
     .ok()?;
-    // Prefix accesses can be observed before a branch or an ARC tail call.
-    // Full expressions and bridges impose their own single-block proof.
+    // Prefix accesses can precede branches or ARC tail calls. Each complete
+    // expression additionally checks all paths, including the return effects.
+    if graph.exception_cleanup.is_some() {
+        return None;
+    }
     Some(ir::lift_function(&graph))
 }
 
@@ -176,12 +186,17 @@ pub(super) fn infer(session: &Session<'_>, pc: u64, row: &Value, limit: usize) -
     }
     let named = row["named_by"]
         .as_array()
-        .is_some_and(|s| s.iter().any(|v| v == "objc_metadata"));
+        .is_some_and(|s| s.iter().any(|v| v == "objc_metadata"))
+        || row["name"]
+            .as_str()
+            .is_some_and(|n| crate::macho_meta_query::parse_method_name(n).is_some());
     let helper = row["name"]
         .as_str()
         .is_none_or(|s| s.starts_with("_$s") && s.ends_with("cfc"));
     let small = helper && matches!(row["size"].as_u64(), Some(16..=128));
-    if !named && !small {
+    let accessor = row["name"].as_str().is_none_or(|n| n.starts_with("_$s"))
+        && matches!(row["size"].as_u64(), Some(8..=256));
+    if !named && !small && !accessor {
         return None;
     }
     let (_, image) = session.image().ok()?.as_ref().ok()?;
@@ -192,6 +207,12 @@ pub(super) fn infer(session: &Session<'_>, pc: u64, row: &Value, limit: usize) -
     let md = meta.as_ref().as_ref().ok()?.as_ref()?;
     if named {
         return render(session, image, md, pc, pc, limit);
+    }
+    if accessor && let Some(view) = swift_accessor(session, md, pc, row["name"].as_str(), limit) {
+        return Some(view);
+    }
+    if !small {
+        return None;
     }
     // Reject unrelated anonymous helpers before opening the reverse index.
     if !md.objc.classes.iter().any(|c| c.swift) || session.out_of_budget() {
@@ -311,23 +332,40 @@ fn render(
         && !class.ivars.is_empty()
         && !session.out_of_budget()
         && let Some(ir) = lift(image, entry)
-        && let Some(access) = access::infer(&ir, md.meta.is_x86_64(), class, m)
     {
-        text.push_str(&format!(
-            "// {} {} at +{} ({} bytes), instruction {}\n",
-            access.operation,
-            super::import_view::line(access.field)?,
-            access.offset,
-            access.size,
-            access.instruction
-        ));
-        if let Some(expr) = &access.expression {
+        let intel = md.meta.is_x86_64();
+        let expr = if let Some(expr) = scalar::infer(&ir, intel, class, m) {
+            // Keep the first access for clients predating multi-field expressions.
+            view["field_access"] = expr.reads.first()?.clone();
+            view["field_accesses"] = Value::Array(expr.reads);
+            if let Some(branch) = expr.branch {
+                view["basis"] = json!("integer_cfg");
+                view["branch"] = branch;
+            } else {
+                view["basis"] = json!("integer_ir");
+            }
+            Some(expr.statement)
+        } else if let Some(access) = access::infer(&ir, intel, class, m) {
+            text.push_str(&format!(
+                "// {} {} at +{} ({} bytes), instruction {}\n",
+                access.operation,
+                super::import_view::line(access.field)?,
+                access.offset,
+                access.size,
+                access.instruction
+            ));
+            view["field_access"] = json!(access);
+            access.expression
+        } else {
+            None
+        };
+        if let Some(expr) = expr {
             view["kind"] = json!("objc_field_access");
+            view["expression"] = json!(expr);
             text.push_str(&format!("{signature} {{\n    {expr}\n}}\n"));
         } else {
             text.push_str(&format!("{signature};\n"));
         }
-        view["field_access"] = json!(access);
     } else {
         text.push_str(&format!("{signature};\n"));
     }

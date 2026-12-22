@@ -315,29 +315,14 @@ pub(super) fn infer<'a>(
             "objc_offset_slot_and_string_bridge",
             format!("func {name}{code}"),
         )
-    } else if !ctx.bridged && field_type == "Swift.Int" && ivar.size == 8 {
+    } else if !ctx.bridged
+        && method.starts_with("method_")
+        && field_type == "Swift.Int"
+        && ivar.size == 8
+    {
+        // Native accessors must pass the instruction-level proof. Never use
+        // the C listing to override missing ownership or value-flow evidence.
         let code = match lines.as_slice() {
-            [begin, ret, "}"]
-                if method.starts_with("getter_")
-                    && mode == 0
-                    && begin.starts_with("swift_beginAccess(")
-                    && *ret == format!("return {load};") =>
-            {
-                format!("func {name}() -> Int {{\n    return self.{field}\n}}")
-            }
-            [begin, store, ret, "}"]
-                if method.starts_with("setter_")
-                    && property.is_var
-                    && mode == 1
-                    && begin.contains("swift_beginAccess(")
-                    && *store == format!("{load} = {arg};")
-                    && begin.split_once(" = ").is_some_and(|(lhs, _)| {
-                        lhs.strip_prefix("uint64_t ")
-                            .is_some_and(|v| identifier(v) && *ret == format!("return {v};"))
-                    }) =>
-            {
-                format!("func {name}(_ newValue: Int) {{\n    self.{field} = newValue\n}}")
-            }
             [guard, begin, ret, "}"]
                 if mode == 0
                     && begin.starts_with("swift_beginAccess(")

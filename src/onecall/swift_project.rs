@@ -88,6 +88,7 @@ fn render(
     protocols: &[&str],
     storage: Option<&layout::Storage>,
     class: Option<&crate::objc::ObjcClass>,
+    accessors: &BTreeMap<String, Vec<String>>,
 ) -> Result<String> {
     let mut s = format!(
         "// Swift pseudocode for {}\n// Descriptor {:#x} · {:?}\n",
@@ -170,11 +171,15 @@ fn render(
                 .into_iter()
                 .find(|prefix| field_type.starts_with(prefix))
                 .unwrap_or("");
-            writeln!(
+            write!(
                 s,
                 "    {ownership}{keyword} {name}: {}",
                 &field_type[ownership.len()..]
             )?;
+            if let Some(slots) = accessors.get(&f.name) {
+                write!(s, "  // {}", slots.join(" · "))?;
+            }
+            s.push('\n');
         }
         ensure!(
             s.len() <= MAX_FRAGMENT,
@@ -266,13 +271,18 @@ fn header_members(
                         write!(text, " · declared storage {}", line(field))?;
                     }
                 }
-                let access = &entry["field_access"];
-                if let (Some(op), Some(field), Some(site)) = (
-                    access["operation"].as_str(),
-                    access["field"].as_str(),
-                    access["instruction"].as_str(),
-                ) {
-                    write!(text, " · {op} {} @ {site}", line(field))?;
+                let accesses = entry["field_accesses"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(&entry["field_access"]));
+                for access in accesses {
+                    if let (Some(op), Some(field), Some(site)) = (
+                        access["operation"].as_str(),
+                        access["field"].as_str(),
+                        access["instruction"].as_str(),
+                    ) {
+                        write!(text, " · {op} {} @ {site}", line(field))?;
+                    }
                 }
                 if let Some(path) = entry["body_path"].as_str() {
                     let status = entry["body_status"].as_str().unwrap_or("unverified");
@@ -476,6 +486,23 @@ impl Methods<'_> {
             }
             entry["method_view"] = method;
         }
+        if !objc
+            && d["complete_text"] == true
+            && context.is_some()
+            && (name.starts_with("getter_") || name.starts_with("setter_"))
+            && let Some(swift) =
+                super::semantic::swift_accessor(session, self.metadata, pc, None, options.max_bytes)
+            && let Some(text) = swift["text"].as_str()
+        {
+            let source_path = format!("{}.swift", path.trim_end_matches(".c"));
+            project.write(
+                &source_path,
+                format!("// Native listing: {path}\n{text}").as_bytes(),
+            )?;
+            write!(self.links, " · [Swift accessor]({source_path})")?;
+            entry["source_path"] = json!(source_path);
+            entry["source_view"] = swift;
+        }
         if d["complete_text"] == true
             && entry.get("source_path").is_none()
             && let Some(ctx) = context
@@ -516,8 +543,10 @@ impl Methods<'_> {
                     m.imp,
                     context.filter(|_| key == "instance"),
                 )?;
-                if let Some(access) = evidence["method_view"].get("field_access") {
-                    row["methods"][key][i]["field_access"] = access.clone();
+                for field in ["field_access", "field_accesses"] {
+                    if let Some(access) = evidence["method_view"].get(field) {
+                        row["methods"][key][i][field] = access.clone();
+                    }
                 }
                 for k in ["body_status", "body_path", "complete_text", "source_path"] {
                     if let Some(v) = evidence.get(k) {
@@ -723,13 +752,9 @@ pub fn export(
         let protocols = conforms.get(&ty.address).map_or(&[][..], Vec::as_slice);
         let value_layout = storage.get(&ty.address);
         let objc_class = linked_classes.get(&ty.address).copied().flatten();
-        let mut source = render(ty, &md.meta, protocols, value_layout, objc_class)?;
+        let mut listing = String::new();
+        let mut accessors = BTreeMap::<String, Vec<String>>::new();
         let mut methods = vec![];
-        if !ty.vtable.is_empty() {
-            source.push_str(
-                "\n    // Synthetic slot names. Parameter and return types are unknown.\n",
-            );
-        }
         for (slot, m) in ty.vtable.iter().enumerate() {
             let label = format!("{}_{}", m.kind, slot);
             let scope = if m.instance { "" } else { "static " };
@@ -753,19 +778,32 @@ pub fn export(
                 .as_str()
                 .or_else(|| item["body_status"].as_str())
                 .unwrap_or("unverified");
-            if let Some(expr) = item["source_view"]["expression"].as_str() {
-                writeln!(source, "    // Inferred from {location}")?;
+            if matches!(m.kind, "getter" | "setter")
+                && let (Some(field), Some(target)) = (
+                    item["source_view"]["field"].as_str(),
+                    item["target"].as_str(),
+                )
+            {
+                // A stored property's accessors belong with the declaration.
+                // Emitting a getter that reads itself suggests recursion.
+                let operation = if m.kind == "getter" { "get" } else { "set" };
+                accessors
+                    .entry(field.to_owned())
+                    .or_default()
+                    .push(format!("{operation} {target}"));
+            } else if let Some(expr) = item["source_view"]["expression"].as_str() {
+                writeln!(listing, "    // Inferred from {location}")?;
                 for row in expr.lines() {
-                    writeln!(source, "    {row}")?;
+                    writeln!(listing, "    {row}")?;
                 }
             } else {
                 writeln!(
-                    source,
+                    listing,
                     "    {scope}func {label}(...){asynchronous} {{ /* {location} */ }}"
                 )?;
             }
             ensure!(
-                source.len() <= MAX_FRAGMENT,
+                listing.len() <= MAX_FRAGMENT,
                 "Swift method listing size limit exceeded"
             );
             item["slot"] = json!(slot);
@@ -774,6 +812,18 @@ pub fn export(
             item["async"] = json!(m.is_async);
             item["synthetic_name"] = json!(label);
             methods.push(item);
+        }
+        let mut source = render(
+            ty,
+            &md.meta,
+            protocols,
+            value_layout,
+            objc_class,
+            &accessors,
+        )?;
+        if !listing.is_empty() {
+            source.push_str("\n    // Synthetic slot names. Unresolved signatures use (...).\n");
+            source.push_str(&listing);
         }
         for (n, over) in ty.overrides.iter().enumerate() {
             let owner = over

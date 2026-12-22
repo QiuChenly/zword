@@ -26,7 +26,7 @@ fn register(loc: &Location, name: &str) -> bool {
 fn reads(v: &Value, name: &str) -> bool {
     matches!(v, Value::Read {location} if register(location, name))
 }
-fn displacement(addr: &EffectiveAddress, name: &str) -> Option<i64> {
+pub(super) fn displacement(addr: &EffectiveAddress, name: &str) -> Option<i64> {
     let r = addr.base.as_ref()?;
     (r.root == name
         && r.low_bit == 0
@@ -44,12 +44,21 @@ fn memory(loc: &Location, name: &str) -> Option<i64> {
     };
     displacement(address, name)
 }
+// A flag update paired with a write may repeat the same memory operand in
+// the IR. Only that exact pair describes one observation of the operand.
+pub(super) fn mirrored_flags(i: &InstructionIr) -> bool {
+    matches!(i.effects.as_slice(), [
+        Effect::Write {value: Value::Binary {op, left, right, bits}, ..},
+        Effect::Flags {op: rule_op, left: a, right: b, bits: width, ..}
+    ] if op == rule_op && left.as_ref() == a && right.as_ref() == b && bits == width)
+}
+
 fn delta(effect: &Effect, op: BinaryOp) -> bool {
     matches!(effect, Effect::Write {destination, value: Value::Binary {left,right,op:actual,bits:64}, ..}
         if register(destination, "rsp") && *actual == op && reads(left, "rsp")
             && matches!(right.as_ref(), Value::Constant {value:8,bits:64}))
 }
-fn saved_frame(push: &InstructionIr, mov: &InstructionIr, pop: &InstructionIr) -> bool {
+pub(super) fn saved_frame(push: &InstructionIr, mov: &InstructionIr, pop: &InstructionIr) -> bool {
     matches!(push.effects.as_slice(), [Effect::Write{destination,value,..}, adjust]
         if memory(destination,"rsp") == Some(-8) && reads(value,"rbp") && delta(adjust,BinaryOp::Subtract))
         && matches!(mov.effects.as_slice(), [Effect::Write{destination,value,..}]
@@ -58,37 +67,54 @@ fn saved_frame(push: &InstructionIr, mov: &InstructionIr, pop: &InstructionIr) -
         if delta(adjust,BinaryOp::Add) && register(destination,"rbp") && memory(location,"rsp")==Some(0))
 }
 
-fn sole_transfer(ir: &FunctionIr, intel: bool, pc: u64) -> bool {
-    let [block] = ir.blocks.as_slice() else {
-        return false;
-    };
-    if !block.successors.is_empty()
-        || block
-            .instructions
-            .iter()
-            .any(|i| i.status != LiftStatus::Exact)
-    {
-        return false;
-    }
-    let Some((ret, body)) = block.instructions.split_last() else {
-        return false;
-    };
-    let returns = match ret.effects.as_slice() {
-        [Effect::Return { stack_pop_bytes: 0 }] => intel,
-        [Effect::RegisterReturn { target }] => !intel && reads(target, "x30"),
-        _ => false,
-    };
-    returns
-        && match body {
-            [transfer] => transfer.address == pc,
-            [push, mov, transfer, pop] => {
-                intel && transfer.address == pc && saved_frame(push, mov, pop)
-            }
-            _ => false,
+pub(super) fn checked_end(block: &crate::ir::IrBlock) -> Option<u64> {
+    let mut next = block.start;
+    for i in &block.instructions {
+        if i.address != next || i.size == 0 || i.status != LiftStatus::Exact || i.effects.is_empty()
+        {
+            return None;
         }
+        next = next.checked_add(u64::from(i.size))?;
+    }
+    Some(next)
 }
 
-fn slot(class: &ObjcClass, offset: u32) -> Option<&ObjcIvar> {
+pub(super) fn returning(block: &crate::ir::IrBlock, intel: bool) -> Option<&[InstructionIr]> {
+    if !block.successors.is_empty() {
+        return None;
+    }
+    let (ret, body) = block.instructions.split_last()?;
+    match ret.effects.as_slice() {
+        [Effect::Return { stack_pop_bytes: 0 }] if intel => (),
+        [Effect::RegisterReturn { target }] if !intel && reads(target, "x30") => (),
+        _ => return None,
+    }
+    Some(body)
+}
+
+pub(super) fn leaf(ir: &FunctionIr, intel: bool) -> Option<&[InstructionIr]> {
+    let [block] = ir.blocks.as_slice() else {
+        return None;
+    };
+    if block.start != ir.entry
+        || ir.opaque_count != 0
+        || ir.status != crate::analysis::AnalysisStatus::Complete
+    {
+        return None;
+    }
+    checked_end(block)?;
+    let body = returning(block, intel)?;
+    match body {
+        [push, mov, inner @ .., pop] if intel && saved_frame(push, mov, pop) => Some(inner),
+        _ => Some(body),
+    }
+}
+
+fn sole_transfer(ir: &FunctionIr, intel: bool, pc: u64) -> bool {
+    matches!(leaf(ir,intel), Some([transfer]) if transfer.address == pc)
+}
+
+pub(super) fn slot(class: &ObjcClass, offset: u32) -> Option<&ObjcIvar> {
     let end = offset.checked_add(8)?;
     if offset < class.instance_start || end > class.instance_size || offset % 8 != 0 {
         return None;
@@ -120,10 +146,16 @@ pub(super) fn infer<'a>(
     let block = ir.blocks.iter().find(|b| b.start == ir.entry)?;
     // Until the first call or overwrite the incoming receiver and argument
     // are known. Never attribute an access via a different object to self.
+    let mut next = ir.entry;
     for ins in block.instructions.iter().take(16) {
-        if ins.status != LiftStatus::Exact || ins.effects.is_empty() {
+        if ins.address != next
+            || ins.size == 0
+            || ins.status != LiftStatus::Exact
+            || ins.effects.is_empty()
+        {
             return None;
         }
+        next = next.checked_add(u64::from(ins.size))?;
         if let [
             Effect::Write {
                 destination,
