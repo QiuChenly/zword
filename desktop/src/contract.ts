@@ -1,6 +1,8 @@
 // Desktop IPC v1. Addresses are hex strings, never JavaScript numbers.
-// invoke<TypeHelp[]>('type_help', {name, arch}) returns at most eight exact-name candidates.
-export type TypeHelp = { name: string; language: string; module: string; declaration: string; doc?: string; origin: string; size?: number; alignment?: number; arch?: string }
+// invoke<string[]>('type_packs') lists available identifiers from the local manifest.
+// invoke<TypeHelp[]>('type_help', {name, arch, pack}) returns at most eight exact-name candidates.
+// Omit pack to include all sources and built-ins. Supplying a pack disables fallback.
+export type TypeHelp = { name: string; language: string; module: string; declaration: string; doc?: string; origin: string; size?: number; alignment?: number; arch?: string; pack_id?: string }
 export type Slice = { id: string; name: string; size?: number }
 export type Input = { id: string; name: string; path: string; size: number; slices: Slice[] }
 export type Item = { id: string; name: string; address?: string; kind: string; detail?: string; parent?: string; size?: number; accessors?: Item[] }

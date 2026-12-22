@@ -26,8 +26,8 @@ function hoveredName(el: HTMLElement) {
   if ((!args && /^ *</.test(after)) || /^(?:\.|::)/.test(after)) return ''
   return qualifier + name + args
 }
-function Docs({ name, arch, entries }: { name: string; arch: string; entries?: TypeHelp[] }) {
-  const key = `${arch}/${name}`
+function Docs({ name, arch, entries, pack }: { name: string; arch: string; entries?: TypeHelp[]; pack?: string }) {
+  const key = JSON.stringify([arch, name, pack])
   const [result, setResult] = useState<{ key: string; values?: TypeHelp[]; error?: string }>()
   useEffect(() => {
     // A rebuild can switch the active pack without changing name or arch.
@@ -35,13 +35,13 @@ function Docs({ name, arch, entries }: { name: string; arch: string; entries?: T
     if (entries || !validQuery(name)) return
     let active = true
     const timer = setTimeout(() => {
-      void invoke<TypeHelp[]>('type_help', { name, arch }).then(values => {
+      void invoke<TypeHelp[]>('type_help', { name, arch, pack: pack || null }).then(values => {
         if (!Array.isArray(values)) throw new Error('无效的词条')
         if (active) setResult({ key, values })
       }).catch(e => { if (active) setResult({ key, error: message(e) }) })
     }, 175)
     return () => { active = false; clearTimeout(timer) }
-  }, [name, key, arch, entries])
+  }, [name, key, arch, entries, pack])
   if (!name) return <Blank text="输入准确的关键字、数据类型或运行时函数名" />
   if (!validQuery(name)) return <Blank text="请输入标识符或具体类型，例如 std::map<int, int>" />
   const items = entries ?? (result?.key === key ? result.values : undefined)
@@ -60,6 +60,27 @@ function Docs({ name, arch, entries }: { name: string; arch: string; entries?: T
     <small>来源 · {entry.origin}</small>
     {entry.size != null && <small>实测值仅适用于所列类型、架构和来源，尚未核对当前程序的 ABI。</small>}
   </article>)}</div>
+}
+
+function PackSearch({ name, arch }: {name: string; arch: string}) {
+  const [packs, setPacks] = useState<string[]>([])
+  const [pack, setPack] = useState('')
+  useEffect(() => {
+    let active = true
+    void invoke<string[]>('type_packs').then(values => {
+      if (active && Array.isArray(values)) setPacks(values.filter(id => typeof id === 'string'))
+    }).catch(() => { /* Older hosts have only unfiltered search. */ })
+    return () => { active = false }
+  }, [])
+  return <>
+    {packs.length > 0 && <label className="pack-choice">资料来源
+      <select value={pack} onChange={e => setPack(e.target.value)} aria-label="资料来源">
+        <option value="">所有来源及内置语法</option>
+        {packs.map(id => <option key={id} value={id}>{id}</option>)}
+      </select>
+    </label>}
+    <Docs name={name} arch={arch} pack={pack}/>
+  </>
 }
 
 type Hint = { name: string; entries: TypeHelp[]; left: number; top: number; above: boolean }
@@ -124,7 +145,7 @@ export function useTypeHelp(arch: string) {
     {search !== null && <Dialog title="类型与语法" close={() => setSearch(null)} wide>
       <div className="command-input"><Search/><input autoComplete="off" spellCheck={false} data-autofocus value={search} aria-label="查找词条" placeholder="例如 std::vector<int>、Swift.Array<Int>、guard" onChange={e => setSearch(e.target.value)} onFocus={e => e.currentTarget.select()} /></div>
       <div className="doc-examples">{['QString','std::vector<int>','Swift.Array<Int>','if','guard','uint64_t','objc_msgSend'].map(key => <button className="subtle" key={key} onClick={() => setSearch(key)}>{key}</button>)}</div>
-      <Docs name={search.trim()} arch={arch}/>
+      <PackSearch name={search.trim()} arch={arch}/>
     </Dialog>}
   </>
   return { hover, leave, lookup, dismiss, overlay }

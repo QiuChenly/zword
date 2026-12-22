@@ -20,17 +20,29 @@ use tauri::{DragDropEvent, Manager, WindowEvent};
 mod type_library;
 
 #[tauri::command]
-async fn type_help(name: String, arch: String) -> Result<Vec<Value>> {
-    if name.len() > 1024
+async fn type_packs() -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(type_library::packs)
+        .await
+        .map_err(io)
+}
+
+#[tauri::command]
+async fn type_help(name: String, arch: String, pack: Option<String>) -> Result<Vec<Value>> {
+    if pack
+        .as_deref()
+        .is_some_and(|key| key.len() > 256 || key.chars().any(char::is_control))
+        || name.len() > 1024
         || arch.len() > 48
         || name.chars().any(char::is_control)
         || arch.chars().any(char::is_control)
     {
         return Err("类型或架构名称无效。".into());
     }
-    tauri::async_runtime::spawn_blocking(move || crate::type_library::lookup(&name, &arch))
-        .await
-        .map_err(io)
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::type_library::lookup(&name, &arch, pack.as_deref())
+    })
+    .await
+    .map_err(io)
 }
 
 #[tauri::command]
@@ -196,7 +208,9 @@ fn main() {
                 _ => {}
             }
         })
-        .invoke_handler(tauri::generate_handler![open_input, analyze, type_help])
+        .invoke_handler(tauri::generate_handler![
+            open_input, analyze, type_help, type_packs
+        ])
         .run(tauri::generate_context!())
         .expect("unable to start Zword desktop");
 }

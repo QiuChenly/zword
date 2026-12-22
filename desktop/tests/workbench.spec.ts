@@ -27,8 +27,13 @@ async function connect(page: Page) {
       async invoke(cmd: string, args: any) {
         const r: Request = args?.request
         if (cmd === 'plugin:event|listen') { listeners[args.event] = args.handler; return args.handler }
+        if (cmd === 'type_packs') return ['SDKs/Apple/MacOSX15.sdk', 'SDKs/Apple/MacOSX16.sdk', 'Libraries/Qt/6.8.1/macos']
         if (cmd === 'type_help') {
           state.helpCalls = [...(state.helpCalls || []), args]
+          if (args.pack && args.name === 'String') {
+            if (!args.pack.startsWith('SDKs/Apple/')) return []
+            return [{name:'String', language:'Swift', module:'Swift', origin:args.pack + '/Swift.swiftinterface:12', declaration:'struct String'}]
+          }
           if (args.name === 'String' || args.name === 'Swift.String') return [{name:'String',language:'Swift',module:'Swift',declaration:'struct String',doc:'由 Unicode 字符组成的文本。',origin:'Swift 标准库',arch:args.arch,size:16,alignment:8}]
           return []
         }
@@ -362,6 +367,23 @@ test('field search stays separate from getter and setter links and Back restores
     await expect(button).toBeFocused()
     await expect(page.locator('.lines')).toContainText('@interface Board')
   }
+})
+
+test('type search selects a version before requesting declarations and never reuses another pack', async ({page}) => {
+  await connect(page)
+  await enter(page)
+  await page.keyboard.press('Meta+Shift+k')
+  await page.getByLabel('查找词条').fill('String')
+  const packs = page.getByLabel('资料来源')
+  await packs.selectOption('SDKs/Apple/MacOSX15.sdk')
+  await expect(page.locator('.docs')).toContainText('MacOSX15.sdk')
+  await packs.selectOption('SDKs/Apple/MacOSX16.sdk')
+  await expect(page.locator('.docs')).toContainText('MacOSX16.sdk')
+  await expect(page.locator('.docs')).not.toContainText('MacOSX15.sdk')
+  await packs.selectOption('Libraries/Qt/6.8.1/macos')
+  await expect(page.locator('.no-doc')).toContainText('未找到')
+  await packs.selectOption('')
+  await expect(page.locator('.docs')).toContainText('Swift 标准库')
 })
 
 test('browser mode makes no claims of native analysis', async ({page}) => {

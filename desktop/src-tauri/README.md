@@ -1,6 +1,6 @@
 # Zword Studio host
 
-The Tauri 2 host uses the public JSON CLI as a bundled sidecar. The webview receives the contract in `../src/contract.ts`. The only application commands are `open_input`, `analyze` and `type_help`. The UI cannot choose the engine, run a shell, specify a store, read arbitrary paths or provide an export destination without the native picker. The command handlers read native images as data.
+The Tauri 2 host uses the public JSON CLI as a bundled sidecar. The webview receives the contract in `../src/contract.ts`. The application commands are `open_input`, `analyze`, `type_help` and `type_packs`. The last two are read-only queries. The optional `pack` argument is matched against the active manifest before limiting results. It is never used as a filesystem path. The UI cannot choose the engine, run a shell, specify a store, read arbitrary paths or provide an export destination without the native picker. The command handlers read native images as data.
 
 ## Build for macOS
 
@@ -29,6 +29,8 @@ This generates a local universal two-slice TrailBook executable and a pagination
 Set `ZWORD_TEST_CPP` to the `stripped` executable produced by `tests/fixtures/cpp_recovery/check.py` and `ZWORD_TEST_QT` to `Panel.dylib` produced by `tests/fixtures/qt_project/check.py` to exercise C++ RTTI and Qt declarations with the same test. These must be thin, locally built inputs.
 
 ## Boundaries and limits
+
+Foreground preparation and export take an increasing `taskId` within an input. A scoped cancellation carries the original ID, slice, taskId and operation in `scope`. It leaves other actions and reads running. Progress events include the same taskId. A cancel without scope or taskId remains file-wide for older clients. A native folder picker can remain open until dismissed, but a cancelled export cannot start once the picker returns.
 
 Each chosen input gets an opaque session ID. The host binds a selected universal slice to its immutable binary ID and keeps the CLI store in the app's private local cache. It remembers up to 32 previously granted file paths. Imports, metadata and project caches are local. Clearing a UI recent item has no effect on the analysis cache. Project exports go to a new child of a directory selected with the system picker. Partial files may remain if an export is cancelled. Existing directories are never reused.
 

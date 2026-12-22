@@ -76,7 +76,9 @@ fn real_ipc() {
     ));
     let app = mock_builder()
         .manage(host.clone())
-        .invoke_handler(tauri::generate_handler![open_input, analyze, type_help])
+        .invoke_handler(tauri::generate_handler![
+            open_input, analyze, type_help, type_packs
+        ])
         .build(mock_context(noop_assets()))
         .unwrap();
     let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -92,6 +94,32 @@ fn real_ipc() {
         .unwrap()
         .is_array()
     );
+    let packs = ipc(&window, "type_packs", json!({})).unwrap();
+    assert!(packs.is_array());
+    if std::env::var_os("ZWORD_TEST_ASSETS").is_some() {
+        let sdk = state::rows(&packs)
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|s| s.starts_with("SDKs/Apple/"))
+            .unwrap();
+        let matches = ipc(
+            &window,
+            "type_help",
+            json!({"name":"Swift.String","arch":"arm64","pack":sdk}),
+        )
+        .unwrap();
+        assert!(
+            !state::rows(&matches).is_empty()
+                && state::rows(&matches).iter().all(|v| v["pack_id"] == sdk)
+        );
+        let unknown = ipc(
+            &window,
+            "type_help",
+            json!({"name":"Swift.String","arch":"arm64","pack":"missing"}),
+        )
+        .unwrap();
+        assert_eq!(unknown, json!([]));
+    }
     host.allow(file.clone());
     let opened = ipc(&window, "open_input", json!({"path":file})).unwrap();
     let id = &opened["id"];
@@ -299,6 +327,17 @@ fn real_ipc() {
                 let input = host.session(file["id"].as_str().unwrap()).unwrap();
                 let target = input.select(None).unwrap().1;
                 assert!(state::lock(&target.swift).is_none() && state::lock(&target.qt).is_none());
+                // Optional project enrichment can fail for a stale bookmark.
+                // It must not consume the successfully decompiled native listing.
+                let stale = json!({"id":"method:swift:0:0", "address":pc, "kind":"method", "name":"previous"});
+                let q = json!({"request":{"id":file["id"],"operation":"view","section":"functions","view":"decompile","item":stale}});
+                let fallback = ipc(&window, "analyze", q).unwrap();
+                assert_eq!(fallback["text"], code["text"]);
+                assert!(
+                    state::rows(&fallback["warnings"])
+                        .iter()
+                        .any(|w| w.as_str().is_some_and(|s| s.contains("无法补充工程信息")))
+                );
                 checked_cpp_method = true;
             }
         }

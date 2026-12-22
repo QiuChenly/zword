@@ -156,7 +156,7 @@ fn layout_matches(row: &Value, name: &str, arch: &str, manifest: &Value) -> bool
         .is_some_and(|list| list.iter().any(|item| item == module))
 }
 
-fn records(dir: &Path, name: &str, arch: &str, qualifier: &str) -> Option<Vec<Value>> {
+fn current(dir: &Path) -> Option<(PathBuf, Value)> {
     let pointer = dir.join("current");
     if fs::symlink_metadata(&pointer).ok()?.len() > 100 {
         return None;
@@ -174,6 +174,39 @@ fn records(dir: &Path, name: &str, arch: &str, qualifier: &str) -> Option<Vec<Va
         .ok()
         .and_then(|file| serde_json::from_reader(BufReader::new(file.take(256 << 10))).ok())
         .unwrap_or_default();
+    Some((generation, manifest))
+}
+
+pub fn packs() -> Vec<String> {
+    let Some((_, manifest)) = library_dir().and_then(|dir| current(&dir)) else {
+        return vec![];
+    };
+    let Some(packs) = manifest["packs"].as_object() else {
+        return vec![];
+    };
+    let mut names: Vec<_> = packs
+        .iter()
+        .filter(|(id, modules)| {
+            id.len() <= 256 && !id.chars().any(char::is_control) && modules.is_array()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+fn records(
+    dir: &Path,
+    name: &str,
+    arch: &str,
+    qualifier: &str,
+    selected: Option<&str>,
+) -> Option<Vec<Value>> {
+    let (generation, manifest) = current(dir)?;
+    // Pack IDs are compared only with metadata. Never use an IPC value as a path.
+    if let Some(pack) = selected {
+        manifest["packs"].get(pack)?.as_array()?;
+    }
     // Pre-pack_id indices stored measurements under the unspecialized name.
     // Only choose that shard for a legacy manifest. Never retry a failed
     // specialization as a declaration of the base type.
@@ -204,6 +237,15 @@ fn records(dir: &Path, name: &str, arch: &str, qualifier: &str) -> Option<Vec<Va
             || v["name"] != key
         {
             continue;
+        }
+        if let Some(pack) = selected {
+            let origin = v["origin"].as_str()?.strip_prefix(pack);
+            if v["pack_id"] != pack
+                || !origin.is_some_and(|s| s.starts_with('/') || s.starts_with(" · "))
+                || !manifest["packs"][pack].as_array()?.contains(&v["module"])
+            {
+                continue;
+            }
         }
         let measured = v.get("size").is_some() || v.get("alignment").is_some();
         if !module_matches(qualifier, &v, measured) {
@@ -258,11 +300,11 @@ fn records(dir: &Path, name: &str, arch: &str, qualifier: &str) -> Option<Vec<Va
     Some(docs)
 }
 
-pub fn lookup(input: &str, arch: &str) -> Vec<Value> {
-    lookup_in(library_dir().as_deref(), input, arch)
+pub fn lookup(input: &str, arch: &str, selected: Option<&str>) -> Vec<Value> {
+    lookup_in(library_dir().as_deref(), input, arch, selected)
 }
 
-fn lookup_in(dir: Option<&Path>, input: &str, arch: &str) -> Vec<Value> {
+fn lookup_in(dir: Option<&Path>, input: &str, arch: &str, selected: Option<&str>) -> Vec<Value> {
     let Some((qualifier, name)) = parse_query(input) else {
         return vec![];
     };
@@ -271,7 +313,7 @@ fn lookup_in(dir: Option<&Path>, input: &str, arch: &str) -> Vec<Value> {
         "x86-64" => "x86_64",
         v => v,
     };
-    let minimal = if qualifier.is_empty() {
+    let minimal = if selected.is_none() && qualifier.is_empty() {
         fallback(&name)
     } else {
         vec![]
@@ -279,7 +321,7 @@ fn lookup_in(dir: Option<&Path>, input: &str, arch: &str) -> Vec<Value> {
     if minimal.iter().any(|v| v["module"] != "Darwin LP64") {
         return minimal;
     }
-    dir.and_then(|p| records(p, &name, arch, qualifier))
+    dir.and_then(|p| records(p, &name, arch, qualifier, selected))
         .filter(|docs| !docs.is_empty())
         .unwrap_or(minimal)
 }
@@ -289,6 +331,35 @@ mod tests {
     use super::*;
     const SDK: &str = "SDKs/Apple/MacOSX15.sdk";
     const QT: &str = "Libraries/Qt/6.8.1/macos";
+
+    fn lookup_in(dir: Option<&Path>, input: &str, arch: &str) -> Vec<Value> {
+        super::lookup_in(dir, input, arch, None)
+    }
+    fn lookup(input: &str, arch: &str) -> Vec<Value> {
+        super::lookup(input, arch, None)
+    }
+
+    #[test]
+    fn filter_pack_before_paging_and_do_not_fall_back_to_other_versions() {
+        let newer = "SDKs/Apple/MacOSX16.sdk";
+        let mut rows = vec![vector(); 130];
+        let mut measured = vector();
+        measured["pack_id"] = json!(newer);
+        measured["origin"] = json!(format!(
+            "{newer}/usr/include/c++/v1 · clang++ sizeof / alignof"
+        ));
+        rows.push(measured.clone());
+        let mut manifest = manifest();
+        manifest["packs"][newer] = json!(["libc++"]);
+        rows.push(json!({"name":"Count", "pack_id":newer, "origin":format!("{SDK}/Count.h:1"), "module":"libc++","language":"C++","declaration":"using Count = int;"}));
+        let dir = index(manifest, rows);
+        let query = |name, pack| super::lookup_in(Some(dir.path()), name, "arm64", Some(pack));
+        assert_eq!(query("std::vector<int>", newer), vec![measured]);
+        assert!(query("std::vector<int>", QT).is_empty());
+        assert!(query("std::vector<int>", "../unknown").is_empty());
+        assert!(query("Count", newer).is_empty());
+        assert!(query("uint64_t", QT).is_empty());
+    }
 
     fn index(manifest: Value, rows: Vec<Value>) -> tempfile::TempDir {
         use std::io::Write;
