@@ -201,7 +201,8 @@ def main():
         rows = {m['method']: m for m in json.loads(snapshot)['implementations'] if m['owner'] == T+'Board'}
         for label, field, operation in [('getter_0', 'title', 'read'), ('setter_1', 'title', 'write'),
                                         ('getter_3', 'budget', 'read'), ('setter_4', 'budget', 'write'),
-                                        ('getter_6', 'delegate', 'read'), ('setter_7', 'delegate', 'write')]:
+                                        ('getter_6', 'delegate', 'read'), ('setter_7', 'delegate', 'write'),
+                                        ('getter_9', 'onChange', 'read'), ('setter_10', 'onChange', 'write')]:
             method = rows[label]
             view = method['source_view']
             assert view['basis'] == 'swift_accessor_ir' and view['field'] == field
@@ -209,9 +210,20 @@ def main():
             assert view['field_access']['operation'] == operation and view['instructions'] and view['calls']
             assert view['expression'] in (first/method['source_path']).read_text()
             assert any(f'var {field}:' in line and method['target'] in line for line in board.splitlines())
-            if label == 'getter_0':
+            if field == 'onChange':
+                assert view['field_type'] == 'Swift.Optional<@Swift.MainActor @Sendable () -> ()>'
+                assert view['size'] == 16 and view['offset'] == 56
+                arc = '_swift_retain' if operation == 'read' else '_swift_release'
+                assert [call['symbol'] for call in view['calls']] == ['_swift_beginAccess', arc]
+                helper = view['ownership_helper']
+                assert helper['tail'] == view['calls'][-1]['instruction']
+                assert int(helper['entry'], 16) < int(helper['tail'], 16) < int(helper['nil_return'], 16)
+                assert helper['target'] != helper['entry'] and helper['instruction'] != helper['tail']
+            else:
+                assert 'ownership_helper' not in view
+            if label == 'getter_0' or field == 'onChange':
                 cold = subprocess.check_output([args.zword.resolve(), 'decompile', image, method['target'],
-                                                '--store', out / f'{variant}-cold', '--text'], text=True)
+                                                '--store', out / f'{variant}-cold-{label}', '--text'], text=True)
                 assert cold.rstrip() == view['text'].rstrip(), (label, cold)
             direct = json.loads(subprocess.check_output([args.zword.resolve(), 'decompile', image, method['target'],
                                                          '--store', out/'store', '--detail', 'full']))
@@ -220,7 +232,7 @@ def main():
                 assert view['field_type'] == 'Swift.Int' and view['size'] == 8
                 assert [c['symbol'] for c in view['calls']] == ['_swift_beginAccess']
                 assert '· Int\n' in view['text']
-        for label in ('modify_2', 'modify_5', 'modify_8', 'getter_9', 'setter_10'):
+        for label in ('modify_2', 'modify_5', 'modify_8', 'modify_11'):
             assert 'source_view' not in rows[label], label
         # Export before direct queries create any function index. Resolve names
         # independently by exact address in the original, symbol-bearing slice.
@@ -238,7 +250,7 @@ def main():
                 symbols[int(parts[0], 16)] = parts[2]
         named = [m for m in json.loads((named_root / 'index.json').read_text())['implementations']
                  if m['owner'] == T+'Board' and m.get('source_view', {}).get('basis') == 'swift_accessor_ir']
-        assert len(named) == 6, named
+        assert len(named) == 8, named
         for method in named:
             pc = method['target']
             original = symbols[int(pc, 16)]
@@ -247,22 +259,24 @@ def main():
             # strip removes names from this executable without relinking the
             # code. The same proof must survive with and without those names.
             stripped = rows[method['method']]['source_view']
-            for fact in ('entry', 'field', 'offset', 'size', 'calls', 'instructions', 'expression', 'owner'):
+            assert view.get('ownership_helper') == stripped.get('ownership_helper')
+            for fact in ('entry', 'field', 'field_type', 'offset', 'size', 'calls', 'instructions', 'expression', 'owner'):
                 assert view[fact] == stripped[fact], (pc, fact, view[fact], stripped[fact])
             assert f'// Original symbol: {original}\n' in (named_root / method['source_path']).read_text()
             direct = json.loads(subprocess.check_output([args.zword.resolve(), 'decompile', named_image,
                                 pc, '--store', named_store, '--detail', 'full']))
             assert direct['method_view'] == view, (pc, direct.get('method_view'), view)
-        single = out / f'{variant}-named-single'
-        example = named[0]
-        subprocess.run([args.zword.resolve(), 'swift-project', named_image, '--store', out / 'single-store',
-                        '--filter', 'Board', '--method', example['method'], '--output', single],
-                       check=True, stdout=subprocess.DEVNULL)
-        only, = json.loads((single / 'index.json').read_text())['implementations']
-        assert only['source_view'] == example['source_view']
-        text = subprocess.check_output([args.zword.resolve(), 'decompile', named_image, only['target'],
-                                        '--store', out / f'{variant}-named-cold', '--text'], text=True)
-        assert text.rstrip() == only['source_view']['text'].rstrip()
+        for label in ('getter_0', 'getter_9', 'setter_10'):
+            single = out / f'{variant}-named-single-{label}'
+            example, = (m for m in named if m['method'] == label)
+            subprocess.run([args.zword.resolve(), 'swift-project', named_image, '--store', out / f'single-{label}',
+                            '--filter', 'Board', '--method', label, '--output', single],
+                           check=True, stdout=subprocess.DEVNULL)
+            only, = json.loads((single / 'index.json').read_text())['implementations']
+            assert only['source_view'] == example['source_view']
+            text = subprocess.check_output([args.zword.resolve(), 'decompile', named_image, only['target'],
+                                            '--store', out / f'{variant}-named-cold-{label}', '--text'], text=True)
+            assert text.rstrip() == only['source_view']['text'].rstrip()
         again = subprocess.run(project + ['--output', first], capture_output=True)
         assert again.returncode != 0 and snapshot == (first / 'index.json').read_bytes()
         cmd = [args.zword.resolve(), 'metadata', image, '--store', out / 'store', '--kind', 'swift_type', '--name']

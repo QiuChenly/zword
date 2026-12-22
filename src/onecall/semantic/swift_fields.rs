@@ -3,13 +3,12 @@
 //! matching field type and layout can distinguish a word from half a String.
 use crate::{
     analysis::{AnalysisStatus, Limits, analyze_function},
-    dyld_code::{StubKind, decode_stub},
     image::Image,
     ir::{
         self, BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, FunctionIr,
         LiftStatus, Location, RegisterSlice, Value,
     },
-    macho_fixups::{FixupTable, FixupTarget},
+    macho_fixups::FixupTable,
     macho_meta::{MetaStatus, pointer_source},
     macho_meta_query::ImageMetadata,
     objc::ObjcClass,
@@ -17,6 +16,8 @@ use crate::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
+mod optional_closure;
+use optional_closure::Helper;
 
 #[derive(Debug, Serialize)]
 pub(super) struct FieldAccess {
@@ -30,6 +31,8 @@ pub(super) struct FieldAccess {
     /// A paired transfer has a single PC. ARC sites are listed separately.
     pub(super) instructions: Vec<u64>,
     pub(super) calls: Vec<(u64, String)>,
+    #[serde(skip)]
+    pub(super) ownership_helper: Option<(u64, Helper)>,
 }
 
 // A label or a stub-shaped instruction sequence alone cannot identify the
@@ -40,30 +43,7 @@ fn runtime<'a>(
     table: &'a FixupTable,
     pc: u64,
 ) -> Option<&'a str> {
-    if !md.meta.in_section(pc, "__stubs") && !md.meta.in_section(pc, "__auth_stubs") {
-        return None;
-    }
-    let arm = md.meta.is_arm64();
-    let bytes = image.read_mapped_bytes(pc, if arm { 12 } else { 6 }).ok()?;
-    let (StubKind::GotLoad { slot } | StubKind::AuthGotLoad { slot }) =
-        decode_stub(arm, pc, &bytes.bytes)?
-    else {
-        return None;
-    };
-    let FixupTarget::Bind { import, addend: 0 } = table.at(slot)?.target else {
-        return None;
-    };
-    let row = table.import(import)?;
-    if row.weak
-        || row.addend != 0
-        || !matches!(
-            row.library.as_deref()?,
-            "/usr/lib/swift/libswiftCore.dylib" | "@rpath/libswiftCore.dylib"
-        )
-    {
-        return None;
-    }
-    row.name.as_deref()
+    crate::swift::runtime_symbol(image, &md.meta, table, pc)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +196,7 @@ struct Proof {
     weak: bool,
     instructions: Vec<u64>,
     calls: Vec<(u64, String)>,
+    ownership_helper: Option<(u64, Helper)>,
 }
 impl Proof {
     fn record(&mut self, pc: u64) {
@@ -228,7 +209,7 @@ impl Proof {
         if self.calls.len() != 1
             || self.loads.contains(&n)
             || !self.stores.is_empty()
-            || (n != base + 8 && (self.write || n != base))
+            || (n != base + 8 && n != base)
         {
             return None;
         }
@@ -255,10 +236,10 @@ impl Proof {
             }
             SelfAt(n) if self.write && self.calls.len() == 1 => {
                 let base = self.offset?;
-                // A plain word has no old bridge object to release. A String
-                // requires the old high word before either half is replaced.
+                // A String needs the old high word, an optional closure both
+                // old words. The ownership call below distinguishes them.
                 let single = self.loads.is_empty() && n == base && word == Input(0);
-                let paired = self.loads == [base + 8]
+                let paired = self.loads.contains(&(base + 8))
                     && ((n == base && word == Input(0)) || (n == base + 8 && word == Input(1)));
                 if !(single || paired) || self.stores.contains(&n) {
                     return None;
@@ -270,63 +251,96 @@ impl Proof {
         }
         Some(())
     }
-    fn call(&mut self, state: &mut State<'_>, abi: &Abi, name: &str, pc: u64) -> Option<()> {
+    fn call(
+        &mut self,
+        state: &mut State<'_>,
+        abi: &Abi,
+        name: &str,
+        pc: u64,
+        helper: Option<Helper>,
+    ) -> Option<()> {
         let sp = state.sp(abi)?;
         if sp.rem_euclid(16) != if abi.arm { 0 } else { 8 } {
             return None;
         }
         let [arg, second, mode, context] = abi.args.map(|r| state.get(r));
         let empty = self.loads.is_empty() && self.stores.is_empty();
-        let result = match (self.calls.len(), name) {
-            (0, "_swift_beginAccess") => {
-                let SelfAt(n) = arg? else { return None };
-                let Frame(b) = second? else { return None };
-                if u32::try_from(n).is_err()
-                    || n % 8 != 0
-                    || b < sp
-                    || b > -24
-                    || b % 8 != 0
-                    || state.stack.range(b..b + 24).next().is_some()
-                    || mode != Some(Immediate(u64::from(self.write)))
-                    || context != Some(Immediate(0))
-                {
-                    return None;
+        let result = if let Some(helper) = helper {
+            let base = self.offset?;
+            if self.calls.len() != 1
+                || self.loads.len() != 2
+                || self.stores.len() != if self.write { 2 } else { 0 }
+                || name
+                    != if self.write {
+                        "_swift_release"
+                    } else {
+                        "_swift_retain"
+                    }
+                || arg != Some(Field(base))
+                || second != Some(Field(base + 8))
+            {
+                return None;
+            }
+            self.ownership_helper = Some((pc, helper));
+            None
+        } else {
+            match (self.calls.len(), name) {
+                (0, "_swift_beginAccess") => {
+                    let SelfAt(n) = arg? else { return None };
+                    let Frame(b) = second? else { return None };
+                    if u32::try_from(n).is_err()
+                        || n % 8 != 0
+                        || b < sp
+                        || b > -24
+                        || b % 8 != 0
+                        || state.stack.range(b..b + 24).next().is_some()
+                        || mode != Some(Immediate(u64::from(self.write)))
+                        || context != Some(Immediate(0))
+                    {
+                        return None;
+                    }
+                    self.offset = Some(n);
+                    self.buffer = Some(b);
+                    None
                 }
-                self.offset = Some(n);
-                self.buffer = Some(b);
-                None
+                (1, "_swift_bridgeObjectRetain")
+                    if !self.write
+                        && self.loads.len() == 2
+                        && arg == Some(Field(self.offset? + 8)) =>
+                {
+                    arg
+                }
+                (1, "_swift_bridgeObjectRelease")
+                    if self.write
+                        && self.loads == [self.offset? + 8]
+                        && self.stores.len() == 2
+                        && arg == Some(Field(self.offset? + 8)) =>
+                {
+                    None
+                }
+                (1, "_swift_weakLoadStrong")
+                    if !self.write && empty && arg == Some(SelfAt(self.offset?)) =>
+                {
+                    self.weak = true;
+                    self.record(pc);
+                    Some(WeakResult)
+                }
+                (1, "_swift_weakAssign")
+                    if self.write
+                        && empty
+                        && arg == Some(SelfAt(self.offset?))
+                        && second == Some(Input(0)) =>
+                {
+                    self.weak = true;
+                    self.record(pc);
+                    None
+                }
+                (2, "_swift_release") if self.write && self.weak && arg == Some(Input(0)) => None,
+                _ => return None,
             }
-            (1, "_swift_bridgeObjectRetain")
-                if !self.write && self.loads.len() == 2 && arg == Some(Field(self.offset? + 8)) =>
-            {
-                arg
-            }
-            (1, "_swift_bridgeObjectRelease")
-                if self.write && self.stores.len() == 2 && arg == Some(Field(self.offset? + 8)) =>
-            {
-                None
-            }
-            (1, "_swift_weakLoadStrong")
-                if !self.write && empty && arg == Some(SelfAt(self.offset?)) =>
-            {
-                self.weak = true;
-                self.record(pc);
-                Some(WeakResult)
-            }
-            (1, "_swift_weakAssign")
-                if self.write
-                    && empty
-                    && arg == Some(SelfAt(self.offset?))
-                    && second == Some(Input(0)) =>
-            {
-                self.weak = true;
-                self.record(pc);
-                None
-            }
-            (2, "_swift_release") if self.write && self.weak && arg == Some(Input(0)) => None,
-            _ => return None,
         };
-        self.calls.push((pc, name.into()));
+        self.calls
+            .push((helper.map_or(pc, |h| h.tail), name.into()));
         state
             .regs
             .retain(|r, _| *r == abi.sp || abi.saved.contains(r));
@@ -449,7 +463,7 @@ fn prove<'a>(
     ir: &FunctionIr,
     arm: bool,
     write: bool,
-    resolve: impl Fn(u64) -> Option<&'a str>,
+    resolve: impl Fn(u64) -> Option<(&'a str, Option<Helper>)>,
 ) -> Option<Proof> {
     let [block] = ir.blocks.as_slice() else {
         return None;
@@ -506,7 +520,8 @@ fn prove<'a>(
                 })
                 && *link_address == arm.then_some(next) =>
             {
-                proof.call(&mut state, &abi, resolve(*address)?, ins.address)?;
+                let (name, helper) = resolve(*address)?;
+                proof.call(&mut state, &abi, name, ins.address, helper)?;
             }
             _ if ins.status != LiftStatus::Exact => return None,
             [effect @ (Effect::Return { .. } | Effect::RegisterReturn { .. })] => {
@@ -597,6 +612,10 @@ fn link(
         ) {
             return None;
         }
+    } else if proof.ownership_helper.is_some() {
+        if !crate::demangle_swift::optional_native_function(&t.mangled, name) {
+            return None;
+        }
     } else if name != "Swift.String" {
         return None;
     }
@@ -609,6 +628,7 @@ fn link(
         weak: proof.weak,
         instructions: proof.instructions,
         calls: proof.calls,
+        ownership_helper: proof.ownership_helper,
     })
 }
 
@@ -659,6 +679,11 @@ pub(super) fn infer(
     let ir = ir::lift_function(&graph);
     let proof = prove(&ir, md.meta.is_arm64(), write, |addr| {
         runtime(image, md, &table, addr)
+            .map(|name| (name, None))
+            .or_else(|| {
+                let (name, helper) = optional_closure::resolve(image, md, &table, addr)?;
+                Some((name, Some(helper)))
+            })
     })?;
     link(proof, md, class, ty)
 }
@@ -717,7 +742,7 @@ mod tests {
             }
         }
         assert_eq!(ir.opaque_count, 0, "{code:?}");
-        prove(&ir, arm, write, |target| calls.get(&target).copied())
+        prove(&ir, arm, write, |target| Some((*calls.get(&target)?, None)))
     }
 
     #[test]
@@ -875,6 +900,24 @@ mod tests {
                     (4, "budget", 32, 8, false, "write", WORD),
                     (6, "delegate", 48, 8, true, "read", LOAD),
                     (7, "delegate", 48, 8, true, "write", ASSIGN),
+                    (
+                        9,
+                        "onChange",
+                        56,
+                        16,
+                        false,
+                        "read",
+                        &["_swift_beginAccess", "_swift_retain"][..],
+                    ),
+                    (
+                        10,
+                        "onChange",
+                        56,
+                        16,
+                        false,
+                        "write",
+                        &["_swift_beginAccess", "_swift_release"][..],
+                    ),
                 ] {
                     let m = &ty.vtable[slot];
                     let pc = m.implementation.unwrap();
@@ -891,9 +934,12 @@ mod tests {
                         ),
                         (name, offset, width, weak, access)
                     );
+                    assert_eq!(hit.ownership_helper.is_some(), name == "onChange");
                     assert_eq!(
                         hit.field_type,
-                        if weak {
+                        if name == "onChange" {
+                            "Swift.Optional<@Swift.MainActor @Sendable () -> ()>"
+                        } else if weak {
                             "weak Swift.Optional<TrailBook.Board>"
                         } else if width == 8 {
                             "Swift.Int"
@@ -936,7 +982,7 @@ mod tests {
                         .state = "swift_partial";
                     assert!(run(class, &wrong).is_none());
                 }
-                for slot in [2, 5, 8, 9, 10] {
+                for slot in [2, 5, 8, 11] {
                     let m = &ty.vtable[slot];
                     assert!(
                         infer(&image, &md, m.implementation.unwrap(), class, ty, m.kind).is_none()

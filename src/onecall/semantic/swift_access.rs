@@ -166,11 +166,14 @@ pub(in crate::onecall) fn render(
         return None;
     }
     let instructions: Vec<_> = access.instructions.iter().copied().map(hex).collect();
-    Some(
-        json!({"kind":"swift_accessor","basis":"swift_accessor_ir", "language":"swift", "owner":runtime,"display_owner":owner,
+    let mut view = json!({"kind":"swift_accessor","basis":"swift_accessor_ir", "language":"swift", "owner":runtime,"display_owner":owner,
         "owner_address":hex(class.address), "swift_descriptor":hex(ty.address), "swift_class":true,"entry":hex(pc),"slot":slot,
         "name":name,"raw_name":raw,"expression":expression,"text":text, "field":field,"field_type":access.field_type,"size":access.size,"offset":access.offset,
         "field_access":{"field":field,"operation":access.access,"offset":access.offset,"size":access.size,"instruction":instructions.first()},
-        "instructions":instructions,"calls":access.calls.iter().map(|(at,s)|json!({"instruction":hex(*at),"symbol":s})).collect::<Vec<_>>() }),
-    )
+        "instructions":instructions,"calls":access.calls.iter().map(|(at,s)|json!({"instruction":hex(*at),"symbol":s})).collect::<Vec<_>>() });
+    if let Some((site, helper)) = access.ownership_helper {
+        view["ownership_helper"] = json!({"instruction":hex(site), "entry":hex(helper.entry),
+            "nil_return":hex(helper.nil_return), "tail":hex(helper.tail), "target":hex(helper.target)});
+    }
+    Some(view)
 }

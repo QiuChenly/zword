@@ -132,6 +132,61 @@ pub fn demangle_type(
     }
 }
 
+/// Confirm the storage shape from the reflection tree. Function arrows in
+/// printed text can also denote a block, C pointer or nested generic argument.
+pub(crate) fn optional_native_function(spelling: &str, expected: &str) -> bool {
+    if spelling.len() > 1024 || spelling.contains('\\') {
+        return false; // Symbolic references need an image-specific resolver.
+    }
+    let mut machine = Machine::new(spelling.as_bytes(), None);
+    if machine.type_only().as_deref() != Ok(expected) {
+        return false;
+    }
+    let [bound] = machine.stack[0].children.as_slice() else {
+        return false;
+    };
+    let [base, args] = bound.children.as_slice() else {
+        return false;
+    };
+    let [nominal] = base.children.as_slice() else {
+        return false;
+    };
+    let [module, name] = nominal.children.as_slice() else {
+        return false;
+    };
+    let [arg] = args.children.as_slice() else {
+        return false;
+    };
+    if bound.kind != K::BoundGeneric
+        || base.kind != K::Type
+        || nominal.kind != K::Enum
+        || module.kind != K::Module
+        || module.text.as_deref() != Some("Swift")
+        || name.kind != K::Identifier
+        || name.text.as_deref() != Some("Optional")
+        || args.kind != K::TypeList
+        || arg.kind != K::Type
+        || !matches!(arg.children.as_slice(), [f] if f.kind == K::FunctionType)
+    {
+        return false;
+    }
+    // Substitutions share nodes, so bound the walk independently of depth.
+    let mut pending = vec![arg];
+    for _ in 0..512 {
+        let Some(node) = pending.pop() else {
+            return true;
+        };
+        if matches!(
+            node.kind,
+            K::GenericParam | K::DependentMemberType | K::DependentGenericType
+        ) {
+            return false;
+        }
+        pending.extend(&node.children);
+    }
+    false
+}
+
 /// Decode `any P<Self.P.Member == A>` as the qualified associated type
 /// `P.Member`. The `Xj` operator supplies the concrete substitution later.
 /// Require the member's explicit protocol to match the entire protocol list.
