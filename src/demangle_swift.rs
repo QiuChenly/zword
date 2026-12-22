@@ -180,6 +180,7 @@ enum K {
     Throws,
     Async,
     Sendable,
+    GlobalActor,
     Function,
     Allocator,
     Constructor,
@@ -505,6 +506,12 @@ impl<'a> Machine<'a> {
             b'Y' => match self.next() {
                 Some(b'a') => self.node(K::Async, None, vec![]),
                 Some(b'b') => self.node(K::Sendable, None, vec![]),
+                Some(b'c') => {
+                    let actor = self
+                        .pop_kind(K::Type)
+                        .ok_or("global actor without a type")?;
+                    self.node(K::GlobalActor, None, vec![actor])
+                }
                 _ => Err("unknown Y production".into()),
             },
             b'Z' => {
@@ -966,6 +973,8 @@ impl<'a> Machine<'a> {
             } else if let Some(node) = self.pop_kind(K::Async) {
                 flags.push(node);
             } else if let Some(node) = self.pop_kind(K::Sendable) {
+                flags.push(node);
+            } else if let Some(node) = self.pop_kind(K::GlobalActor) {
                 flags.push(node);
             } else {
                 break;
@@ -1991,6 +2000,15 @@ impl Printer {
 
     /// `(labels: params) async throws -> result`.
     fn function_signature(&mut self, function: &N, labels: Option<&N>, depth: usize) -> R<()> {
+        let flags = &function.children[2..];
+        if let Some(actor) = flags.iter().find(|flag| flag.kind == K::GlobalActor) {
+            self.text("@");
+            self.node(&actor.children[0], depth)?;
+            self.text(" ");
+        }
+        if flags.iter().any(|flag| flag.kind == K::Sendable) {
+            self.text("@Sendable ");
+        }
         let params = &function.children[0].children[0].children[0];
         self.text("(");
         let elements: Vec<N> = if params.kind == K::Tuple {
@@ -2017,12 +2035,11 @@ impl Printer {
             self.node(element, depth)?;
         }
         self.text(")");
-        for flag in &function.children[2..] {
-            match flag.kind {
-                K::Async => self.text(" async"),
-                K::Throws => self.text(" throws"),
-                _ => {}
-            }
+        if flags.iter().any(|flag| flag.kind == K::Async) {
+            self.text(" async");
+        }
+        if flags.iter().any(|flag| flag.kind == K::Throws) {
+            self.text(" throws");
         }
         self.text(" -> ");
         self.node(&function.children[1].children[0], depth)?;

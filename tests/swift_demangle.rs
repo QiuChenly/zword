@@ -14,6 +14,20 @@ fn full(symbol: &str) -> String {
 }
 
 #[test]
+fn closure_fields_keep_global_actor_sendability_and_effects() {
+    for (raw, text) in [
+        ("yyYbScMYcc", "@Swift.MainActor @Sendable () -> ()"),
+        ("yyYbKScMYcc", "@Swift.MainActor @Sendable () throws -> ()"),
+        ("yyYaYbScMYcc", "@Swift.MainActor @Sendable () async -> ()"),
+        ("yyYaKc", "() async throws -> ()"),
+        ("SbyYbScMYcc", "@Swift.MainActor @Sendable () -> Swift.Bool"),
+    ] {
+        assert_eq!(demangle_type(raw.as_bytes(), 0, None).text(), Some(text));
+    }
+    assert!(demangle_type(b"yyYcc", 0, None).text().is_none());
+}
+
+#[test]
 fn swift_reference_storage_qualifiers() {
     for (suffix, spelling) in [("Xw", "weak"), ("Xo", "unowned"), ("Xu", "unowned(unsafe)")] {
         assert_eq!(
