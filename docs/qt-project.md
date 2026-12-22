@@ -32,6 +32,26 @@ python3 -I tests/fixtures/qt_project/check.py target/release/zword "$QT_SDK" /pr
 python3 -I tests/fixtures/qt_project/check.py target/release/zword "$QT_SDK" /private/tmp/panel-arm --arch arm64
 ```
 
-The fixture builds `Panel.cpp` and the generated moc translation unit at `-O2` with hidden visibility and dead stripping. It removes local and debug symbols and checks that only the explicit factory remains defined. The input library is never executed. `moc --output-json` supplies the independent class and signature reference. The unstripped build's `nm` table supplies addresses. The script checks all reflected methods and properties, inheritance, enum keys and values, repeatability, overload selection, declaration-only output, and the distinction between two shared dispatchers and an individually named implementation.
+The fixture builds `Panel.cpp` and the generated moc translation unit at `-O2` with hidden visibility and dead stripping. It removes local and debug symbols and checks that only the explicit factory remains defined. The input library is never executed. `moc --output-json` supplies the independent class and signature reference. The unstripped build's `nm` table supplies addresses. The script checks all reflected methods and properties, inheritance, enum keys and values, repeatability, overload selection and declaration-only output. In the stripped `Recovered` project, ten methods share two dispatchers. Each method used for behavior checks must have a separate `method` link in the symbol-bearing `Named` project and its own independently verified `nm` address.
 
-The behavior check covers one of ten reflected methods, `Inspector::scale`, from the symbol-bearing build. The harness accepts a restricted straight-line integer body from this self-built fixture only. It compiles that body and the original C++ source into a separate host executable against the supplied Qt SDK. It compares their results with a Python expression over 169 boundary pairs and 4096 deterministic random pairs. On an Intel host, the arm64 comparison recompiles the recovered expressions for Intel. It does not run the arm64 library or measure the behavior of the other methods.
+### Host behavior checks
+
+`Behavior.cpp` compares four recovered bodies with the original `Panel.cpp` and Qt's generated signals. The script accepts only the bundled fixture's restricted integer expressions, constant-index receiver accesses and calls to the two expected signals. It builds a separate host executable. Only native objects enter Qt. The recovered slots receive separate arrays, and a friend of the fixture classes verifies the storage indices against real member addresses before the first call.
+
+| Method | Input for each pair `(a, b)` | Native behavior compared |
+| --- | --- | --- |
+| `Inspector::scale(int,int)` | `a, b` | Return value, also checked against the original Python formula |
+| `Panel::bounded(int) const` | `a` | Return value |
+| `Panel::setLevel(int)` | `a` | Level after the write, including suppression of repeated values, and `levelChanged` |
+| `Inspector::select(int)` | `b` | Active state after the write and `activeChanged`, including repeated selections |
+
+The same object persists across 169 boundary pairs followed by 4,096 seeded random pairs. Each slot comparison checks the entire scratch array, signal count, payload and state at emission. The inferred signal calls go to recorders. The harness does not exercise the recovered signal bridges, the `QString` overload or the Qt event loop. Inferred return registers of source `void` slots are ignored.
+
+| Target image | Independent links in `Named` | Original `scale` baseline | Expanded method coverage | Matching method calls |
+| --- | --- | --- | --- | --- |
+| x86_64 | 6/10 | 1/10, 4,265/4,265 calls | 4/10 | 17,060/17,060 |
+| arm64 | 6/10 | 1/10, 4,265/4,265 calls | 4/10 | 17,060/17,060 |
+
+These results used Qt 6.8.1 and engine `cf0384a983ab` on an x86_64 host. Both target images were analyzed statically. The host compiler rebuilt the recovered bodies for x86_64 in both runs. The arm64 `setLevel` and `select(int)` fragments retained `partial` status. The expanded total includes the baseline once. Each single-argument method reuses one column of the pairs, so calls can repeat the same input.
+
+`behavior.json` records baseline and expanded results, the target and host architectures, method addresses, analysis status and per-method counts. A method earns a match only if every call agrees. `native.tsv` retains the original inputs and native results in execution order. On a mismatch the report points to the first differing line for that method. A zero signal count means the payload and emission-state columns were unused.

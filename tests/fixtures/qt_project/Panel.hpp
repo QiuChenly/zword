@@ -26,6 +26,7 @@ signals:
     void levelChanged(int value);
     void titleChanged(const QString &text);
 private:
+    friend struct FixtureLayout;
     int current = 0;
     QString caption;
     Mode mode = Mode::Compact;
@@ -43,6 +44,7 @@ public slots:
 signals:
     void activeChanged(bool active);
 private:
+    friend struct FixtureLayout;
     bool selected = false;
 };
 }
