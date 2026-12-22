@@ -192,6 +192,43 @@ def run_check(root, name, arches, command, score):
     return result
 
 
+def compare_baseline(root, engine):
+    """Re-export exactly the input files from this run with a separate store."""
+    directory = root / 'baseline'
+    directory.mkdir(mode=0o700)
+    results = {}
+    for arch in ARCHES:
+        swift = root / f'swift-{arch}'
+        cases = [(variant, swift / variant, swift / f'{variant}-1', ['--method-limit', '32'])
+                 for variant in ('Pure', 'Mixed')]
+        for suite, image in (('accessors', 'Shelves.dylib'), ('branches', 'Branching.dylib')):
+            case = root / suite / arch
+            cases.append((suite, case / image, case / 'Project', []))
+        for version in ('13', '15'):
+            case = root / 'storage' / f'{arch}-{version}'
+            cases.append((f'storage-{version}', case / 'Sample.dylib', case / 'Project', []))
+        for name, image, current, options in cases:
+            label = f'{name}-{arch}'
+            before = directory / label
+            try:
+                subprocess.run([engine, 'swift-project', image, '--store', directory / 'store',
+                                '--output', before, '--budget-ms', '60000', *options], check=True,
+                               timeout=90, stdout=subprocess.DEVNULL)
+                proc = subprocess.run([sys.executable, '-I', '-B', ROOT / 'scripts/compare-studio-views.py',
+                                       before, current], capture_output=True, timeout=30, text=True)
+                if proc.returncode not in (0, 1):
+                    raise ValueError(proc.stderr.strip() or 'comparison failed')
+                diff = json.loads(proc.stdout)
+                (directory / f'{label}.json').write_text(proc.stdout)
+                changes = [c['status'] for c in diff['changes']]
+                results[label] = {k: changes.count(k) for k in ('gained', 'changed', 'lost')}
+                results[label]['status'] = 'failed' if proc.returncode else 'passed'
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                results[label] = {'status': 'failed', 'error': str(exc)}
+            print(f'baseline {label}  {results[label]}', file=sys.stderr, flush=True)
+    return results
+
+
 def verify(args):
     root, engine = args.output, args.engine
     checks = {}
@@ -228,6 +265,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--engine', type=Path, default=ROOT / 'target/release/zword', help='trusted zword executable')
     parser.add_argument('--expect-version', help='required substring of the engine version, e.g. a commit prefix')
+    parser.add_argument('--baseline-engine', type=Path, help='trusted previous CLI for same-input expression checks')
     parser.add_argument('--qt', type=Path, help='optional Qt 6 SDK with libexec/moc and lib/QtCore.framework')
     parser.add_argument('--output', type=Path, required=True, help='new directory under an existing private parent')
     parser.add_argument('--rounds', type=int, default=3, help='Swift project exports per variant (default 3)')
@@ -243,6 +281,11 @@ def main():
         version = subprocess.check_output([args.engine, '--version'], text=True, timeout=15).strip()
         if not version.startswith('zword ') or (args.expect_version and args.expect_version not in version):
             parser.error(f'unexpected engine version {version!r}')
+        if args.baseline_engine:
+            args.baseline_engine = args.baseline_engine.resolve()
+            baseline_version = subprocess.check_output([args.baseline_engine, '--version'], text=True, timeout=15).strip()
+            if not baseline_version.startswith('zword '):
+                parser.error(f'unexpected baseline version {baseline_version!r}')
         args.output.mkdir(mode=0o700)  # Reject existing directories and symlinks before resolving.
         args.output = args.output.resolve()
     except (OSError, subprocess.SubprocessError) as error:
@@ -252,6 +295,11 @@ def main():
     status = 'failed' if 'failed' in statuses else 'partial' if 'skipped' in statuses else 'passed'
     summary = {'status': status, 'engine': version, 'host': platform.machine(), 'swift_rounds': args.rounds,
                'ratios': '[observed, total]', 'checks': checks}
+    if args.baseline_engine:
+        diffs = compare_baseline(args.output, args.baseline_engine)
+        summary['baseline'] = {'engine': baseline_version, 'projects': diffs}
+        if any(row['status'] != 'passed' for row in diffs.values()):
+            summary['status'] = status = 'failed'
     path = args.output / 'summary.json'
     path.write_text(json.dumps(summary, indent=2) + '\n')
     print(f'{status}  {path}')
