@@ -127,6 +127,13 @@ def check(cli, out, arch, reference):
     for selector in (*METHODS, NEGATIVE):
         entry = by_name[selector]
         view = entry.get('method_view') or {}
+        if selector != NEGATIVE:
+            # The first address query uses LC_FUNCTION_STARTS, without a
+            # prepared index or a preceding full-detail request.
+            cold = subprocess.check_output([cli, 'decompile', image, entry['target'], '--text',
+                                            '--store', out / ('cold-' + entry['target'])], text=True)
+            if not view.get('text') or cold.strip() != view['text'].strip():
+                failures[selector] = 'cold address query differs from project text'
         direct = invoke('decompile', entry['target'], '--detail', 'full')
         if view.get('entry') != entry['target'] or direct.get('method_view') != view:
             failures[selector] = 'direct and exported method views disagree'

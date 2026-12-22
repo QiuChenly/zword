@@ -7021,6 +7021,13 @@ fn decompile_function(
     } else {
         lookup::decompile_at_keeping_in_mode
     };
+    // A table-backed Mach-O entry can be answered before the function index
+    // exists. Preserve that fact when handing the opened image to the lifter.
+    let declared_macho = declared.as_ref().is_some_and(|image| {
+        image.info.format == "macho"
+            && matches!(image.info.architecture.as_str(), "x86_64" | "aarch64")
+            && !image.is_dyld_cache_image()
+    });
     let mut entry = entry;
     let quick = loop {
         let mut declared = declared.take();
@@ -7465,8 +7472,13 @@ fn decompile_function(
             result["import_view"] = import;
         } else if result["complete_text"] == true
             && !options.assume_entry
-            && let Some(method) =
-                semantic::infer(session, entry, &result["function"], options.max_bytes)
+            && let Some(method) = semantic::infer(
+                session,
+                entry,
+                &result["function"],
+                declared_macho,
+                options.max_bytes,
+            )
         {
             result["method_view"] = method;
         }

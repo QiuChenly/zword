@@ -180,7 +180,13 @@ pub fn display_name(raw: &str) -> Option<String> {
     Some(format!("{sign}{display} {selector}]"))
 }
 
-pub(super) fn infer(session: &Session<'_>, pc: u64, row: &Value, limit: usize) -> Option<Value> {
+pub(super) fn infer(
+    session: &Session<'_>,
+    pc: u64,
+    row: &Value,
+    declared_macho: bool,
+    limit: usize,
+) -> Option<Value> {
     if session.out_of_budget() || row["import_thunk"] == true {
         return None;
     }
@@ -196,7 +202,8 @@ pub(super) fn infer(session: &Session<'_>, pc: u64, row: &Value, limit: usize) -
     let small = helper && matches!(row["size"].as_u64(), Some(16..=128));
     let accessor = row["name"].as_str().is_none_or(|n| n.starts_with("_$s"))
         && matches!(row["size"].as_u64(), Some(8..=256));
-    if !named && !small && !accessor {
+    let unindexed = declared_macho && row.is_null();
+    if !named && !small && !accessor && !unindexed {
         return None;
     }
     let (_, image) = session.image().ok()?.as_ref().ok()?;
@@ -205,6 +212,12 @@ pub(super) fn infer(session: &Session<'_>, pc: u64, row: &Value, limit: usize) -
     }
     let meta = macho_meta_query::for_binary(session.binary_id, image);
     let md = meta.as_ref().as_ref().ok()?.as_ref()?;
+    if unindexed {
+        // No name or size hints in the fast path. Only exact runtime IMP or
+        // vtable membership may identify a method. Never start a sweep here.
+        return render(session, image, md, pc, pc, limit)
+            .or_else(|| swift_accessor(session, md, pc, None, limit));
+    }
     if named {
         return render(session, image, md, pc, pc, limit);
     }

@@ -209,6 +209,10 @@ def main():
             assert view['field_access']['operation'] == operation and view['instructions'] and view['calls']
             assert view['expression'] in (first/method['source_path']).read_text()
             assert any(f'var {field}:' in line and method['target'] in line for line in board.splitlines())
+            if label == 'getter_0':
+                cold = subprocess.check_output([args.zword.resolve(), 'decompile', image, method['target'],
+                                                '--store', out / f'{variant}-cold', '--text'], text=True)
+                assert cold.rstrip() == view['text'].rstrip(), (label, cold)
             direct = json.loads(subprocess.check_output([args.zword.resolve(), 'decompile', image, method['target'],
                                                          '--store', out/'store', '--detail', 'full']))
             assert direct['method_view'] == view, (label, direct.get('method_view'), view)
@@ -257,7 +261,7 @@ def main():
         only, = json.loads((single / 'index.json').read_text())['implementations']
         assert only['source_view'] == example['source_view']
         text = subprocess.check_output([args.zword.resolve(), 'decompile', named_image, only['target'],
-                                        '--store', named_store, '--text'], text=True)
+                                        '--store', out / f'{variant}-named-cold', '--text'], text=True)
         assert text.rstrip() == only['source_view']['text'].rstrip()
         again = subprocess.run(project + ['--output', first], capture_output=True)
         assert again.returncode != 0 and snapshot == (first / 'index.json').read_bytes()
