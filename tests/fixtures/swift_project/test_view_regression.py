@@ -61,6 +61,42 @@ class RegressionTest(unittest.TestCase):
         self.write(self.after, dict(self.rows, architecture='x86_64'), 'a')
         self.compare(2)
 
+    def test_release_gate_checks_executable_architectures_and_baseline(self):
+        verifier = runpy.run_path(str(SCRIPTS / 'verify-studio-fixtures.py'))
+        engine = self.before / 'sample'
+        engine.write_bytes(b'first build')
+        arches = ('arm64', 'x86_64')
+        checks = {name: {'status': 'passed', 'targets': {arch: {'ok': True} for arch in arches}}
+                  for name in ('accessors', 'branches', 'storage', 'cpp', 'cpp-vector')}
+        checks.update({f'{name}-{arch}': {'status': 'passed', 'targets': {arch: {'ok': True}}}
+                       for name in ('swift', 'ivars', 'abi', 'qt') for arch in arches})
+        report = {'engine': 'version', 'engine_sha256': verifier['engine_digest'](engine),
+                  'status': 'passed', 'checks': checks}
+        validate = verifier['validate_report']
+        validate(report, 'version', engine)
+        for missing in ('cpp-vector', 'qt-arm64'):
+            incomplete = copy.deepcopy(report)
+            del incomplete['checks'][missing]
+            with self.assertRaises(ValueError):
+                validate(incomplete, 'version', engine)
+        incomplete = copy.deepcopy(report)
+        del incomplete['checks']['storage']['targets']['x86_64']
+        with self.assertRaises(ValueError):
+            validate(incomplete, 'version', engine)
+        with self.assertRaises(ValueError):
+            validate(dict(report, baseline={'projects': {}}), 'version', engine)
+        engine.write_bytes(b'second build')
+        with self.assertRaises(ValueError):
+            validate(report, 'version', engine)
+
+    def test_common_addition_is_not_an_addition_on_one_arm(self):
+        checker = runpy.run_path(str(Path(__file__).with_name('check_branches.py')))
+        parse, interpret = checker['parse'], checker['interpret']
+        condition = 'arg1 > arg2 ? self->_fee : self->_balance'
+        args = [11, 5, 7, 3]
+        self.assertEqual(interpret(parse(f'return ({condition}) + arg1;'), args), 18)
+        self.assertEqual(interpret(parse(f'return {condition} + arg1;'), args), 11)
+
     def test_incomplete_and_mismatched_behavior_cannot_pass(self):
         check = runpy.run_path(str(SCRIPTS / 'verify-studio-fixtures.py'))['integer_behavior']
         path = self.before / 'behavior.json'

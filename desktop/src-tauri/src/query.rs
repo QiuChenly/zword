@@ -469,6 +469,13 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                             (&method["branch"]["instruction"], "条件跳转"),
                             (&method["branch"]["taken"], "条件成立"),
                             (&method["branch"]["fallthrough"], "条件不成立"),
+                            (&method["branch"]["merge"], "分支合流"),
+                            (
+                                &method["ownership_helper"]["instruction"],
+                                "闭包引用计数调用",
+                            ),
+                            (&method["ownership_helper"]["entry"], "闭包判空"),
+                            (&method["ownership_helper"]["nil_return"], "空闭包返回"),
                             (&method["call_site"], "桥接调用"),
                             (&method["evidence"]["type_query"], "动态类型查询"),
                             (&method["evidence"]["send"], "父类消息发送"),

@@ -211,6 +211,34 @@ fn real_ipc() {
             .find(|v| v["name"] == "budget")
             .unwrap();
         assert_eq!(field["accessors"][0]["id"], getter["id"]);
+        for (label, symbol) in [
+            ("getter_9", "_swift_retain"),
+            ("setter_10", "_swift_release"),
+        ] {
+            let method = state::rows(&decl["related"])
+                .iter()
+                .find(|m| m["name"] == label)
+                .unwrap();
+            let closure = call(
+                json!({"operation":"view","section":"swift","view":"decompile","item":method}),
+            );
+            assert_eq!(closure["sourceBasis"], "swift_accessor_ir");
+            assert!(
+                closure["source"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("self.onChange"))
+            );
+            for name in ["闭包引用计数调用", "闭包判空", "空闭包返回", symbol] {
+                let site = state::rows(&closure["related"])
+                    .iter()
+                    .find(|m| m["name"] == name)
+                    .unwrap();
+                let asm = call(
+                    json!({"operation":"view","section":"functions","view":"assembly","item":site}),
+                );
+                assert_eq!(asm["address"], site["address"]);
+            }
+        }
         let p = list("objc", "Presenter", 0);
         let c = call(
             json!({"operation":"view","section":"objc","view":"declaration","item":p["items"][0]}),
@@ -338,6 +366,37 @@ fn real_ipc() {
             for field in ["_balance", "_fee"] {
                 assert_eq!(links(&inspect(plan_item), field)[0]["id"], quote["id"]);
                 assert_eq!(links(&inspect(ledger_item), field)[0]["id"], charge["id"]);
+            }
+            let settle = state::rows(&plan_decl["related"])
+                .iter()
+                .find(|m| m["name"] == "settle:limit:")
+                .unwrap();
+            let joined =
+                call(json!({"operation":"view","section":"objc","view":"decompile","item":settle}));
+            assert_eq!(joined["sourceBasis"], "integer_cfg");
+            assert!(
+                joined["source"].as_str().is_some_and(
+                    |s| s.contains("(arg1 > arg2 ? self->_fee : self->_balance) + arg1")
+                ),
+                "{joined}"
+            );
+            let merge = state::rows(&joined["related"])
+                .iter()
+                .find(|item| item["name"] == "分支合流")
+                .unwrap();
+            let asm = call(
+                json!({"operation":"view","section":"functions","view":"assembly","item":merge}),
+            );
+            assert_eq!(asm["address"], merge["address"]);
+            for field in ["_balance", "_fee"] {
+                let readers = links(&inspect(plan_item), field);
+                for method in [quote, settle] {
+                    assert!(
+                        state::rows(&readers)
+                            .iter()
+                            .any(|row| row["id"] == method["id"])
+                    );
+                }
             }
             let title = links(&decl, "_label");
             assert_eq!(state::rows(&title).len(), 2);

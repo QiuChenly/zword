@@ -28,7 +28,7 @@ The first two commands generate an optimized mixed library and remove local and 
 
 ## Expression regression
 
-`check.py` compares the same six Board accessors in stripped and symbol-bearing Pure and Mixed builds. Each project is exported before the direct address queries. The exported view must equal the direct result, including transfer sites and runtime calls. For named builds `xcrun nm -n` independently checks the symbol at each address. An unnamed entry must not acquire a synthetic original symbol.
+`check.py` compares the same eight Board accessors in stripped and symbol-bearing Pure and Mixed builds. The optional closure getter and setter require the code pointer and context, a nil return path, and a non-nil call to the expected ownership operation. The helper entry, return, tail transfer and final runtime target remain visible in `ownership_helper`. All four modify accessors stay outside the inferred set. Each project is exported before the direct address queries. The exported view must equal the direct result, including transfer sites and runtime calls. For named builds `xcrun nm -n` independently checks the symbol at each address. An unnamed entry must not acquire a synthetic original symbol.
 
 ```sh
 mkdir -p "$HOME/Library/Caches/zword"
@@ -48,7 +48,16 @@ python3 -I tests/fixtures/swift_project/check_branches.py target/release/zword \
   "$HOME/Library/Caches/zword/branches-$(date +%s)"
 ```
 
-The Plan fixture in `Branching.m` uses strict and inclusive unsigned comparisons. Two independent return paths select different fields. The third method writes a field on one path and must retain that effect. The checker interprets the generated condition and both arms with a restricted grammar, then compares each pure method against 2,320 inputs from a separately compiled host reference. `branches.json` reports matches per method and the first counterexample. Both target libraries are only read as data. The three Plan rows stay separate from the original 13 accessors and the six Ledger methods.
+The Plan fixture in `Branching.m` has two methods with independent returns, a conditional store that must retain its effect, and `settle:limit:` with one shared addition. Empty register constraints keep the fourth method's loads on separate paths in optimized builds. The host reference uses plain Objective-C. The checker interprets the condition, both arms and any common addition with a restricted grammar, then compares each pure method against 2,320 host inputs. `branches.json` reports matches per method and the first counterexample. Both target libraries are only read as data. The four Plan rows stay separate from the original 13 accessors and the six Ledger methods.
+
+## Swift metadata accessors
+
+```sh
+python3 -I tests/fixtures/swift_project/check_storage.py target/release/zword \
+  "$HOME/Library/Caches/zword/storage-$(date +%s)"
+```
+
+Both architectures target macOS 13 and 15. The three `Snapshot` fields must have complete generic types. The earlier target also checks the constructor and helper evidence for one imported argument and two local type records. An additional static copy names a different provider for the same constructor symbol. All three fields must stay partial in this copy. The opaque callback, anonymous record and vector register checks describe storage independently of the Swift results.
 
 ## Scoring
 

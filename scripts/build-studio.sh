@@ -17,28 +17,22 @@ export CARGO_TARGET_DIR=${ZWORD_DESKTOP_TARGET:-"$cache/desktop"}
 if [ "$CARGO_TARGET_DIR" = "$engine_target" ]; then printf '%s\n' 'Choose a separate ZWORD_DESKTOP_TARGET.' >&2; exit 1; fi
 version=$("$ZWORD_ENGINE" --version)
 # Optional release gate. A successful build does not imply a passing report.
-if [ -n "${ZWORD_VERIFY_REPORT:-}" ]; then
-  python3 -I -B - "$ZWORD_VERIFY_REPORT" "$version" <<'PY' || exit 1
+check_studio_report() {
+  [ -n "${ZWORD_VERIFY_REPORT:-}" ] || return 0
+  python3 -I -B - "$ZWORD_VERIFY_REPORT" "$version" "$1" <<'PY' || exit 1
 import json
 from pathlib import Path
+import runpy
 import sys
 
-report = json.loads(Path(sys.argv[1]).read_text())
-checks = report.get('checks', {})
-required = {'accessors', 'branches', 'cpp', 'storage'} | {
-    f'{suite}-{arch}' for suite in ('swift', 'ivars', 'abi', 'qt') for arch in ('x86_64', 'arm64')}
-if (report.get('engine') != sys.argv[2] or report.get('status') != 'passed'
-        or not required.issubset(checks) or any(r.get('status') != 'passed' for r in checks.values())):
-    sys.exit('Studio report is incomplete, failed or for a different engine version')
-if 'baseline' in report:
-    projects = report['baseline']['projects']
-    labels = {f'{case}-{arch}' for case in ('Pure', 'Mixed', 'accessors', 'branches', 'storage-13', 'storage-15')
-              for arch in ('x86_64', 'arm64')}
-    if not labels.issubset(projects) or any(r.get('status') != 'passed' or r.get('lost') != 0
-                                           for r in projects.values()):
-        sys.exit('Studio baseline comparison is incomplete or lost expressions')
+validate = runpy.run_path('scripts/verify-studio-fixtures.py')['validate_report']
+try:
+    validate(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2], sys.argv[3])
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    sys.exit(f'Invalid Studio report: {error}')
 PY
-fi
+}
+check_studio_report "$ZWORD_ENGINE"
 if [ ! -x desktop/node_modules/.bin/tauri ]; then npm --prefix desktop ci; fi
 (cd desktop && npm exec -- tauri build --bundles app --no-sign)
 dest="$root/target/release"
@@ -46,6 +40,8 @@ mkdir -p "$dest"
 work=$(mktemp -d "$root/target/studio-install.XXXXXXXX")
 app="$work/Zword Studio.app"
 ditto "$CARGO_TARGET_DIR/release/bundle/macos/Zword Studio.app" "$app"
+# Check the staged executable before ad-hoc signing changes its bytes.
+check_studio_report "$app/Contents/MacOS/zword"
 codesign --force --sign - "$app/Contents/MacOS/zword"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"

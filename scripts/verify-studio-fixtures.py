@@ -8,6 +8,7 @@ Exit 0 means all requested checks passed, 1 means a check failed, 2 means a
 usage or preflight error. Omitting --qt records a partial run.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import platform
@@ -20,6 +21,34 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / 'tests' / 'fixtures'
 SWIFT = FIXTURES / 'swift_project'
 ARCHES = ('x86_64', 'arm64')
+
+
+def engine_digest(engine):
+    digest = hashlib.sha256()
+    with Path(engine).open('rb') as binary:
+        for chunk in iter(lambda: binary.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_report(report, version, engine):
+    """Validate the optional packaging gate against the actual CLI on disk."""
+    checks = report.get('checks', {})
+    required = {suite: set(ARCHES) for suite in ('accessors', 'branches', 'cpp', 'cpp-vector', 'storage')}
+    required.update({f'{suite}-{arch}': {arch} for suite in ('swift', 'ivars', 'abi', 'qt') for arch in ARCHES})
+    if (report.get('engine') != version or report.get('status') != 'passed'
+            or any(r.get('status') != 'passed' for r in checks.values())
+            or any(set(checks.get(key, {}).get('targets', {})) != targets for key, targets in required.items())):
+        raise ValueError('Studio report is incomplete, failed or for a different engine version')
+    if report.get('engine_sha256') != engine_digest(engine):
+        raise ValueError('Studio report does not match the tested executable')
+    if 'baseline' in report:
+        projects = report['baseline']['projects']
+        labels = {f'{case}-{arch}' for case in ('Pure', 'Mixed', 'accessors', 'branches', 'storage-13', 'storage-15')
+                  for arch in ARCHES}
+        if not labels.issubset(projects) or any(r.get('status') != 'passed' or r.get('lost') != 0
+                                               for r in projects.values()):
+            raise ValueError('Studio baseline comparison is incomplete or lost expressions')
 
 
 def index(folder, arch):
@@ -79,9 +108,15 @@ def storage_score(folder, arch, log):
         resolved, total, matched, count = numbers(
             log, rf'^{tag} mutex (\d+) / (\d+), storage (\d+) / (\d+), expressions ')
         data = index(folder / tag / 'Project', arch)
-        # A partial Mutex type is allowed on macOS 13 and stays in the denominator.
+        if (resolved, total, matched, count) != (3, 3, 3, 3):
+            raise ValueError(f'incomplete storage evidence for {tag}')
         result[deployment] = {'mutex_types': [resolved, total], 'storage': [matched, count],
                               'methods': swift_methods(data)}
+        if deployment == '13':
+            rejected = numbers(log, rf'^{arch} unexpected provider rejected (\d+) / (\d+)$')
+            if rejected != [3, 3]:
+                raise ValueError(f'unexpected provider accepted for {tag}')
+            result[deployment]['wrong_provider_rejected'] = rejected
     return result
 
 
@@ -100,14 +135,14 @@ def integer_behavior(path, expected, total):
 
 def branch_score(folder, arch, log):
     data = index(folder / arch / 'Project', arch)
-    expected = {'quote:limit:', 'change:limit:'}
+    expected = {'quote:limit:', 'change:limit:', 'settle:limit:'}
     methods = swift_methods(data)
     negatives, = numbers(log, rf'^{arch} branch comparisons .* negative controls (\d+)$')
-    if (methods['all_expression_rows'] != [2, 3] or negatives != 1 or
+    if (methods['all_expression_rows'] != [3, 4] or negatives != 1 or
             {m['method'] for m in data['implementations'] if m.get('source_path')} != expected):
         raise ValueError('inconsistent conditional method coverage')
     return {'methods': methods, 'negative_controls': negatives,
-            'branch_host_oracle': integer_behavior(folder / arch / 'branches.json', expected, 3)}
+            'branch_host_oracle': integer_behavior(folder / arch / 'branches.json', expected, 4)}
 
 
 def accessor_score(folder, arch, log):
@@ -139,6 +174,17 @@ def cpp_score(folder, arch, log):
             'virtual_slots': score['slots'], 'complete_methods': score['complete'],
             'host_behavior': {'methods_compared': [compared, score['behavior'][1]],
                               'methods_matching': score['behavior'], 'vectors': score['vectors']}}
+
+
+def vector_score(folder, arch, log):
+    score = json.loads((folder / arch / 'score.json').read_text())
+    expected = {'bases': 2, 'slots': 3, 'symbol_overriders': 2, 'storage_words': 3,
+                'host_calls': 3 * 8 * 258}
+    distinct, cases = score['length_differs_from_capacity']
+    if (score['architecture'] != arch or cases != 8 * 258 or not 0 < distinct <= cases
+            or any(score[key] != [count, count] for key, count in expected.items())):
+        raise ValueError(f'inconsistent vector coverage for {arch}')
+    return score
 
 
 def qt_score(folder, arch, log):
@@ -246,6 +292,8 @@ def verify(args):
     check('accessors', ARCHES, [SWIFT / 'check_accessors.py', engine, root / 'accessors'], accessor_score)
     check('branches', ARCHES, [SWIFT / 'check_branches.py', engine, root / 'branches'], branch_score)
     check('cpp', ARCHES, [FIXTURES / 'cpp_recovery/check.py', engine, root / 'cpp'], cpp_score)
+    check('cpp-vector', ARCHES, [FIXTURES / 'cpp_recovery/check_vector.py', engine, root / 'cpp-vector'],
+          vector_score)
     check('storage', ARCHES, [SWIFT / 'check_storage.py', engine, root / 'storage'], storage_score)
     for arch in ARCHES:
         swift, ivars, qt = (f'{suite}-{arch}' for suite in ('swift', 'ivars', 'qt'))
@@ -278,6 +326,7 @@ def main():
             parser.error('--qt must contain libexec/moc and lib/QtCore.framework')
     args.engine = args.engine.resolve()
     try:
+        digest = engine_digest(args.engine)
         version = subprocess.check_output([args.engine, '--version'], text=True, timeout=15).strip()
         if not version.startswith('zword ') or (args.expect_version and args.expect_version not in version):
             parser.error(f'unexpected engine version {version!r}')
@@ -294,12 +343,15 @@ def main():
     statuses = {item['status'] for item in checks.values()}
     status = 'failed' if 'failed' in statuses else 'partial' if 'skipped' in statuses else 'passed'
     summary = {'status': status, 'engine': version, 'host': platform.machine(), 'swift_rounds': args.rounds,
-               'ratios': '[observed, total]', 'checks': checks}
+               'engine_sha256': digest, 'ratios': '[observed, total]', 'checks': checks}
     if args.baseline_engine:
         diffs = compare_baseline(args.output, args.baseline_engine)
         summary['baseline'] = {'engine': baseline_version, 'projects': diffs}
         if any(row['status'] != 'passed' for row in diffs.values()):
             summary['status'] = status = 'failed'
+    if engine_digest(args.engine) != digest:
+        summary['status'] = status = 'failed'
+        summary['error'] = 'engine executable changed during verification'
     path = args.output / 'summary.json'
     path.write_text(json.dumps(summary, indent=2) + '\n')
     print(f'{status}  {path}')
