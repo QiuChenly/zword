@@ -207,6 +207,7 @@ pub mod pe_import_calls;
 pub mod pe_metadata;
 pub mod pe_resource_links;
 pub mod pe_resources;
+pub mod qt;
 pub mod quick_refs;
 mod r5900;
 pub mod raw_firmware;

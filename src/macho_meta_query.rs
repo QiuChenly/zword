@@ -84,38 +84,59 @@ pub fn read_image(image: &Image) -> Result<Option<ImageMetadata>, String> {
     if image.info.format != "macho" {
         return Ok(None);
     }
-    let header_segment = image
+    let read = mapped_reader(image);
+    let meta = MachoMeta::parse(&load_commands(image)?, &mut mapped_reader(image))?;
+    let fixups = image.macho_fixups();
+    let pointers = pointer_source(&meta, fixups.as_deref());
+    let mut objc = objc::parse(&meta, pointers.as_ref());
+    objc::ivar_layout::observe_getters(&mut objc, &meta, &read);
+    let swift = swift::parse_with_code(&meta, pointers.as_ref(), Some(&read));
+    drop(pointers);
+    Ok(Some(ImageMetadata { meta, objc, swift }))
+}
+
+fn mapped_reader(image: &Image) -> impl Fn(u64, usize) -> Option<Vec<u8>> + '_ {
+    |address, length| {
+        image
+            .read_mapped_bytes(address, length)
+            .ok()
+            .map(|mapped| mapped.bytes)
+    }
+}
+
+pub(crate) fn qt_sections(image: &Image) -> Result<MachoMeta, String> {
+    if image.info.format != "macho" {
+        return Err("expected a 64-bit Mach-O image".into());
+    }
+    MachoMeta::parse_qt(&load_commands(image)?, &mut mapped_reader(image))
+}
+
+fn load_commands(image: &Image) -> Result<Vec<u8>, String> {
+    let base = image
         .info
         .segments
         .iter()
         .filter(|segment| segment.file_size > 0)
         .min_by_key(|segment| segment.file_offset)
-        .ok_or("the image has no file-backed segment")?;
-    let base = header_segment.address;
-    let read = |address: u64, length: usize| -> Option<Vec<u8>> {
-        image
-            .read_mapped_bytes(address, length)
-            .ok()
-            .map(|mapped| mapped.bytes)
-    };
+        .ok_or("the image has no file-backed segment")?
+        .address;
+    let read = mapped_reader(image);
     let first = read(base, 32).ok_or("the Mach-O header is not readable")?;
     let commands = u32::from_le_bytes(first[20..24].try_into().unwrap_or([0; 4])) as usize;
     ensure_size(32 + commands)?;
     let mut header = Vec::with_capacity(32 + commands);
     while header.len() < 32 + commands {
         let length = (32 + commands - header.len()).min(4096);
-        let chunk =
-            read(base + header.len() as u64, length).ok_or("load commands are not readable")?;
+        let at = base
+            .checked_add(header.len() as u64)
+            .ok_or("load command address overflow")?;
+        let chunk = read(at, length).ok_or("load commands are not readable")?;
+        if chunk.len() != length {
+            return Err("truncated load commands".into());
+        }
         header.extend_from_slice(&chunk);
     }
-    let mut reader = |address: u64, length: usize| read(address, length);
-    let meta = MachoMeta::parse(&header, &mut reader)?;
-    let fixups = image.macho_fixups();
-    let pointers = pointer_source(&meta, fixups.as_deref());
-    let objc = objc::parse(&meta, pointers.as_ref());
-    let swift = swift::parse(&meta, pointers.as_ref());
-    drop(pointers);
-    Ok(Some(ImageMetadata { meta, objc, swift }))
+    Ok(header)
 }
 
 fn ensure_size(size: usize) -> Result<(), String> {
@@ -504,6 +525,7 @@ pub fn answer(binary_id: &str, md: &ImageMetadata, request: &Request) -> Result<
                     "name": ivar.name,
                     "type": ivar.decoded_type.as_deref().or(ivar.types.as_deref()),
                     "encoding": ivar.types,
+                    "storage": ivar.storage,
                     "offset": ivar.offset,
                     "offset_variable": ivar.offset_slot.map(hex),
                     "size": ivar.size,

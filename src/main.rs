@@ -363,6 +363,48 @@ impl StringFilterInput {
     }
 }
 
+#[derive(Args)]
+struct ProjectArgs {
+    #[command(flatten)]
+    target: OneCallTarget,
+    /// A new directory. Existing directories are never reused.
+    #[arg(long)]
+    output: PathBuf,
+    /// Class, type or module name substring, case insensitive.
+    #[arg(long)]
+    filter: Option<String>,
+    /// Select an Objective-C selector, Swift slot or Qt method for decompilation.
+    #[arg(long)]
+    method: Option<String>,
+    /// Maximum native method implementations to decompile (0 for declarations only).
+    #[arg(long, default_value_t = 32)]
+    method_limit: usize,
+}
+
+impl ProjectArgs {
+    fn run(
+        mut self,
+        export: impl FnOnce(
+            &onecall::Session<'_>,
+            &Path,
+            Option<&str>,
+            Option<&str>,
+            usize,
+        ) -> Result<serde_json::Value>,
+    ) -> Result<()> {
+        self.target.budget_ms.get_or_insert(onecall::MAX_BUDGET_MS);
+        self.target.run(|session| {
+            export(
+                session,
+                &self.output,
+                self.filter.as_deref(),
+                self.method.as_deref(),
+                self.method_limit,
+            )
+        })
+    }
+}
+
 /// A binary named by ID or by file path, with the preparation budget.
 #[derive(Args)]
 struct OneCallTarget {
@@ -1959,22 +2001,10 @@ enum Command {
         max_input_bytes: u64,
     },
     /// Recover Swift declarations and a searchable index in a new directory.
-    SwiftProject {
-        #[command(flatten)]
-        target: OneCallTarget,
-        /// A new directory. Existing directories are never reused.
-        #[arg(long)]
-        output: PathBuf,
-        /// Qualified type or module name substring, case insensitive.
-        #[arg(long)]
-        filter: Option<String>,
-        /// Select one Objective-C selector or generated Swift slot name for decompilation.
-        #[arg(long)]
-        method: Option<String>,
-        /// Maximum native method implementations to decompile (0 for declarations only).
-        #[arg(long, default_value_t = 32)]
-        method_limit: usize,
-    },
+    SwiftProject(ProjectArgs),
+    /// Recover Qt meta-object declarations and indexed method fragments in a new directory.
+    #[command(name = "qt-project")]
+    QtProject(ProjectArgs),
     /// Objective-C and Swift metadata of a Mach-O image (classes, methods,
     /// selectors, protocols, Swift types). One call from a path.
     Metadata {
@@ -4775,24 +4805,8 @@ fn run(command: Command) -> Result<()> {
                 Ok(answer)
             })?
         }
-        Command::SwiftProject {
-            mut target,
-            output,
-            filter,
-            method,
-            method_limit,
-        } => {
-            target.budget_ms.get_or_insert(onecall::MAX_BUDGET_MS);
-            target.run(|session| {
-                onecall::swift_project::export(
-                    session,
-                    &output,
-                    filter.as_deref(),
-                    method.as_deref(),
-                    method_limit,
-                )
-            })?
-        }
+        Command::SwiftProject(args) => args.run(onecall::swift_project::export)?,
+        Command::QtProject(args) => args.run(zword::qt::export)?,
         Command::Metadata {
             target,
             kind,

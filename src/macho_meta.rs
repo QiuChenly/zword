@@ -135,6 +135,17 @@ impl MachoMeta {
     /// Parse the header and load commands in `header` (which starts with
     /// the Mach-O header) and copy the metadata sections through `read`.
     pub fn parse(header: &[u8], read: &mut VmReader<'_>) -> Result<Self, String> {
+        Self::parse_sections(header, read, false)
+    }
+
+    /// Qt-only view for an explicit moc query. A plain C++ image has no
+    /// Objective-C or Swift runtime lists. Keep the ordinary parser's budget
+    /// and overlap checks while copying only sections used by moc.
+    pub fn parse_qt(header: &[u8], read: &mut VmReader<'_>) -> Result<Self, String> {
+        Self::parse_sections(header, read, true)
+    }
+
+    fn parse_sections(header: &[u8], read: &mut VmReader<'_>, qt: bool) -> Result<Self, String> {
         if u32_le(header, 0) != Some(MH_MAGIC_64) {
             return Err("not a 64-bit little-endian Mach-O header".into());
         }
@@ -215,10 +226,11 @@ impl MachoMeta {
             }
             offset += size;
         }
-        // Images without Objective-C or Swift runtime sections copy nothing.
-        let runtime = meta.sections.iter().any(|section| {
-            section.name.starts_with("__objc_") || section.name.starts_with("__swift5_")
-        });
+        // Ordinary queries skip copies for images without runtime lists.
+        let runtime = qt
+            || meta.sections.iter().any(|section| {
+                section.name.starts_with("__objc_") || section.name.starts_with("__swift5_")
+            });
         let mut total = 0_u64;
         // VM ranges already copied, start to end. Sections of a well-formed
         // image never overlap, but a hostile table can name one range in
@@ -243,7 +255,10 @@ impl MachoMeta {
         order.sort_by_key(|&i| deferred(&meta.sections[i]));
         for index in order {
             let section = &meta.sections[index];
-            if !wanted(&section.segment, &section.name, section.flags) || section.size == 0 {
+            if !wanted(&section.segment, &section.name, section.flags)
+                || section.size == 0
+                || (qt && !matches!(section.name.as_str(), "__const" | "__data"))
+            {
                 continue;
             }
             let end = section.address.saturating_add(section.size);

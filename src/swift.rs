@@ -17,6 +17,9 @@
 //! Mangled type names are demangled with [`crate::demangle_swift`]; a name
 //! the demangler does not cover is kept raw with an explicit state.
 
+mod accessor;
+pub use accessor::AccessorType;
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,6 +68,9 @@ pub fn kind_name(kind: u8) -> &'static str {
 pub struct TypeName {
     /// The mangled bytes, symbolic references shown as `\x01{target}`.
     pub mangled: String,
+    /// Static evidence for the modern runtime path of a type accessor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accessor: Option<AccessorType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub demangled: Option<String>,
     /// `swift`, `swift_partial` or `none`.
@@ -275,6 +281,8 @@ pub struct SwiftMetadata {
 struct Parser<'a> {
     meta: &'a MachoMeta,
     pointers: &'a dyn PointerSource,
+    read_code: Option<&'a CodeReader<'a>>,
+    accessor_budget: Cell<usize>,
     warnings: BTreeSet<String>,
     /// Field descriptor address to the descriptor's own type name.
     names: BTreeMap<u64, Option<String>>,
@@ -339,7 +347,20 @@ impl<'a> Parser<'a> {
             self.steps.set(0);
         }
         let resolver = |kind: u8, target: u64| self.resolve_symbolic(kind, target);
-        let demangled = demangle_swift::demangle_type(bytes, address, Some(&resolver));
+        let accessor = if bytes.len() == 5 && bytes[0] == 0x09 && self.accessor_budget.get() != 0 {
+            self.accessor_budget.set(self.accessor_budget.get() - 1);
+            self.read_code.and_then(|read| {
+                let pc = self.meta.relative_nonnull(address.checked_add(1)?)??;
+                accessor::resolve(self.meta, self.pointers, read, pc)
+            })
+        } else {
+            None
+        };
+        let (spelling, origin) = match &accessor {
+            Some(a) => (self.meta.bytes(a.type_ref, a.length)?, a.type_ref),
+            None => (bytes, address),
+        };
+        let demangled = demangle_swift::demangle_type(spelling, origin, Some(&resolver));
         let mut mangled = String::new();
         let mut at = 0;
         while at < bytes.len() {
@@ -362,6 +383,7 @@ impl<'a> Parser<'a> {
         }
         Some(TypeName {
             mangled,
+            accessor,
             state: demangled.state(),
             demangled: demangled.text().map(str::to_owned),
         })
@@ -979,6 +1001,16 @@ impl<'a> Parser<'a> {
 
 /// Read the Swift metadata of `meta` with `pointers`.
 pub fn parse(meta: &MachoMeta, pointers: &dyn PointerSource) -> SwiftMetadata {
+    parse_with_code(meta, pointers, None)
+}
+
+type CodeReader<'a> = dyn Fn(u64, usize) -> Option<Vec<u8>> + 'a;
+
+pub(crate) fn parse_with_code(
+    meta: &MachoMeta,
+    pointers: &dyn PointerSource,
+    read_code: Option<&CodeReader<'_>>,
+) -> SwiftMetadata {
     let mut out = SwiftMetadata::default();
     for section in &meta.sections {
         if section.name.starts_with("__swift5_") {
@@ -991,6 +1023,9 @@ pub fn parse(meta: &MachoMeta, pointers: &dyn PointerSource) -> SwiftMetadata {
     let mut parser = Parser {
         meta,
         pointers,
+        read_code,
+        // Each optional accessor read is at most 48 bytes, never a full code section.
+        accessor_budget: Cell::new(4096),
         warnings: BTreeSet::new(),
         names: BTreeMap::new(),
         nesting: Cell::new(0),

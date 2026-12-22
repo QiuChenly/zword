@@ -23,6 +23,7 @@ use serde::Serialize;
 use crate::dyld_code::{SelectorAt, StubKind, decode_objc_stub};
 use crate::macho_meta::{MachoMeta, MetaStatus, PointerSource, PtrRead};
 use crate::objc_types;
+pub mod ivar_layout;
 
 /// Classes, categories or protocols read from one list section.
 pub const MAX_LIST_ENTRIES: usize = 262_144;
@@ -137,6 +138,8 @@ pub struct ObjcIvar {
     pub types: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoded_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<ivar_layout::Storage>,
     /// Address of the ivar offset variable (in `__objc_ivar`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_slot: Option<u64>,
@@ -653,17 +656,25 @@ impl<'a> Parser<'a> {
                 continue;
             };
             let alignment_raw = self.meta.u32(entry + 24).unwrap_or(0);
+            let size = self.meta.u32(entry + 28).unwrap_or(0);
+            let alignment = if alignment_raw == u32::MAX {
+                8
+            } else {
+                1_u32.checked_shl(alignment_raw).unwrap_or(0)
+            };
+            let decoded_type = types.as_deref().and_then(objc_types::decode);
+            let storage = types
+                .as_deref()
+                .filter(|_| decoded_type.is_none())
+                .and_then(|raw| ivar_layout::encoded(raw, size, alignment));
             out.push(ObjcIvar {
-                decoded_type: types.as_deref().and_then(objc_types::decode),
+                decoded_type,
+                storage,
                 types,
                 offset: offset_slot.and_then(|slot| self.meta.u32(slot)),
                 offset_slot,
-                size: self.meta.u32(entry + 28).unwrap_or(0),
-                alignment: if alignment_raw == u32::MAX {
-                    8
-                } else {
-                    1_u32.checked_shl(alignment_raw).unwrap_or(0)
-                },
+                size,
+                alignment,
                 name,
             });
         }

@@ -137,6 +137,7 @@ class Slice:
         if (magic, kind) != (0xfeedfacf, cpu) or ncmds > 16384:
             raise ValueError('unsupported or mismatched Mach-O slice')
         self.data = data
+        self.arch = arch
         self.segments = []
         pos = base + 32
         for _ in range(ncmds):
@@ -193,6 +194,49 @@ def apple_fixups(path, arch):
     return fixups, imports
 
 
+def accessor_typeref(image, pc):
+    """Use Xcode's disassembler to follow the second argument of a type lookup."""
+    import ctypes as c
+    lib = c.CDLL(str(Path(apple('--find', 'clang').strip()).parent.parent / 'lib/libLTO.dylib'))
+    lib.lto_initialize_disassembler()
+    ptr = c.c_void_p
+    lib.LLVMCreateDisasm.argtypes = [c.c_char_p, ptr, c.c_int, ptr, ptr]
+    lib.LLVMCreateDisasm.restype = ptr
+    lib.LLVMDisasmInstruction.argtypes = [ptr, ptr, c.c_uint64, c.c_uint64, ptr, c.c_size_t]
+    lib.LLVMDisasmInstruction.restype = c.c_size_t
+    lib.LLVMDisasmDispose.argtypes = [ptr]
+    lib.LLVMDisasmDispose.restype = None
+    decoder = lib.LLVMCreateDisasm((image.arch + '-apple-darwin').encode(), None, 0, None, None)
+    if not decoder:
+        raise ValueError('missing LLVM decoder')
+    try:
+        buf = c.create_string_buffer(256)
+        code = c.create_string_buffer(image.read(pc, 48))
+        pos, page, record = 0, None, None
+        while pos < 48:
+            n = lib.LLVMDisasmInstruction(decoder, c.addressof(code) + pos, 48 - pos, pc + pos, buf, 256)
+            if not n:
+                break
+            insn = ' '.join(buf.value.decode().split())
+            if m := re.fullmatch(r'leaq (-?\d+)\(%rip\), %rsi', insn):
+                record = pc + pos + n + int(m[1])
+            elif m := re.fullmatch(r'adrp x1, #(-?\d+)', insn):
+                page = ((pc + pos) & ~4095) + int(m[1])
+            elif page is not None and (m := re.fullmatch(r'add x1, x1, #(\d+)', insn)):
+                record = page + int(m[1])
+            elif insn.startswith(('b #', 'jmp ')) and record is not None:
+                target, length = image.relative(record), image.word(record + 4)
+                if 0 < length < 4096 and image.read(target + length, 1) == b'\0':
+                    return target
+                break
+            elif insn.startswith('ret'):
+                break
+            pos += n
+    finally:
+        lib.LLVMDisasmDispose(decoder)
+    raise ValueError('no verifiable type lookup')
+
+
 def swift_oracle(image, fixups, imports, owners):
     imported = demangle(imports.values(), types=False)
 
@@ -243,8 +287,15 @@ def swift_oracle(image, fixups, imports, owners):
             return '__C.' + raw, 'P'
         raise ValueError('unsupported symbolic reference')
 
+    @lru_cache(maxsize=4096)
+    def accessor(pc):
+        return accessor_typeref(image, pc)
+
     def substitute(addr):
         buf = image.tail(addr)
+        if len(buf) >= 6 and buf[0] == 9 and buf[5] == 0:
+            addr = accessor(image.relative(addr + 1))
+            buf = image.tail(addr)
         parts, tokens = [], {}
         # A symbolic type takes one substitution index. Its textual stand-in
         # takes an identifier and a type per context level. Translate indexed

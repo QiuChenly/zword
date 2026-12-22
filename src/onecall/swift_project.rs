@@ -13,6 +13,8 @@ use std::path::Path;
 
 #[path = "swift_layout.rs"]
 mod layout;
+#[path = "swift_view.rs"]
+mod view;
 
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
 const MAX_FRAGMENT: usize = 1024 * 1024;
@@ -148,6 +150,13 @@ fn render(
             s.push('\n');
         } else {
             let keyword = if f.is_var { "var" } else { "let" };
+            if let Some(accessor) = f.type_name.as_ref().and_then(|t| t.accessor.as_ref()) {
+                writeln!(
+                    s,
+                    "    // Noncopyable runtime path: accessor {:#x}, type record {:#x}",
+                    accessor.function, accessor.type_ref
+                )?;
+            }
             let field_type = f
                 .type_name
                 .as_ref()
@@ -172,6 +181,48 @@ fn render(
         writeln!(s, "    // {}", line(problem))?;
     }
     Ok(s)
+}
+
+fn write_partial_storage(
+    text: &mut String,
+    ivar: &crate::objc::ObjcIvar,
+    storage: &crate::objc::ivar_layout::Storage,
+) -> Result<()> {
+    use crate::objc::ivar_layout::Storage;
+    let name = line(&ivar.name);
+    let at = ivar.offset.map_or_else(String::new, |v| format!("+{v}, "));
+    match storage {
+        Storage::OpaquePointer => writeln!(
+            text,
+            "    opaque_pointer {name}; // {at}8 bytes, ^? (pointee and signature unavailable)"
+        )?,
+        Storage::VectorRegister { getter, register } => writeln!(
+            text,
+            "    vector_bits<128> {name}; // {at}16 bytes, getter {getter:#x} returns {register}, lane type unverified"
+        )?,
+        Storage::AnonymousRecord { members } => {
+            writeln!(
+                text,
+                "    struct {{ // anonymous, offsets relative to {name}"
+            )?;
+            for m in members {
+                writeln!(
+                    text,
+                    "        {} {}; // +{}, {} bytes",
+                    m.spelling,
+                    line(&m.name),
+                    m.offset,
+                    m.size
+                )?;
+            }
+            writeln!(
+                text,
+                "    }} {name}; // {at}{} bytes, opaque pointers have no prototype",
+                ivar.size
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn header_members(
@@ -208,6 +259,9 @@ fn header_members(
                 if let Some(path) = entry["body_path"].as_str() {
                     let status = entry["body_status"].as_str().unwrap_or("unverified");
                     write!(text, " · {path} ({status})")?;
+                    if let Some(source) = entry["source_path"].as_str() {
+                        write!(text, " · Swift: {source}")?;
+                    }
                 }
             }
             text.push('\n');
@@ -321,6 +375,7 @@ impl Methods<'_> {
         owner: &str,
         name: &str,
         pc: Option<u64>,
+        context: Option<view::Context<'_>>,
     ) -> Result<Value> {
         let Some(pc) = pc.filter(|pc| {
             meta.sections
@@ -372,12 +427,27 @@ impl Methods<'_> {
         entry["complete_text"] = d["complete_text"].clone();
         entry["owner"] = json!(owner);
         entry["method"] = json!(name);
-        self.bodies.push(entry.clone());
-        writeln!(
+        write!(
             self.links,
             "- [{}]({path}) · `{pc:#x}` · {state}",
             label.replace(['[', ']', '<', '>', '`', '\\'], "_")
         )?;
+        if d["complete_text"] == true
+            && let Some(ctx) = context
+            && let Some(view) = view::infer(ctx, meta.is_x86_64(), name, body)
+        {
+            let source_path = format!("{}.swift", path.trim_end_matches(".c"));
+            let text = format!(
+                "// Inferred expression for {label}, native analysis {state}\n// self.{}: {} at +{}, {} bytes\n// Native listing: {path}\n{}\n",
+                view.field, view.field_type, view.offset, view.size, view.expression
+            );
+            project.write(&source_path, text.as_bytes())?;
+            write!(self.links, " · [Swift expression]({source_path})")?;
+            entry["source_view"] = json!(view);
+            entry["source_path"] = json!(source_path);
+        }
+        self.links.push('\n');
+        self.bodies.push(entry.clone());
         Ok(entry)
     }
 
@@ -389,11 +459,20 @@ impl Methods<'_> {
         owner: &str,
         group: &crate::objc::MethodGroup,
         row: &mut Value,
+        context: Option<view::Context<'_>>,
     ) -> Result<()> {
         for (key, items) in [("instance", &group.instance), ("class", &group.class)] {
             for (i, m) in items.iter().enumerate() {
-                let evidence = self.recover(project, session, meta, owner, &m.selector, m.imp)?;
-                for k in ["body_status", "body_path", "complete_text"] {
+                let evidence = self.recover(
+                    project,
+                    session,
+                    meta,
+                    owner,
+                    &m.selector,
+                    m.imp,
+                    context.filter(|_| key == "instance"),
+                )?;
+                for k in ["body_status", "body_path", "complete_text", "source_path"] {
                     if let Some(v) = evidence.get(k) {
                         row["methods"][key][i][k] = v.clone();
                     }
@@ -614,15 +693,29 @@ pub fn export(
                 name,
                 &label,
                 m.implementation.filter(|_| !m.is_async),
+                objc_class
+                    .filter(|_| m.instance)
+                    .map(|class| view::Context {
+                        class,
+                        ty,
+                        bridged: false,
+                    }),
             )?;
             let location = item["body_path"]
                 .as_str()
                 .or_else(|| item["body_status"].as_str())
                 .unwrap_or("unverified");
-            writeln!(
-                source,
-                "    {scope}func {label}(...){asynchronous} {{ /* {location} */ }}"
-            )?;
+            if let Some(expr) = item["source_view"]["expression"].as_str() {
+                writeln!(source, "    // Inferred from {location}")?;
+                for row in expr.lines() {
+                    writeln!(source, "    {row}")?;
+                }
+            } else {
+                writeln!(
+                    source,
+                    "    {scope}func {label}(...){asynchronous} {{ /* {location} */ }}"
+                )?;
+            }
             ensure!(
                 source.len() <= MAX_FRAGMENT,
                 "Swift method listing size limit exceeded"
@@ -726,6 +819,16 @@ pub fn export(
                 if let Some(ty) = swift {
                     row["ivars"][i]["swift_type"] = json!(ty);
                 }
+                if swift.is_none()
+                    && let Some(storage) = &ivar.storage
+                {
+                    write_partial_storage(&mut text, ivar, storage)?;
+                    ensure!(
+                        text.len() <= MAX_FRAGMENT,
+                        "ivar listing size limit exceeded"
+                    );
+                    continue;
+                }
                 let (ty, basis) = match (swift, ivar.decoded_type.as_deref()) {
                     (Some(t), _) => (t, "Swift reflection"),
                     (_, Some(t)) if !t.is_empty() && t != "?" => (t, "ObjC encoding"),
@@ -764,6 +867,11 @@ pub fn export(
             &display,
             &class.methods,
             &mut row,
+            link.map(|ty| view::Context {
+                class,
+                ty,
+                bridged: true,
+            }),
         )?;
         header_members(
             &mut text,
@@ -793,6 +901,7 @@ pub fn export(
             &name,
             &category.methods,
             &mut row,
+            None,
         )?;
         header_members(
             &mut text,

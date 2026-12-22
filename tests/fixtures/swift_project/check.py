@@ -164,7 +164,10 @@ def main():
             methods = json.loads((single / 'index.json').read_text())['implementations']
             assert [m['method'] for m in methods] == ['decorate:']
             header = (single / 'Headers/objc_class/TBPresenter.h').read_text()
-            assert header.count('Implementations/') == 1 and methods[0]['body_path'] in header
+            assert header.count('Implementations/') == 2 and methods[0]['body_path'] in header
+            assert methods[0]['source_path'] in header
+            assert methods[0]['source_view']['field_type'] == 'Swift.String'
+            assert 'return self.caption + arg1' in (single / methods[0]['source_path']).read_text()
             body = (single / methods[0]['body_path']).read_text().split('\n', 2)[2]
             direct = subprocess.check_output([args.zword.resolve(), 'decompile', image, methods[0]['target'],
                                               '--store', out / 'store', '--text'], text=True)
@@ -175,7 +178,10 @@ def main():
                            check=True, capture_output=True)
             methods = json.loads((single / 'index.json').read_text())['implementations']
             assert [(m['owner'], m['method']) for m in methods] == [(T+'Board', 'method_13')]
-            assert methods[0]['body_path'] in (single / 'Sources/TrailBook/Board.swift').read_text()
+            source = (single / 'Sources/TrailBook/Board.swift').read_text()
+            assert methods[0]['body_path'] in source and 'min(arg1, self.budget)' in source
+            assert methods[0]['source_view']['offset'] == 32
+            assert methods[0]['source_view']['field_type'] == 'Swift.Int'
         times = []
         baseline = None
         for i in range(args.rounds):
