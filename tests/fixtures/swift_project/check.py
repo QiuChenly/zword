@@ -240,6 +240,11 @@ def main():
             original = symbols[int(pc, 16)]
             view = method['source_view']
             assert view.get('raw_name') == original, (pc, original, view)
+            # strip removes names from this executable without relinking the
+            # code. The same proof must survive with and without those names.
+            stripped = rows[method['method']]['source_view']
+            for fact in ('entry', 'field', 'offset', 'size', 'calls', 'instructions', 'expression', 'owner'):
+                assert view[fact] == stripped[fact], (pc, fact, view[fact], stripped[fact])
             assert f'// Original symbol: {original}\n' in (named_root / method['source_path']).read_text()
             direct = json.loads(subprocess.check_output([args.zword.resolve(), 'decompile', named_image,
                                 pc, '--store', named_store, '--detail', 'full']))
