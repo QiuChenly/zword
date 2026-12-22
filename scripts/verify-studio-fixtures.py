@@ -53,6 +53,9 @@ def swift_methods(data):
     return {'attempted_per_row': [attempted, rows], 'fragments_per_attempt': [len(bodies), attempted],
             'complete_per_row': [sum(m['body_status'] == 'complete' for m in bodies), rows],
             'expressions_per_row': [sum('source_view' in m for m in bodies), rows],
+            'swift_ir_accessors_per_row': [sum(m.get('source_view', {}).get('basis') == 'swift_accessor_ir'
+                                               for m in bodies), rows],
+            'all_expression_rows': [sum(bool(m.get('source_path')) for m in bodies), rows],
             'objc_ir_expressions_per_row': [sum(m.get('method_view', {}).get('kind') in
                                                 ('objc_super_send', 'objc_field_access') for m in bodies), rows]}
 
@@ -82,12 +85,47 @@ def storage_score(folder, arch, log):
     return result
 
 
+def integer_behavior(path, expected, total):
+    result = json.loads(path.read_text())
+    scores = result['methods']
+    if (set(scores) != expected or any(type(v) is not list or len(v) != 2 or
+            any(type(n) is not int for n in v) or v[1] != 2320 or not 0 <= v[0] <= v[1]
+            for v in scores.values()) or [sum(values) for values in zip(*scores.values())] != result['calls']):
+        raise ValueError(f'inconsistent comparison counts in {path.name}')
+    matched = sum(hits == n for hits, n in scores.values())
+    if matched != len(scores) or result['first_error']:
+        raise ValueError(f'behavior mismatch, see {path}')
+    return {'methods': [matched, total], 'calls': result['calls']}
+
+
+def branch_score(folder, arch, log):
+    data = index(folder / arch / 'Project', arch)
+    expected = {'quote:limit:', 'change:limit:'}
+    methods = swift_methods(data)
+    negatives, = numbers(log, rf'^{arch} branch comparisons .* negative controls (\d+)$')
+    if (methods['all_expression_rows'] != [2, 3] or negatives != 1 or
+            {m['method'] for m in data['implementations'] if m.get('source_path')} != expected):
+        raise ValueError('inconsistent conditional method coverage')
+    return {'methods': methods, 'negative_controls': negatives,
+            'branch_host_oracle': integer_behavior(folder / arch / 'branches.json', expected, 3)}
+
+
 def accessor_score(folder, arch, log):
     verified, negative, total = numbers(log, rf'^{arch} expressions verified (\d+) negative controls (\d+) implementation rows (\d+)')
     data = index(folder / arch / 'Project', arch)
     if total != len(data['implementations']):
         raise ValueError('inconsistent accessor method counts')
-    return {'methods': swift_methods(data), 'checked_expressions_per_fragment': [verified, total],
+    original = [m for m in data['implementations'] if m['owner'] != 'Ledger']
+    ledger = [m for m in data['implementations'] if m['owner'] == 'Ledger']
+    methods = swift_methods(data)
+    expected = {'available', 'charge:', 'adjusted:bonus:', 'capped:', 'minimum:'}
+    if (len(original) != 13 or len(ledger) != 6 or negative != 5 or verified != 10 or
+            methods['all_expression_rows'] != [verified, total] or
+            {m['method'] for m in ledger if m.get('source_path')} != expected):
+        raise ValueError('inconsistent accessor method coverage')
+    return {'methods': methods, 'checked_expressions_per_fragment': [verified, total],
+            'original_accessors_readable': [sum(bool(m.get('source_path')) for m in original), len(original)],
+            'ledger_host_oracle': integer_behavior(folder / arch / 'ledger.json', expected, len(ledger)),
             'negative_controls': negative}
 
 
@@ -169,6 +207,7 @@ def verify(args):
 
     # Each of these scripts owns its entire target matrix.
     check('accessors', ARCHES, [SWIFT / 'check_accessors.py', engine, root / 'accessors'], accessor_score)
+    check('branches', ARCHES, [SWIFT / 'check_branches.py', engine, root / 'branches'], branch_score)
     check('cpp', ARCHES, [FIXTURES / 'cpp_recovery/check.py', engine, root / 'cpp'], cpp_score)
     check('storage', ARCHES, [SWIFT / 'check_storage.py', engine, root / 'storage'], storage_score)
     for arch in ARCHES:

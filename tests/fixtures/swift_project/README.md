@@ -26,6 +26,28 @@ python3 -I scripts/check-macho-ivars.py /tmp/FieldBook-Intel/FieldBook.dylib /tm
 
 The first two commands generate an optimized mixed library and remove local and debug symbols with `strip -x -S`. They require exact matches for all 121 source-declared fields of `FBBoard` and `FBPacket`, including the class owner and the full type. The source expectations cover five container forms of 23 Swift types, a weak delegate and five Objective-C variables. Cases include protocol compositions, primary associated types, nested generic contexts, isolated closures and a structure with a callback pointer. No target code runs. The third command checks the ABI of every class using Apple tools and Python 3.10 or newer. This includes compiler-generated storage such as the actor runtime field, so its denominator may differ from the source check.
 
+## Expression regression
+
+```sh
+mkdir -p "$HOME/Library/Caches/zword"
+python3 -I tests/fixtures/swift_project/check_accessors.py target/release/zword \
+  "$HOME/Library/Caches/zword/expressions-$(date +%s)"
+python3 -I scripts/compare-studio-views.py "$OLD_PROJECT" "$NEW_PROJECT"
+```
+
+The first command compiles `Accessors.m` and `Bridge.swift` into two thin libraries and never launches either library. It builds an independent host executable from the bundled Objective-C source with `LEDGER_ORACLE`. The harness interprets a restricted set of integer expression nodes in Python, wrapping unsigned results to 64 bits. It checks five methods against 1,296 boundary tuples and 1,024 seeded random tuples each. The six-method Ledger also has a mutating method which must retain its store. The remaining original 13 method rows are tracked separately. `readability.json` pairs native text with each inferred integer expression and its field evidence. `ledger.json` records the comparisons. These checks do not measure arbitrary Swift program behavior.
+
+For the second command, export the same input with the same filters and method limit using each engine. Supply the two output directories. The comparison rejects a different binary, slice, declaration scope, duplicate method identity or changed set of recovered entries. Exit code 1 indicates a lost expression even when other gains mask it in the totals. Code 2 indicates incomparable inputs. Changed expressions are printed for review. A passing comparison alone cannot establish their correctness.
+
+## Conditional returns
+
+```sh
+python3 -I tests/fixtures/swift_project/check_branches.py target/release/zword \
+  "$HOME/Library/Caches/zword/branches-$(date +%s)"
+```
+
+The Plan fixture in `Branching.m` uses strict and inclusive unsigned comparisons. Two independent return paths select different fields. The third method writes a field on one path and must retain that effect. The checker interprets the generated condition and both arms with a restricted grammar, then compares each pure method against 2,320 inputs from a separately compiled host reference. `branches.json` reports matches per method and the first counterexample. Both target libraries are only read as data. The three Plan rows stay separate from the original 13 accessors and the six Ledger methods.
+
 ## Scoring
 
 Each qualified Swift declaration with its kind earns one match. Each stored property or enum case earns one match only when its owner, name, type, and storage or indirection agree. Generic parameters are normalized to positional placeholders. Constraints, protocol requirements and source method bodies are outside this metric. Incorrect extras count against precision. The test requires at least 95 percent precision and recall plus all expected members. It separately checks same-name disambiguation, superclass, associated type, protocol conformance, nested file paths, Objective-C selectors, descriptor identity, body presence, repeatability and refusal to overwrite a project.
