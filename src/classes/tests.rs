@@ -91,6 +91,204 @@ fn finish_links_bases_derived_tables_and_slots() {
 }
 
 #[test]
+fn repeated_finish_after_truncation_keeps_missing_owners_unresolved() {
+    let mut model = model();
+    // Simulate the retained prefix without allocating MAX_CLASSES entries.
+    // A different descriptor with the same spelling survives at index 0.
+    model.classes[2].name = "Animal".into();
+    model.classes[1].bases[0].class = Some(2);
+    model.classes.truncate(2);
+    model.vtables.push(Vtable {
+        class: None,
+        source: Source::VtableStore,
+        ..table(0x5000, 0, &[0x1040])
+    });
+    for _ in 0..2 {
+        model.finish();
+        assert!(model.partial() && model.classes[1].bases_partial);
+        assert_eq!(model.classes[1].bases[0].class, None);
+        assert!(model.classes.iter().all(|class| class.derived.is_empty()));
+        assert!(!model.by_address.contains_key(&0x4000));
+        assert!(!model.slot_functions.contains_key(&0x1030));
+        assert_eq!(model.slot_functions[&0x1020].len(), 2);
+        assert_eq!(
+            model.slot_name(model.by_address[&0x5000], 0),
+            "vtable_5000::slot_0"
+        );
+    }
+}
+
+#[test]
+fn overrides_follow_fixed_base_offsets_through_a_nonvirtual_diamond() {
+    let mut model = model();
+    model.classes = vec![
+        class("Base", &[]),
+        class("Left", &[("Base", false)]),
+        class("Right", &[("Base", false)]),
+        class("Both", &[("Left", false), ("Right", false)]),
+    ];
+    model.classes[2].bases[0].offset = 16;
+    model.classes[3].bases[1].offset = 24;
+    model.vtables = vec![
+        table(0x2000, 2, &[0x1100]),
+        Vtable {
+            offset: 16,
+            ..table(0x2100, 2, &[0x1200])
+        },
+        table(0x3000, 3, &[0x1300]),
+        Vtable {
+            offset: 24,
+            ..table(0x3100, 3, &[0x1400])
+        },
+        Vtable {
+            offset: 40,
+            ..table(0x3200, 3, &[0x1500])
+        },
+    ];
+    model.finish();
+    let mut truncated = false;
+    let mut found = model.overriders(0, 0, None, &mut truncated);
+    found.sort_unstable();
+    assert_eq!(found, [(2, 0x1200), (3, 0x1300), (3, 0x1500)]);
+    assert!(!truncated);
+    assert_eq!(model.slot_name(2, 0), "Both::slot_0");
+    assert_eq!(model.slot_name(4, 0), "Both::slot_0_at_0x28");
+}
+
+#[test]
+fn overrides_never_fall_back_to_an_unrelated_primary_table() {
+    let mut model = model();
+    let none = |m: &ClassModel| assert!(m.overriders(0, 0, None, &mut false).is_empty());
+    model.classes[1].bases[0].virtual_base = true;
+    none(&model);
+    model.classes[1].bases[0].virtual_base = false;
+    model.classes[1].bases[0].offset = 16;
+    none(&model);
+    model.classes[1].bases[0].offset = i64::MAX;
+    model.classes[2].bases[0].offset = 1;
+    none(&model);
+    model.classes[1].bases[0].offset = -1;
+    none(&model); // -1 + 1 would otherwise match Puppy's primary table.
+    model.classes[1].bases[0].offset = 0;
+    model.classes[2].bases[0].offset = 0;
+    model.classes[1].bases_partial = true;
+    none(&model);
+    model.classes[1].bases_partial = false;
+    model.vtables.push(table(0x5000, 1, &[0x9000]));
+    model.finish();
+    assert!(model.vtable_of(1, 0).is_none());
+    none(&model);
+}
+
+#[test]
+fn conflicting_direct_offsets_do_not_create_a_diamond() {
+    let mut model = model();
+    let mut second = model.classes[1].bases[0].clone();
+    second.offset = 16;
+    model.classes[1].bases.push(second);
+    model.vtables.push(Vtable {
+        offset: 16,
+        ..table(0x1800, 1, &[0x9000])
+    });
+    model.finish();
+    assert!(model.overriders(0, 0, None, &mut false).is_empty());
+    // An indirect MSVC base record is not a second direct path.
+    model.classes[1].bases[1].direct = false;
+    model.finish();
+    assert_eq!(
+        model.overriders(0, 0, None, &mut false),
+        [(1, 0x1010), (2, 0x1030)]
+    );
+    assert_eq!(model.vtable_of(1, 16).unwrap().address, 0x1800);
+    // An inferred table cannot establish an RTTI address point.
+    model.vtables[model.by_address[&0x3000]].source = Source::VtableStore;
+    assert!(model.overriders(0, 0, None, &mut false).is_empty());
+}
+
+#[test]
+fn duplicate_names_require_an_explicit_base_identity() {
+    let mut model = model();
+    model.classes[0].raw_name = Some("first".into());
+    model.classes.push(class("Animal", &[]));
+    model.classes[3].raw_name = Some("second".into());
+    model.classes[1].bases[0].class = None;
+    model.finish();
+    assert_eq!(model.class("Animal"), None);
+    assert_eq!(model.class("first"), Some(0));
+    assert_eq!(model.class("second"), Some(3));
+    assert_eq!(model.classes[1].bases[0].class, None);
+    assert!(model.classes[0].derived.is_empty());
+    assert!(model.classes[3].derived.is_empty());
+    model.classes[1].bases[0].class = Some(0);
+    model.finish();
+    assert_eq!(model.classes[0].derived, [1]);
+    assert!(model.classes[3].derived.is_empty());
+}
+
+#[test]
+fn a_positive_offset_cycle_does_not_invent_subobjects_or_hide_siblings() {
+    let mut model = model();
+    model.classes[1] = class("Dog", &[("Animal", false), ("Puppy", false)]);
+    model.classes[1].bases[1].offset = 16;
+    model.classes.push(class("Cat", &[("Animal", false)]));
+    model.vtables.push(Vtable {
+        offset: 16,
+        ..table(0x5000, 1, &[0x9000])
+    });
+    model.vtables.push(table(0x6000, 3, &[0x1040]));
+    model.finish();
+    assert!(model.partial());
+    assert!(model.classes[1].bases_partial && model.classes[2].bases_partial);
+    assert!(!model.classes[0].bases_partial && !model.classes[3].bases_partial);
+    let mut truncated = false;
+    assert_eq!(model.overriders(0, 0, None, &mut truncated), [(3, 0x1040)]);
+    assert!(!truncated);
+}
+
+#[test]
+fn override_limits_count_distinct_targets_and_report_unvisited_edges() {
+    let mut model = model();
+    model.classes.truncate(1);
+    model.vtables.truncate(1);
+    let base = SlotTarget::Code(0x1000);
+    let mut truncated = false;
+    for id in 1..=virtual_calls::MAX_OVERRIDERS {
+        model
+            .classes
+            .push(class(&format!("D{id}"), &[("Animal", false)]));
+        model
+            .vtables
+            .push(table(0x2000 + 16 * id as u64, id, &[0x1000 + id as u64]));
+    }
+    // Repeated targets, including the base, consume no output slots.
+    for (id, target) in [0x1000, 0x1001].into_iter().enumerate() {
+        let index = model.classes.len();
+        model
+            .classes
+            .push(class(&format!("Same{id}"), &[("Animal", false)]));
+        model
+            .vtables
+            .push(table(0x4000 + 16 * id as u64, index, &[target]));
+    }
+    model.finish();
+    let full = model.overriders(0, 0, Some(&base), &mut truncated);
+    assert_eq!(full.len(), virtual_calls::MAX_OVERRIDERS);
+    assert!(!truncated);
+    model.vtables.last_mut().unwrap().slots[0] = SlotTarget::Code(0x9000);
+    assert_eq!(model.overriders(0, 0, Some(&base), &mut truncated), full);
+    assert!(truncated);
+    truncated = false;
+    for id in 0..300 {
+        model
+            .classes
+            .push(class(&format!("NoTable{id}"), &[("Animal", false)]));
+    }
+    model.finish();
+    assert!(model.overriders(0, 1, None, &mut truncated).is_empty());
+    assert!(truncated);
+}
+
+#[test]
 fn pointer_spellings_name_classes() {
     let model = model();
     let dog = model.class("Dog");
@@ -133,7 +331,7 @@ fn descendants_are_bounded_and_cycle_safe() {
     });
     model.finish();
     let animal = model.class("Animal").unwrap();
-    assert!(model.descendants(animal, 100).len() <= 3);
+    assert_eq!(model.descendants(animal, 100), [1, 2]);
     assert_eq!(model.descendants(animal, 1).len(), 1);
 }
 
@@ -537,7 +735,7 @@ fn assert_bounded(model: &ClassModel) {
     let text = u64::from(pe32::function(0))..u64::from(pe32::function(0)) + 0x200;
     assert!(model.classes.len() <= MAX_CLASSES);
     assert!(model.vtables.len() <= MAX_VTABLES);
-    for class in &model.classes {
+    for (index, class) in model.classes.iter().enumerate() {
         assert!(class.bases.len() <= MAX_BASES + 1, "{}", class.name);
         for &table in &class.vtables {
             assert!(table < model.vtables.len());
@@ -545,9 +743,19 @@ fn assert_bounded(model: &ClassModel) {
         for base in &class.bases {
             assert!(base.class.is_none_or(|index| index < model.classes.len()));
         }
+        if let Some(named) = model.class(&class.name) {
+            assert_eq!(named, index);
+        } else {
+            assert!(model.classes.iter().enumerate().any(|(other, candidate)| {
+                other != index
+                    && (candidate.name == class.name
+                        || candidate.raw_name.as_ref() == Some(&class.name))
+            }));
+        }
         // Derived classes are walked without revisiting, cycles or not.
-        let index = model.class(&class.name).unwrap();
-        assert!(model.descendants(index, 1 << 20).len() <= model.classes.len());
+        let descendants = model.descendants(index, 1 << 20);
+        assert!(!descendants.contains(&index));
+        assert!(descendants.len() < model.classes.len());
     }
     for table in &model.vtables {
         assert!(table.slots.len() <= MAX_SLOTS);
@@ -557,6 +765,25 @@ fn assert_bounded(model: &ClassModel) {
                 assert!(text.contains(target), "slot target {target:#x} is code");
             }
         }
+    }
+}
+
+#[test]
+fn pe32_both_abis_keep_primary_secondary_and_virtual_bases_separate() {
+    for image in [pe32::msvc_rtti(), pe32::itanium_static_rtti()] {
+        let model = read_pe32(image.finish(true));
+        let widget = model.class("Widget").unwrap();
+        let overrides = |name| {
+            let base = model.class(name).unwrap();
+            let target = &model.vtable_of(base, 0).unwrap().slots[0];
+            model.overriders(base, 0, Some(target), &mut false)
+        };
+        assert_eq!(overrides("Named"), [(widget, u64::from(pe32::function(7)))]);
+        assert_eq!(
+            overrides("Printable"),
+            [(widget, u64::from(pe32::function(8)))]
+        );
+        assert!(overrides("Base").is_empty());
     }
 }
 

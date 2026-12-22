@@ -135,9 +135,9 @@ pub struct Class {
     /// MSVC class hierarchy descriptor.
     pub hierarchy: Option<u64>,
     pub bases: Vec<Base>,
-    /// Bases left unread (bounds or unreadable entries).
+    /// Unread bases, or a layout that depends on cyclic inheritance.
     pub bases_partial: bool,
-    /// Indices into [`ClassModel::vtables`].
+    /// Indices into [`ClassModel::vtables`], ordered by offset then address.
     pub vtables: Vec<usize>,
     pub derived: Vec<usize>,
     /// `(function, source)`: observed from a symbol, or inferred.
@@ -187,6 +187,14 @@ impl Vtable {
             None => format!("vtable_{:x}", self.address).into(),
         }
     }
+}
+
+/// Missing tables (e.g. abstract bases) still permit a search in derived
+/// classes. A conflict cannot establish which address point serves a call.
+enum AddressPoint {
+    Missing,
+    Unique(usize),
+    Conflict,
 }
 
 /// Every class and vtable of one image.
@@ -277,19 +285,40 @@ impl ClassModel {
         (address < end).then_some(vtable.class).flatten()
     }
 
-    /// The vtable of class `class` that serves the subobject at `offset`.
+    /// The unique vtable of class `class` serving the subobject at `offset`.
     pub fn vtable_of(&self, class: usize, offset: i64) -> Option<&Vtable> {
-        self.classes[class]
-            .vtables
-            .iter()
-            .map(|&table| &self.vtables[table])
-            .find(|table| table.offset == offset)
+        match self.address_point(class, offset) {
+            AddressPoint::Unique(id) => Some(&self.vtables[id]),
+            _ => None,
+        }
+    }
+
+    fn address_point(&self, class: usize, offset: i64) -> AddressPoint {
+        let owner = &self.classes[class];
+        let tables = &owner.vtables;
+        let first = tables.partition_point(|&id| self.vtables[id].offset < offset);
+        let Some(&id) = tables
+            .get(first)
+            .filter(|&&id| self.vtables[id].offset == offset)
+        else {
+            return AddressPoint::Missing;
+        };
+        // A construction table may share an offset with the final one.
+        if offset < 0
+            || self.vtables[id].source != owner.source
+            || tables
+                .get(first + 1)
+                .is_some_and(|&next| self.vtables[next].offset == offset)
+        {
+            return AddressPoint::Conflict;
+        }
+        AddressPoint::Unique(id)
     }
 
     /// Classes derived from `class`, directly or not (bounded), in order.
     pub fn descendants(&self, class: usize, limit: usize) -> Vec<usize> {
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeSet::from([class]);
         let mut work = vec![class];
         while let Some(next) = work.pop() {
             for &derived in &self.classes[next].derived {
@@ -305,52 +334,123 @@ impl ClassModel {
         out
     }
 
-    /// The `Class::slot_N` name of a slot.
+    /// Secondary address points have their own slot numbering. Qualify
+    /// them with the receiver's byte offset in the complete object.
     pub fn slot_name(&self, table: usize, slot: usize) -> String {
-        format!("{}::slot_{slot}", self.vtables[table].class_name(self))
+        let table = &self.vtables[table];
+        let class = table.class_name(self);
+        if table.class.is_some() && table.offset > 0 {
+            format!("{class}::slot_{slot}_at_{:#x}", table.offset)
+        } else {
+            format!("{class}::slot_{slot}")
+        }
     }
 
-    fn finish(&mut self) {
-        self.classes.truncate(MAX_CLASSES);
-        self.vtables.truncate(MAX_VTABLES);
-        // Link bases to classes by name, then derived lists.
-        let names: HashMap<String, usize> = self
-            .classes
-            .iter()
-            .enumerate()
-            .map(|(index, class)| (class.name.clone(), index))
-            .collect();
+    fn link_bases(&mut self) {
+        // Explicit RTTI links survive duplicate spellings. A name alone
+        // cannot choose between distinct type descriptors.
+        let mut names = HashMap::new();
+        let mut ambiguous = HashSet::new();
+        for (index, class) in self.classes.iter().enumerate() {
+            if names.insert(class.name.clone(), index).is_some() {
+                ambiguous.insert(class.name.clone());
+            }
+        }
+        let class_count = self.classes.len();
+        let mut lost_base = false;
         for class in &mut self.classes {
+            class.derived.clear();
+            // Truncation can remove a referenced descriptor. Preserve its
+            // spelling without rebinding it by name on a later finish.
             for base in &mut class.bases {
-                if base.class.is_none() {
-                    base.class = names.get(&base.name).copied();
+                if base.class.is_some_and(|id| id >= class_count) {
+                    base.class = None;
+                    class.bases_partial = true;
+                    lost_base = true;
+                }
+            }
+            if !class.bases_partial {
+                for base in &mut class.bases {
+                    if base.class.is_none() && !ambiguous.contains(&base.name) {
+                        base.class = names.get(&base.name).copied();
+                    }
                 }
             }
         }
-        // A set of the links already made: with many classes sharing one
-        // base, searching its derived list per class was quadratic (P2-M16).
-        let mut linked: HashSet<(usize, usize)> = self
-            .classes
-            .iter()
-            .enumerate()
-            .flat_map(|(base, class)| class.derived.iter().map(move |&derived| (base, derived)))
-            .collect();
-        for index in 0..self.classes.len() {
+        if lost_base {
+            self.reason("a base refers to a class outside the retained model");
+        }
+        for (index, class) in self.classes.iter().enumerate() {
+            if let Some(raw) = &class.raw_name
+                && names
+                    .insert(raw.clone(), index)
+                    .is_some_and(|other| other != index)
+            {
+                ambiguous.insert(raw.clone());
+            }
+        }
+        for name in ambiguous {
+            names.remove(&name);
+        }
+        self.by_name = names;
+
+        // Rebuild the reverse links from direct bases. Children arrive in
+        // index order, so even repeated entries need only a last-item check.
+        let mut pending = vec![0usize; self.classes.len()];
+        for (index, degree) in pending.iter_mut().enumerate() {
             let direct: Vec<usize> = self.classes[index]
                 .bases
                 .iter()
                 .filter(|base| base.direct)
                 .filter_map(|base| base.class)
-                .filter(|&base| base != index)
                 .collect();
             for base in direct {
                 #[cfg(test)]
                 scan_work(1);
-                if linked.insert((base, index)) {
-                    self.classes[base].derived.push(index);
+                let children = &mut self.classes[base].derived;
+                if base == index {
+                    // Count self-dependence without linking a class to itself.
+                    *degree += 1;
+                } else if children.last() != Some(&index) {
+                    children.push(index);
+                    *degree += 1;
                 }
             }
         }
+        // Strip the acyclic ancestry once. Traversing (class, offset) pairs
+        // alone would create new, false subobjects on a positive-offset cycle.
+        let mut ready: Vec<_> = (0..pending.len()).filter(|&i| pending[i] == 0).collect();
+        while let Some(base) = ready.pop() {
+            for &child in &self.classes[base].derived {
+                pending[child] -= 1;
+                if pending[child] == 0 {
+                    ready.push(child);
+                }
+            }
+        }
+        if pending.iter().any(|&degree| degree != 0) {
+            self.reason("cyclic inheritance makes some base layouts unknown");
+            for (class, degree) in self.classes.iter_mut().zip(pending) {
+                class.bases_partial |= degree != 0;
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.classes.len() > MAX_CLASSES || self.vtables.len() > MAX_VTABLES {
+            self.reason("the class or vtable count exceeds the model limit");
+        }
+        self.classes.truncate(MAX_CLASSES);
+        self.vtables.truncate(MAX_VTABLES);
+        // A dropped RTTI owner must not turn a table into an anonymous
+        // vtable inferred from stores. Retain genuinely unowned tables.
+        let table_count = self.vtables.len();
+        self.vtables
+            .retain(|table| table.class.is_none_or(|id| id < self.classes.len()));
+        if self.vtables.len() != table_count {
+            self.reason("a vtable owner is outside the retained model");
+        }
+        self.link_bases();
         for class in &mut self.classes {
             class.vtables.clear();
         }
@@ -372,12 +472,12 @@ impl ClassModel {
                 }
             }
         }
-        self.by_name = names;
-        for class in &self.classes {
-            if let Some(raw) = &class.raw_name {
-                let index = self.by_name[&class.name];
-                self.by_name.entry(raw.clone()).or_insert(index);
-            }
+        // Keep the global address order and index each class by subobject.
+        // Looking up every path of a diamond must not rescan every table.
+        for class in &mut self.classes {
+            class
+                .vtables
+                .sort_unstable_by_key(|&id| (self.vtables[id].offset, id));
         }
     }
 }

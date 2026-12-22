@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, bail};
 
-use super::{ClassModel, SlotTarget};
+use super::{AddressPoint, ClassModel, SlotTarget, Source};
 use crate::decompile::{
     callees,
     calls::{self, CalleeSource},
@@ -49,6 +49,8 @@ use crate::ssa::Variable;
 pub const MAX_SITES: usize = 4096;
 /// Overriders listed per call.
 pub const MAX_OVERRIDERS: usize = 16;
+/// Direct derived links inspected per static call, including repeated paths.
+const MAX_OVERRIDE_EDGES: usize = 256;
 const MAX_GRAPH_INSTRUCTIONS: usize = 65_536;
 const MAX_GRAPH_BLOCKS: usize = 4_096;
 const MAX_FOLLOW: usize = 16;
@@ -124,7 +126,9 @@ pub struct Resolution {
     pub truncated: bool,
 }
 
-type CacheKey = (String, String, u64, BTreeMap<u32, String>);
+// A reference index can add constructors and insert anonymous tables,
+// changing even the numeric table IDs held by an earlier resolution.
+type CacheKey = (String, String, bool, u64, BTreeMap<u32, String>);
 
 fn cache() -> &'static Mutex<Vec<(CacheKey, Arc<Resolution>)>> {
     static CACHE: OnceLock<Mutex<Vec<(CacheKey, Arc<Resolution>)>>> = OnceLock::new();
@@ -145,6 +149,7 @@ pub fn resolve(
     let key = (
         session.binary_id.to_owned(),
         index.index_id().to_owned(),
+        model.stores_read,
         entry,
         applied.clone(),
     );
@@ -703,15 +708,9 @@ impl<'a> Walk<'a> {
             return None;
         }
         let subobject = load.offset.checked_sub(offset)?;
-        let mut tables = self.model.classes[class]
-            .vtables
-            .iter()
-            .copied()
-            .filter(|&table| self.model.vtables[table].offset == subobject);
-        let table = tables.next()?;
-        if tables.next().is_some() {
+        let AddressPoint::Unique(table) = self.model.address_point(class, subobject) else {
             return None;
-        }
+        };
         Some((
             table,
             Basis::Constructor {
@@ -827,7 +826,11 @@ impl<'a> Walk<'a> {
             if param == Some(1)
                 && let Some((class, this_offset)) = method_class
             {
-                found = Some((class, this_offset + offset, Basis::ThisOfMethod));
+                let Some(at) = this_offset.checked_add(offset) else {
+                    out.unresolved.push((site, slot));
+                    continue;
+                };
+                found = Some((class, at, Basis::ThisOfMethod));
             }
             // 3b. `this` of a function that only a table without RTTI holds:
             // the call reads that same table.
@@ -894,17 +897,23 @@ impl<'a> Walk<'a> {
                 out.unresolved.push((site, slot));
                 continue;
             };
-            let table = self.model.classes[class]
-                .vtables
-                .iter()
-                .copied()
-                .find(|&table| self.model.vtables[table].offset == subobject);
+            let table = match self.model.address_point(class, subobject) {
+                AddressPoint::Unique(table) => Some(table),
+                AddressPoint::Missing if subobject == 0 => None,
+                _ => {
+                    out.unresolved.push((site, slot));
+                    continue;
+                }
+            };
             let target = table.and_then(|table| self.model.vtables[table].slots.get(slot).cloned());
-            if table.is_none() && subobject != 0 {
-                out.unresolved.push((site, slot));
-                continue;
-            }
-            let overriders = self.overriders(class, subobject, slot, target.as_ref());
+            // A load at a nonzero offset within the static type can itself
+            // refer to a virtual base. Its position need not be fixed.
+            let overriders = if subobject == 0 {
+                self.model
+                    .overriders(class, slot, target.as_ref(), &mut out.truncated)
+            } else {
+                Vec::new()
+            };
             if table.is_none() && overriders.is_empty() {
                 out.unresolved.push((site, slot));
                 continue;
@@ -919,38 +928,6 @@ impl<'a> Walk<'a> {
                 basis,
                 overriders,
             });
-        }
-        out
-    }
-
-    /// Functions other classes derived from `class` put in the same slot.
-    fn overriders(
-        &self,
-        class: usize,
-        offset: i64,
-        slot: usize,
-        base: Option<&SlotTarget>,
-    ) -> Vec<(usize, u64)> {
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        if let Some(SlotTarget::Code(function)) = base {
-            seen.insert(*function);
-        }
-        // Only the primary path (offset 0 in derived classes too) is
-        // followed: other subobject offsets depend on the derived layout.
-        if offset != 0 {
-            return out;
-        }
-        for derived in self.model.descendants(class, 256) {
-            if let Some(table) = self.model.vtable_of(derived, 0)
-                && let Some(SlotTarget::Code(function)) = table.slots.get(slot)
-                && seen.insert(*function)
-            {
-                out.push((derived, *function));
-                if out.len() == MAX_OVERRIDERS {
-                    break;
-                }
-            }
         }
         out
     }
@@ -996,6 +973,8 @@ impl<'a> Walk<'a> {
     ) -> Option<(usize, i64)> {
         if let Some(symbol) = symbol
             && symbol.structor.is_none()
+            // A thunk names its target, whose `this` can already be adjusted.
+            && symbol.special.is_none()
             && let Some(scope) = &symbol.scope
             && let Some(class) = self.model.class(scope)
         {
@@ -1011,17 +990,155 @@ impl<'a> Walk<'a> {
             .collect();
         let classes: BTreeSet<usize> = holders.iter().map(|(class, _)| *class).collect();
         let defining = classes.iter().copied().find(|&candidate| {
-            classes.iter().all(|&other| {
-                other == candidate || self.model.descendants(candidate, 4096).contains(&other)
-            })
+            if classes.len() == 1 {
+                return true;
+            }
+            if self.model.classes[candidate].bases_partial {
+                return false;
+            }
+            let descendants = self.model.descendants(candidate, 4096);
+            classes
+                .iter()
+                .all(|other| *other == candidate || descendants.contains(other))
         })?;
-        holders.into_iter().find(|(class, _)| *class == defining)
+        // A folded function can occur in more than one subobject of its
+        // defining class. The order of the slots cannot resolve `this`.
+        let mut held = holders.into_iter().filter(|(class, _)| *class == defining);
+        let first = held.next()?;
+        held.all(|other| other == first).then_some(first)
+    }
+}
+
+impl ClassModel {
+    /// A call through a base pointer reads that base's address point in
+    /// each derived object. Slot zero of the primary table can be unrelated
+    /// to slot zero of a secondary table (which may hold a `this` thunk).
+    pub(super) fn overriders(
+        &self,
+        class: usize,
+        slot: usize,
+        base: Option<&SlotTarget>,
+        truncated: &mut bool,
+    ) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(SlotTarget::Code(function)) = base {
+            seen.insert(*function);
+        }
+        let root = &self.classes[class];
+        if root.bases_partial || !matches!(root.source, Source::ItaniumRtti | Source::MsvcRtti) {
+            return out;
+        }
+        // A nonvirtual diamond can reach two distinct subobjects. Bound
+        // the number of paths even if the graph has few distinct classes.
+        let mut edges_left = MAX_OVERRIDE_EDGES;
+        let mut work = vec![(class, 0i64)];
+        let mut visited = BTreeSet::new();
+        while let Some((parent, offset)) = work.pop() {
+            for &derived in &self.classes[parent].derived {
+                if edges_left == 0 {
+                    *truncated = true;
+                    return out;
+                }
+                edges_left -= 1;
+                let child = &self.classes[derived];
+                if child.bases_partial || child.source != root.source {
+                    continue;
+                }
+                // A base can occur twice via distinct parents, never at two
+                // offsets as the same direct base. Ignore MSVC indirect rows.
+                let mut direct = child
+                    .bases
+                    .iter()
+                    .filter(|b| b.direct && b.class == Some(parent));
+                let Some(edge) = direct.next() else {
+                    continue;
+                };
+                if edge.virtual_base
+                    || edge.offset < 0
+                    || direct.any(|other| other.virtual_base || other.offset != edge.offset)
+                {
+                    continue;
+                }
+                let Some(at) = offset.checked_add(edge.offset) else {
+                    continue;
+                };
+                if !visited.insert((derived, at)) {
+                    continue;
+                }
+                let point = self.address_point(derived, at);
+                if matches!(point, AddressPoint::Conflict) {
+                    continue;
+                }
+                work.push((derived, at));
+                if let AddressPoint::Unique(table) = point
+                    && let Some(SlotTarget::Code(function)) = self.vtables[table].slots.get(slot)
+                    && seen.insert(*function)
+                {
+                    if out.len() == MAX_OVERRIDERS {
+                        *truncated = true;
+                        return out;
+                    }
+                    out.push((derived, *function));
+                }
+            }
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_calls_use_the_base_address_point_and_reject_conflicts() {
+        // mov rax, [rdi]; call [rax]; ret
+        let bytes = [0x48, 0x8b, 0x07, 0xff, 0x10, 0xc3];
+        let graph = crate::analysis::test_x64_graph(&bytes, 0x5000, 0x5000);
+        let context = pipeline::Context::current();
+        let output = pipeline::run_owned_with(graph, &context, &calls::NoCallees);
+        let convention = calls::function_convention(&output.ir, output.side.as_ref());
+        let SsaDocument::Pruned(ssa) = output.ssa else {
+            panic!("no SSA value graph");
+        };
+        let applied = BTreeMap::from([(1, "Animal*".to_owned())]);
+        let resolve = |model: &ClassModel| {
+            Walk::new(&ssa.function, convention, model, true).resolve(
+                0x5000,
+                None,
+                &applied,
+                &calls::NoCallees,
+            )
+        };
+        let mut model = super::super::tests::model();
+        model.classes[1].bases[0].offset = 16;
+        model.vtables[1].offset = 16;
+        let mut primary = model.vtables[1].clone();
+        primary.address = 0x1800;
+        primary.offset = 0;
+        primary.slots[0] = SlotTarget::Code(0x9000);
+        model.vtables.push(primary);
+        model.finish();
+        let resolution = resolve(&model);
+        assert_eq!(resolution.calls.len(), 1);
+        assert_eq!(resolution.calls[0].target, Some(SlotTarget::Code(0x1000)));
+        assert_eq!(resolution.calls[0].overriders, [(1, 0x1010)]);
+        // The shared slot function occurs in two subobjects of Dog. Without
+        // a symbol its `this` offset cannot come from the first table alone.
+        let walk = Walk::new(&ssa.function, convention, &model, true);
+        assert_eq!(walk.method_class(0x1010, None), Some((1, 16)));
+        model.vtables[0].slots[0] = SlotTarget::Code(0x1010);
+        let mut conflict = model.vtables[1].clone();
+        conflict.address = 0x6000;
+        model.vtables.push(conflict);
+        model.finish();
+        let walk = Walk::new(&ssa.function, convention, &model, true);
+        assert_eq!(walk.method_class(0x1010, None), None);
+        let resolution = resolve(&model);
+        assert!(resolution.calls.is_empty());
+        assert_eq!(resolution.unresolved, [(0x5003, 0)]);
+    }
 
     /// push rbp; mov rbp, rsp; mov [rbp-0x20], rsi (`arr[0] = q`);
     /// movsxd rcx, edi; mov [rbp+rcx*8-0x20], rdx (`arr[i] = p`);

@@ -46,10 +46,10 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 4;
+pub const MODEL_VERSION: u32 = 5;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 3;
+pub const CALLS_VERSION: u32 = 4;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).
@@ -547,7 +547,8 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
             bases,
             bases_partial: class.bases_partial,
             vtables: Vec::new(),
-            derived: class.derived,
+            // `finish` reconstructs these links from direct base records.
+            derived: Vec::new(),
             constructors: structors(class.constructors)?,
             destructors: structors(class.destructors)?,
             methods: class.methods,
@@ -1035,6 +1036,43 @@ mod tests {
     }
 
     #[test]
+    fn secondary_paths_survive_a_model_roundtrip() {
+        let mut model = model();
+        model.classes[1].bases[0].offset = 16;
+        model.vtables[1].offset = 16;
+        let mut primary = model.vtables[1].clone();
+        primary.address = 0x4000;
+        primary.header = Some(0x3ff8);
+        primary.offset = 0;
+        primary.slots = vec![SlotTarget::Code(0x9000)];
+        model.vtables.push(primary);
+        model.finish();
+        let mut stored = to_stored("x", "i", true, &model);
+        // Direct base evidence determines reverse links, even if the cached
+        // reverse list is stale, incomplete or duplicated.
+        stored.classes[0].derived.clear();
+        stored.classes[1].derived = vec![0, 0];
+        stored.vtables.reverse();
+        let bytes = serde_json::to_vec(&stored).unwrap();
+        let mut read = from_stored(serde_json::from_slice(&bytes).unwrap()).unwrap();
+        // The primary address is higher. Only the per-class index is
+        // ordered by offset, independently of the incoming table order.
+        assert_eq!(
+            read.classes[1].vtables,
+            [read.by_address[&0x4000], read.by_address[&0x3000]]
+        );
+        assert_eq!(canonical(&read), canonical(&model));
+        read.finish();
+        assert_eq!(canonical(&read), canonical(&model));
+        assert_eq!(
+            read.slot_name(read.by_address[&0x3000], 0),
+            "Dog::slot_0_at_0x10"
+        );
+        assert_eq!(read.slot_name(read.by_address[&0x4000], 0), "Dog::slot_0");
+        assert_eq!(read.overriders(0, 0, None, &mut false), [(1, 0x1010)]);
+    }
+
+    #[test]
     fn damaged_or_hostile_files_are_not_read() {
         let (root, id) = scratch("damaged");
         save_model(&root, &id, "index", false, &model()).unwrap();
@@ -1045,6 +1083,9 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert!(load_model(&root, &id, "index", false).unwrap().is_none());
         // A well-framed file whose content is out of range.
+        let mut stored = to_stored(&id, "index", false, &model());
+        stored.classes[1].bases[0].class = Some(99);
+        assert!(from_stored(stored).is_err());
         let mut stored = to_stored(&id, "index", false, &model());
         stored.vtables[0].class = Some(99);
         let body = serde_json::to_vec(&stored).unwrap();
@@ -1090,8 +1131,11 @@ mod tests {
                 row: serde_json::json!({"site": "0x1004"}),
             }],
             unresolved: vec![(0x1008, 1)],
-            truncated: false,
-            slot_names: vec![(0x1030, "vtable_2000::slot_1".into())],
+            truncated: true,
+            slot_names: vec![
+                (0x1030, "vtable_2000::slot_1".into()),
+                (0x1010, "Dog::slot_0_at_0x10".into()),
+            ],
         };
         assert!(load_calls(&root, &id, &first).unwrap().is_none());
         save_calls(&root, &id, &first, &record).unwrap();
