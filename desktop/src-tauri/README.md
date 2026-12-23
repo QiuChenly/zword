@@ -24,9 +24,25 @@ export ZWORD_TEST_ENGINE="$PWD/target/release/zword"
 sh desktop/src-tauri/check-ipc.sh
 ```
 
-This generates a local universal two-slice TrailBook executable and a pagination fixture with 9,000 functions and 28,000 string literals. It drives the real Tauri commands and CLI through the Tauri mock window runtime. It checks grants, isolation of slice IDs, the seven native views, field-aware method expressions, relationship paging, cancellation and a successful retry. No target program is run. The generated files live in a fresh temporary directory printed by the script. Native file dialogs and drag-and-drop need a separate manual test of the packaged app.
+This generates a local universal two-slice TrailBook executable and a pagination fixture with 9,000 functions and 28,000 string literals. It drives the real Tauri commands and CLI through the Tauri mock window runtime. It checks grants, isolation of slice IDs, the seven native views, field-aware method expressions, relationship paging, cancellation and a successful retry. No target program is run. The generated files live in a fresh temporary directory printed by the script. The packaged app has a separate native smoke test below. Drag-and-drop still needs a manual check.
 
 Set `ZWORD_TEST_CPP` to the `stripped` executable produced by `tests/fixtures/cpp_recovery/check.py` and `ZWORD_TEST_QT` to `Panel.dylib` produced by `tests/fixtures/qt_project/check.py` to exercise C++ RTTI and Qt declarations with the same test. These must be thin, locally built inputs.
+
+## Check the native macOS window
+
+Run from the repository root on an awake, unlocked macOS 14+ desktop with existing Accessibility and Screen Recording access. The script starts a separate instance of `target/release/Zword Studio.app` and verifies its bundle and new PID. It sends keys only to that PID. It uses Vision on the Studio window with the native chooser closed. It never requests permissions, takes a picture of the chooser, enumerates files, uses Finder or uses the clipboard.
+
+```sh
+xcrun swiftc -typecheck desktop/tests/native-smoke.swift
+xcrun swift desktop/tests/native-smoke.swift --resize --picker
+xcrun swift desktop/tests/native-smoke.swift --fixture
+```
+
+`--resize` resizes and restores the window. `--picker` opens the native chooser with Cmd-O and presses its verified Cancel button. Combining both flags with `--fixture` runs the cancellation check first, then opens a fresh chooser.
+
+`--fixture` takes no path. It requires the existing self-built `target/swift-projects/{x86_64,arm64}/Inputs/Mixed` files. It checks the thin architectures and TrailBook markers, combines them with `xcrun lipo -create` in a private temporary directory and checks both output slices. The Studio process uses a temporary home to isolate its remembered paths. The script removes the generated binary on exit and leaves the temporary home to the OS.
+
+The fixture check requires an identifiable Go to Folder sheet after Cmd-Shift-G and one selected item whose absolute path matches the generated file. Only then can it press Open. Success requires the fixture name, `选择目标架构`, `x86_64` and `arm64` in Studio, followed by Escape and a return to the welcome screen. It never starts indexing or executes the fixture. A timeout or missing accessibility evidence fails the check. Some remote macOS panels ignore PID-directed shortcuts or omit the selected URL. There is no fallback to global keys or opening the default selection.
 
 ## Boundaries and limits
 

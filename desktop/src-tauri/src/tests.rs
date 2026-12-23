@@ -550,6 +550,8 @@ fn real_ipc() {
         assert!(list["total"].as_u64().unwrap() > 0, "{section}: {list}");
         let mut methods = 0;
         let mut checked_cpp_method = false;
+        let mut inferred_qt = std::collections::BTreeSet::new();
+        let mut qt_signals = 0;
         for item in state::rows(&list["items"]) {
             let content=ipc(&window,"analyze",json!({"request":{"id":file["id"],"section":section,"operation":"view","view":"declaration","item":item}})).unwrap();
             methods += state::rows(&content["related"]).len();
@@ -561,6 +563,32 @@ fn real_ipc() {
                         .iter()
                         .find(|m| m["name"] == "Qt 方法分支")
                         .unwrap_or_else(|| panic!("{link}: {code}"));
+                    let links = state::rows(&code["related"]);
+                    let has = |name: &str| links.iter().any(|m| m["name"] == name);
+                    if link["name"].as_str().unwrap().ends_with("Changed") {
+                        qt_signals += 1;
+                        assert!(link["detail"].as_str().unwrap().contains("共享分发器"));
+                        assert!(!has("Qt 参数 1") && has("Qt 分支调用目标"));
+                    } else {
+                        assert!(inferred_qt.insert(link["address"].as_str().unwrap().to_owned()));
+                        assert!(link["detail"].as_str().unwrap().contains("推断的入口"));
+                        assert!(
+                            has("Qt 参数 1") && has("Qt 共享分发器") && !has("Qt 分支调用目标")
+                        );
+                        assert_eq!(has("Qt 参数 2"), link["name"] == "scale");
+                        assert_eq!(
+                            has("Qt 返回值写回"),
+                            matches!(link["name"].as_str(), Some("scale" | "bounded"))
+                        );
+                        for site in links.iter().filter(|m| {
+                            m["name"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with("Qt 参数") || s == "Qt 返回值写回")
+                        }) {
+                            let asm = ipc(&window, "analyze", json!({"request":{"id":file["id"],"operation":"view","section":"functions","view":"assembly","item":site}})).unwrap();
+                            assert_eq!(asm["address"], site["address"]);
+                        }
+                    }
                     assert_ne!(branch["address"], link["address"]);
                     assert!(branches.insert(branch["address"].as_str().unwrap().to_owned()));
                     let asm = ipc(&window, "analyze", json!({"request":{"id":file["id"],"operation":"view","section":"functions","view":"assembly","item":branch}})).unwrap();
@@ -597,6 +625,9 @@ fn real_ipc() {
                 );
                 checked_cpp_method = true;
             }
+        }
+        if section == "qt" && std::env::var_os("ZWORD_TEST_QT_CASES").is_some() {
+            assert_eq!((inferred_qt.len(), qt_signals), (7, 3));
         }
         assert!(section != "classes" || checked_cpp_method);
         assert!(methods > 0);

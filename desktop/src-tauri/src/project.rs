@@ -338,6 +338,9 @@ impl Project {
                         .join(", ");
                     let kind = match m["code_kind"].as_str() {
                         Some("dispatcher") => "共享分发器",
+                        Some("method") if m["target_basis"] == "moc_forwarder" => {
+                            "按参数转发推断的入口"
+                        }
                         Some("method") => "独立方法",
                         _ => "仅声明",
                     };

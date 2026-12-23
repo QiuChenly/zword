@@ -81,7 +81,7 @@ type Props = {
 const chunk = 350
 export function Listing({ data, text, label, go, find, notify, onField, position, font, children }: Props) {
   const rows = useMemo(() => text.replace(/\n$/, '').split('\n'), [text])
-  const scalar = text === data.source && ['integer_ir', 'integer_cfg', 'swift_integer_cfg'].includes(data.sourceBasis ?? '')
+  const scalar = text === data.source && ['integer_ir', 'integer_cfg', 'swift_integer_cfg', 'swift_constant_store_ir'].includes(data.sourceBasis ?? '')
   const fields = useMemo(() => new Set(data.fields?.map(item => item.name)), [data])
   const symbols = useMemo(() => {
     const byName = new Map<string, Item | null>()

@@ -548,7 +548,33 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                                     related.push(json!({"id":format!("qt:{field}:{address}"), "kind":"instruction", "address":address, "name":label,"detail":format!("查看汇编 · {address}")}));
                                 }
                             }
-                            if let Some(address) = hex(&invoke["call_target"]) {
+                            if selected.1["target_basis"] == "moc_forwarder" {
+                                notes.push(
+                                    "入口由 Qt 参数转发和函数起始表推断，原始 C++ 符号不可用。"
+                                        .into(),
+                                );
+                                let proof = &selected.1["forwarding"];
+                                if let Some(address) = hex(&selected.0["dispatcher"]) {
+                                    related.push(json!({"id":address,"kind":"function","address":address,"name":"Qt 共享分发器","detail":"返回转发方法的分发器"}));
+                                }
+                                for arg in rows(&proof["arguments"]) {
+                                    if let (Some(slot), Some(address)) =
+                                        (arg["slot"].as_u64(), hex(&arg["instruction"]))
+                                    {
+                                        let mode = if arg["transfer"] == "value32" {
+                                            "32 位值"
+                                        } else {
+                                            "间接传递"
+                                        };
+                                        related.push(json!({"id":format!("qt:arg:{slot}:{address}"),"kind":"instruction","address":address,"name":format!("Qt 参数 {slot}"),"detail":format!("{mode} · {address}")}));
+                                    }
+                                }
+                                if let Some(address) = hex(&proof["result_store"]) {
+                                    related.push(json!({"id":format!("qt:result:{address}"),"kind":"instruction","address":address,"name":"Qt 返回值写回","detail":format!("查看汇编 · {address}")}));
+                                }
+                            } else if let Some(address) = hex(&invoke["call_target"])
+                                && address != pc
+                            {
                                 related.push(json!({"id":address, "kind":"function", "address":address,"name":"Qt 分支调用目标", "detail":"可能指向共享函数或导入跳板"}));
                             }
                         }

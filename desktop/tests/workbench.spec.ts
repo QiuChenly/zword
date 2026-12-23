@@ -78,7 +78,8 @@ async function connect(page: Page) {
         if (state.scalar && r.view === 'decompile') return {
           title:item.name, address:item.address, language:'C', status:'complete', related:[], warnings:[], fields,
           sourceBasis:state.scalar, source:state.scalar === 'swift_integer_cfg'
-            ? 'if arg1 < 0 { return 0 }\nreturn max(arg1, self.budget)' : 'return min(self->budget, 1048576);',
+            ? 'if arg1 < 0 { return 0 }\nreturn max(arg1, self.budget)'
+            : state.scalar === 'swift_constant_store_ir' ? 'self.budget = 1048576' : 'return min(self->budget, 1048576);',
           text:'return sub_10000ace0(1048576);'
         }
         if (state.bridge && r.view === 'decompile') return {
@@ -378,8 +379,13 @@ test('field search stays separate from getter and setter links and Back restores
 test('inferred bounds and large constants stay literal while field and native links work', async ({page}) => {
   await connect(page)
   await enter(page)
-  for (const [index, basis] of ['integer_ir', 'integer_cfg', 'swift_integer_cfg'].entries()) {
-    const expression = basis === 'swift_integer_cfg' ? 'max(arg1, self.budget)' : 'min(self->budget, 1048576)'
+  const cases = [
+    ['integer_ir', 'min(self->budget, 1048576)'],
+    ['integer_cfg', 'min(self->budget, 1048576)'],
+    ['swift_integer_cfg', 'max(arg1, self.budget)'],
+    ['swift_constant_store_ir', 'self.budget = 1048576'],
+  ]
+  for (const [index, [basis, expression]] of cases.entries()) {
     await page.evaluate(b => { (window as any).scalar = b }, basis)
     await page.locator('.symbol').nth(index).click()
     const listing = page.locator('.lines').first()
