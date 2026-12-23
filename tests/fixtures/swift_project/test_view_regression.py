@@ -240,6 +240,23 @@ class RegressionTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 VERIFY['qt_methods'](broken, 5)
 
+    def test_qt_forwarding_rejects_shared_targets_or_partial_results(self):
+        row = {'kind': 'invokable', 'code_kind': 'method', 'target': '0x400', 'target_basis': 'moc_forwarder',
+               'arguments': [{'ty': 'int'}], 'result': 'int', 'body_path': 'one.cpp',
+               'forwarding': {'arguments': [{'slot': 1, 'transfer': 'value32', 'instruction': '0x120'}],
+                              'result_store': '0x138'},
+               'invoke': {'case_pc': '0x118', 'call_pc': '0x124', 'call_target': '0x400', 'relation': 'direct_call',
+                          'evidence': ['invoke_meta_method', 'case_branch', 'function_starts', 'direct_call_target']}}
+        def count(*rows):
+            return VERIFY['qt_methods']({'declarations': [{'methods': rows}]}, len(rows))
+        self.assertEqual(count(row)['inferred_forwarders'], [1, 1])
+        with self.assertRaises(ValueError):
+            count(row, row)
+        for bad in [dict(row, kind='signal'), dict(row, target='0x404'), dict(row, arguments=[]),
+                    dict(row, forwarding={'arguments': row['forwarding']['arguments']})]:
+            with self.assertRaises(ValueError):
+                count(bad)
+
     def test_release_gate_checks_executable_architectures_and_baseline(self):
         engine = self.before / 'sample'
         engine.write_bytes(b'first build')

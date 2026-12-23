@@ -244,6 +244,22 @@ def qt_methods(data, reflected):
     direct = [m for m in methods if m.get('code_kind') == 'method']
     if any(int(m['target'], 16) in dispatchers for m in direct):
         raise ValueError('Qt dispatcher counted as an independent method')
+    candidates = [m for m in direct if m.get('target_basis') == 'moc_forwarder']
+    edges_by_target = Counter(int(m['invoke']['call_target'], 16) for m in methods
+                              if m.get('invoke', {}).get('call_target'))
+    for m in candidates:
+        target = int(m['target'], 16)
+        proof = m.get('forwarding', {})
+        args = proof.get('arguments', [])
+        invoke = m.get('invoke', {})
+        if (m['kind'] == 'signal' or not args or edges_by_target[target] != 1
+                or int(invoke.get('call_target', '0'), 16) != target
+                or len(args) != len(m.get('arguments', []))
+                or any(arg.get('slot') != i or arg.get('transfer') not in ('value32', 'indirect')
+                       or not arg.get('instruction') for i, arg in enumerate(args, 1))
+                or (m.get('result') == 'void') != (invoke.get('relation') == 'tail_jump')
+                or bool(proof.get('result_store')) != (m.get('result') != 'void')):
+            raise ValueError('inconsistent Qt forwarding proof')
     # Count local moc IDs, including overloads and signals that share a stub.
     # Relations partition the cases. Evidence tags can overlap within one case.
     relations = Counter(branch_only=0, direct_call=0, tail_jump=0)
@@ -271,6 +287,8 @@ def qt_methods(data, reflected):
     edges = relations['direct_call'] + relations['tail_jump']
     return {'shared_dispatchers': len(dispatchers),
             'method_targets': [len(direct), reflected],
+            'inferred_forwarders': [len(candidates), reflected],
+            'exact_symbols': [sum(m.get('target_basis') == 'symbol' for m in direct), reflected],
             'direct_methods': [sum(bool(m.get('body_path')) for m in direct), reflected],
             'invoke_cases': [sum(relations.values()), reflected],
             'invoke_relations': {name: [count, reflected] for name, count in relations.items()},
@@ -290,10 +308,19 @@ def qt_score(folder, arch, log):
     if (results['architecture'] != arch or results['named_methods'] != named['method_targets']
             or behavior['methods_compared'][1] != reflected or behavior['methods_matching'][1] != reflected):
         raise ValueError('inconsistent Qt method denominators')
-    return {'moc_verified': {'classes': classes, 'methods': reflected, 'properties': properties,
-                             'enums': enums},
-            'stripped': stripped, 'symbol_bearing': named,
-            'symbol_bearing_host_behavior': behavior}
+    score = {'moc_verified': {'classes': classes, 'methods': reflected, 'properties': properties,
+                              'enums': enums},
+             'stripped': stripped, 'symbol_bearing': named,
+             'symbol_bearing_host_behavior': behavior}
+    if stripped['inferred_forwarders'][0]:
+        checked = results.get('stripped_host_behavior', {})
+        compared, total = checked.get('methods_compared', [0, 0])
+        hits, vectors = checked.get('vectors', [0, 0])
+        if (total != reflected or not 0 < compared <= stripped['direct_methods'][0]
+                or checked.get('methods_matching') != [compared, total] or not hits or hits != vectors):
+            raise ValueError('inconsistent stripped Qt host comparison')
+        score['stripped_host_behavior'] = checked
+    return score
 
 
 def ivar_score(folder, arch, log):

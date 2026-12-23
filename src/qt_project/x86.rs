@@ -1,6 +1,6 @@
 //! Mach-O x86_64 moc dispatch. The two selectors are QMetaObject::Call (ESI)
 //! and the class-local method ID (EDX). Only Call == 0 invokes a method.
-use super::{FunctionIndex, InvokeEvidence, indexed_target, invoke_evidence};
+use super::{Dispatch, FunctionIndex, forward, indexed_target, invoke_evidence};
 use crate::image::Image;
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
@@ -57,6 +57,9 @@ fn switch(rows: &[Instruction], selector: Register) -> Option<Switch> {
         || jump.code() != Code::Jmp_rm64
         || jump.op0_kind() != OpKind::Register
         || jump.op0_register() != delta
+        || [index, base, delta]
+            .iter()
+            .any(|r| matches!(r, Register::RDI | Register::RCX | Register::RSP))
         || (selector == Register::ESI && [index, base, delta].contains(&Register::RDX))
     {
         return None;
@@ -177,8 +180,10 @@ fn cases(
         }
         if ins.flow_control() != FlowControl::Next
             || info.info(ins).used_registers().iter().any(|r| {
-                matches!(r.register().full_register(), Register::RSI | Register::RDX)
-                    && !matches!(r.access(), OpAccess::Read | OpAccess::CondRead)
+                matches!(
+                    r.register().full_register(),
+                    Register::RSI | Register::RDX | Register::RDI | Register::RCX
+                ) && !matches!(r.access(), OpAccess::Read | OpAccess::CondRead)
             })
         {
             return None;
@@ -257,7 +262,7 @@ pub(super) fn invocations(
     index: &FunctionIndex,
     dispatcher: u64,
     methods: usize,
-) -> Option<Vec<Option<InvokeEvidence>>> {
+) -> Option<Vec<Dispatch>> {
     let function = index.at_entry(dispatcher)?;
     let length = usize::try_from(function.end.checked_sub(dispatcher)?).ok()?;
     if methods == 0 || length == 0 || length > 65_536 {
@@ -287,13 +292,20 @@ pub(super) fn invocations(
                         }
                         None => (None, None, "branch_only"),
                     };
-                Some(invoke_evidence(
-                    rows[i].ip(),
-                    call,
+                let forwarding = call.and_then(|pc| {
+                    forward::intel(
+                        &rows,
+                        i,
+                        position(&rows, pc)?,
+                        |slot| super::system_binding(image, slot, "___stack_chk_guard"),
+                        stack_failure,
+                    )
+                });
+                Dispatch {
+                    invoke: invoke_evidence(rows[i].ip(), call, target, relation, evidence),
                     target,
-                    relation,
-                    evidence,
-                ))
+                    forwarding,
+                }
             })
             .collect(),
     )

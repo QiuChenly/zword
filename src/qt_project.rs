@@ -11,14 +11,23 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
 
+#[path = "qt_project/forward.rs"]
+mod forward;
 #[path = "qt_project/x86.rs"]
 mod x86;
+
+struct Dispatch {
+    invoke: InvokeEvidence,
+    target: Option<u64>,
+    forwarding: Option<forward::Proof>,
+}
 
 struct Project<'a> {
     output: &'a Path,
     remaining: usize,
     links: String,
     symbols: BTreeMap<String, Option<u64>>,
+    forwarded: forward::Methods,
     bodies: BTreeMap<(u64, u64), Value>,
     selection: Option<&'a str>,
     limit: usize,
@@ -77,6 +86,10 @@ fn stack_failure_stub(image: &crate::image::Image, target: u64) -> bool {
     let Some(slot) = crate::analysis::import_stub_slot(image, target) else {
         return false;
     };
+    system_binding(image, slot, "___stack_chk_fail")
+}
+
+fn system_binding(image: &crate::image::Image, slot: u64, symbol: &str) -> bool {
     let Some(table) = image.macho_fixups() else {
         return false;
     };
@@ -93,7 +106,7 @@ fn stack_failure_stub(image: &crate::image::Image, target: u64) -> bool {
             !binding.weak
                 && binding.addend == 0
                 && table.is_regular_library_load(binding.library_ordinal)
-                && binding.name.as_deref() == Some("___stack_chk_fail")
+                && binding.name.as_deref() == Some(symbol)
                 && binding.library.as_deref() == Some("/usr/lib/libSystem.B.dylib")
         })
 }
@@ -142,7 +155,7 @@ fn arm_cond_target(word: u32, pc: u64) -> Option<u64> {
 
 // Restrict the prefix to selector-preserving frame and stack-guard setup.
 fn arm_prologue(word: u32) -> bool {
-    let preserves_args = !matches!(word & 31, 1 | 2);
+    let preserves_args = !matches!(word & 31, 0..=3);
     match word & 0xffc0_0000 {
         0xa900_0000 | 0xf900_0000 => true,     // STP / STR, no writeback
         0xa980_0000 => (word >> 5) & 31 == 31, // STP [sp, ...]!
@@ -316,7 +329,7 @@ fn arm_invocations(
     index: &FunctionIndex,
     class: &MetaObject,
     dispatcher: u64,
-) -> Option<Vec<Option<InvokeEvidence>>> {
+) -> Option<Vec<Dispatch>> {
     let function = index.at_entry(dispatcher)?;
     let words = arm_instructions(image, function)?;
     let (starts, boundaries) = arm_cases(&words, dispatcher, class.methods.len())?;
@@ -346,7 +359,20 @@ fn arm_invocations(
                 if target.is_some() {
                     evidence.push("direct_call_target");
                 }
-                Some(invoke_evidence(case_pc, site, target, relation, evidence))
+                let forwarding = site.and_then(|site| {
+                    forward::arm(
+                        &words,
+                        case_pc,
+                        site,
+                        |slot| system_binding(image, slot, "___stack_chk_guard"),
+                        |target| stack_failure_stub(image, target),
+                    )
+                });
+                Dispatch {
+                    invoke: invoke_evidence(case_pc, site, target, relation, evidence),
+                    target,
+                    forwarding,
+                }
             })
             .collect(),
     )
@@ -460,7 +486,7 @@ fn recover_invocations(
     image: &crate::image::Image,
     index: &FunctionIndex,
     class: &MetaObject,
-) -> Option<Vec<Option<InvokeEvidence>>> {
+) -> Option<Vec<Dispatch>> {
     let dispatcher = class.dispatcher?;
     match image.info.architecture.as_str() {
         "x86_64" => x86::invocations(image, index, dispatcher, class.methods.len()),
@@ -482,12 +508,22 @@ fn write_invoke_note(text: &mut String, method: &Method) -> std::fmt::Result {
 fn body_note(
     class: &MetaObject,
     method: &Method,
-    direct: bool,
+    basis: &str,
     pc: u64,
     state: &str,
 ) -> Result<String> {
     let mut text = format!("// Inferred pseudocode ({state}) at {pc:#x}\n");
-    if direct {
+    if basis == "moc_forwarder" {
+        write!(
+            text,
+            "// Inferred moc target for {} {} · local ID {}",
+            method.result,
+            method.cpp_name(&class.name),
+            method.local_index
+        )?;
+        write_invoke_note(&mut text, method)?;
+        text.push_str("\n// The argument transfers identify a callable target. The original C++ symbol is unavailable.\n");
+    } else if basis == "symbol" {
         writeln!(
             text,
             "// Symbol match for {} {}",
@@ -554,13 +590,22 @@ impl Project<'_> {
             .copied()
             .flatten()
             .filter(|pc| *pc != 0 && class.dispatcher != Some(*pc));
-        let Some(pc) = direct.or(class.dispatcher) else {
+        let (pc, basis) = if let Some(pc) = direct {
+            (pc, "symbol")
+        } else if let Some((pc, proof)) = self.forwarded.get(&(class.address, m.local_index)) {
+            entry["forwarding"] = serde_json::to_value(proof)?;
+            write!(header, " · inferred moc target {pc:#x}")?;
+            (*pc, "moc_forwarder")
+        } else if let Some(dispatcher) = class.dispatcher {
+            (dispatcher, "dispatcher")
+        } else {
             return Ok(());
         };
-        let kind = if direct.is_some() {
-            "method"
-        } else {
+        entry["target_basis"] = json!(basis);
+        let kind = if basis == "dispatcher" {
             "dispatcher"
+        } else {
+            "method"
         };
         entry["code_kind"] = json!(kind);
         entry["target"] = json!(format!("{pc:#x}"));
@@ -583,7 +628,7 @@ impl Project<'_> {
                         "partial"
                     };
                 let path = format!("Implementations/{:x}_{pc:x}.cpp", class.address);
-                let mut annotated = body_note(class, m, direct.is_some(), pc, state)?;
+                let mut annotated = body_note(class, m, basis, pc, state)?;
                 annotated.push_str(text);
                 self.write(&path, annotated.as_bytes())?;
                 body = json!({"body_status":state,"body_path":path,"complete_text":answer["complete_text"]});
@@ -695,15 +740,16 @@ pub fn export(
     let meta = crate::macho_meta_query::qt_sections(image).map_err(anyhow::Error::msg)?;
     let mut report = recover(&meta, image.macho_fixups().as_deref());
     let filter = filter.map(str::to_ascii_lowercase);
-    report.classes.retain(|c| {
+    let selected = |c: &MetaObject| {
         filter
             .as_ref()
             .is_none_or(|s| c.name.to_ascii_lowercase().contains(s))
-    });
+    };
+    let mut forwarded = forward::Methods::new();
     let mut symbols = BTreeMap::new();
     let mut name_bytes = 0;
-    if method_limit > 0 && !report.classes.is_empty() {
-        for class in &report.classes {
+    if method_limit > 0 && report.classes.iter().any(selected) {
+        for class in report.classes.iter().filter(|c| selected(c)) {
             for m in class.methods.iter().filter(|m| wanted(m, method)) {
                 let name = m.cpp_name(&class.name);
                 name_bytes += name.len();
@@ -721,14 +767,35 @@ pub fn export(
         match_symbols(&index, &mut symbols);
         symbols
             .retain(|_, pc| pc.is_some_and(|addr| addr != 0 && image.is_executable_address(addr)));
+        let mut claims = forward::Claims::default();
+        // A filtered export must not turn a shared target into a unique one.
+        // Bound the extra scan and keep the original dispatcher on exhaustion.
+        let mut complete = report.warnings.is_empty() && report.classes.len() <= 512;
         for class in &mut report.classes {
-            if let Some(invoke) = recover_invocations(image, &index, class) {
-                for (method, evidence) in class.methods.iter_mut().zip(invoke) {
-                    method.invoke = evidence;
+            if !complete && !selected(class) {
+                continue;
+            }
+            if class.methods.is_empty() {
+                continue;
+            }
+            let Some(cases) = recover_invocations(image, &index, class) else {
+                complete = false;
+                continue;
+            };
+            for (i, case) in cases.into_iter().enumerate() {
+                let method = &class.methods[i];
+                if let Some(target) = case.target {
+                    let proof = forward::candidate(class, method, case.forwarding);
+                    claims.observe(target, class.address, method.local_index, proof);
                 }
+                class.methods[i].invoke = Some(case.invoke);
             }
         }
+        if complete {
+            forwarded = claims.resolve(&index, &report.classes);
+        }
     }
+    report.classes.retain(selected);
     fs::create_dir(output)?;
     fs::create_dir(output.join("Headers"))?;
     fs::create_dir(output.join("Implementations"))?;
@@ -738,6 +805,7 @@ pub fn export(
         limit: method_limit,
         selection: method,
         symbols,
+        forwarded,
         bodies: BTreeMap::new(),
         links: String::from(
             "# Qt meta-objects\n\nMethod numbers are local to each class. Dispatcher links refer to shared moc code.\n\n",
