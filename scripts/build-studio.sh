@@ -46,9 +46,23 @@ codesign --force --sign - "$app/Contents/MacOS/zword"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 [ "$("$app/Contents/MacOS/zword" --version)" = "$version" ]
-if [ -e "$dest/Zword Studio.app" ]; then mv "$dest/Zword Studio.app" "$work/previous.app"; fi
-if ! mv "$app" "$dest/Zword Studio.app"; then
-  if [ -e "$work/previous.app" ]; then mv "$work/previous.app" "$dest/Zword Studio.app"; fi
+installed="$dest/Zword Studio.app"
+previous="$work/previous.app"
+if [ -e "$installed" ] || [ -L "$installed" ]; then
+  # This is a temporary rollback copy. Never remove an unrelated directory.
+  if [ -L "$installed" ] || [ ! -d "$installed" ] ||
+     [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$installed/Contents/Info.plist")" != 'dev.zword.studio' ]; then
+    printf '%s\n' 'Unexpected existing Studio bundle. Installation stopped.' >&2
+    exit 1
+  fi
+  mv "$installed" "$previous"
+fi
+if ! mv "$app" "$installed"; then
+  if [ -d "$previous" ]; then mv "$previous" "$installed"; fi
   exit 1
 fi
-printf 'Installed %s\n%s\n' "$dest/Zword Studio.app" "$version"
+# The checked app is in place. Only this invocation's private staging
+# directory can hold the rollback copy, never a user-selected path.
+if [ -d "$previous" ]; then rm -rf -- "$previous"; fi
+rmdir "$work"
+printf 'Installed %s\n%s\n' "$installed" "$version"
