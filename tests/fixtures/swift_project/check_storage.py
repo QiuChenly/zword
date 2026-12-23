@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +33,66 @@ def check_wrong_provider(tool, out, image, arch):
         assert ty['state'] == 'swift_partial' and ty['mangled'].startswith('\\x09{'), ty
         assert 'demangled' not in ty and 'accessor' not in ty, ty
     print(arch, 'unexpected provider rejected', len(fields), '/', len(TYPES))
+
+
+def store_negatives(original, limits):
+    # These thin test dylibs map __TEXT at zero. Follow and verify the relative
+    # references before changing one fact at a time in a never-executed copy.
+    def relative(pos):
+        return pos + struct.unpack_from('<i', original, pos)[0]
+
+    desc = relative(int(limits['descriptor'], 16) + 16)
+    stride, count = struct.unpack_from('<HI', original, desc + 10)
+    assert stride >= 12 and count == len(limits['fields'])
+    offset, = [desc + 16 + i * stride for i, f in enumerate(limits['fields']) if f['name'] == 'maximum']
+    assert original.startswith(b'maximum\0', relative(offset + 8)) and original[offset] & 2
+    immutable = bytearray(original)
+    immutable[offset] &= ~2
+    yield 'Immutable', immutable
+    ty = relative(offset + 4)
+    assert original.startswith(b'Si\0', ty)
+    floating = bytearray(original)
+    floating[ty:ty+2] = b'Sd'  # Double has the same width as Int.
+    yield 'Floating', floating
+    core = b'/usr/lib/swift/libswiftCore.dylib'
+    assert original.count(core) == 1
+    yield 'OtherCore', original.replace(core, core.replace(b'Core', b'Fake'))
+
+
+def check_constant_store(tool, out, image, classes, info, negatives):
+    limits, runtime = classes['FieldStore.Limits'], classes['Limits']
+    method, = [m for m in limits['methods'] if m['method'] == info['method']]
+    assert method['kind'] == 'method' and method['instance'] and not method['async']
+    view = info['source_view']
+    assert method['source_view'] == view and view['entry'] == method['target'] == info['target']
+    assert view['basis'] == 'swift_constant_store_ir' and view['slot'] == method['slot']
+    assert view['swift_descriptor'] == limits['descriptor'] and view['owner_address'] == runtime['descriptor']
+    assert view['owner'] == limits['runtime_name'] == runtime['runtime_name']
+    assert view['name'] == f"{limits['name']}.{info['method']}"
+    assert view['expression'] == 'self.maximum = 0' and view['signature_inferred'] is False
+    assert 'signature unknown' in view['text'] and 'func ' not in view['text']
+    listing = (out / 'Project' / limits['path']).read_text()
+    assert f"func {info['method']}(...) {{\n        self.maximum = 0\n    }}" in listing
+    assert '\n    self.maximum = 0' not in listing
+    assert view['constant'] == {'literal': '0', 'signed': True, 'bits': 64}
+    assert view['field_type'] == 'Swift.Int' and (view['offset'], view['size']) == (32, 8)
+    store, = view['instructions']
+    call, = view['calls']
+    assert call['symbol'] == '_swift_beginAccess' and int(view['entry'], 16) < int(call['instruction'], 16) < int(store, 16)
+    assert view['field_access'] == {'operation': 'write', 'field': 'maximum', 'offset': 32,
+                                    'size': 8, 'instruction': store}
+    assert 'branch' not in view and 'ownership_helper' not in view
+    if not negatives:
+        return
+    for name, changed in store_negatives(image.read_bytes(), limits):
+        altered, project = out / f'{name}.dylib', out / name
+        altered.write_bytes(changed)
+        subprocess.run([tool, 'swift-project', altered, '--store', out/'negative-store',
+                        '--filter', limits['name'], '--method', info['method'], '--budget-ms', '60000',
+                        '--output', project], check=True, stdout=subprocess.DEVNULL)
+        row, = json.loads((project / 'index.json').read_text())['implementations']
+        assert row['target'] == info['target'] and row['method'] == info['method'] and row['complete_text'], name
+        assert (project / row['body_path']).is_file() and 'source_view' not in row and 'source_path' not in row, name
 
 
 def build(tool, work, arch, deployment):
@@ -83,7 +144,8 @@ def build(tool, work, arch, deployment):
     check_bridges(project, result, 'SampleFormatter', 'FieldStore.Formatter', 'prefix', 'format:')
     methods = {m['method']: m for m in result['implementations']}
     for method, field, text in [('format:', 'prefix', 'self.prefix + arg1'),
-                                ('method_7', 'maximum', 'min(arg1, self.maximum)')]:
+                                ('method_7', 'maximum', 'min(arg1, self.maximum)'),
+                                ('method_8', 'maximum', 'self.maximum = 0')]:
         info = methods[method]
         view = info['source_view']
         assert view['field'] == field and view['kind'] == 'swift_method'
@@ -91,9 +153,11 @@ def build(tool, work, arch, deployment):
             assert view['basis'] == 'swift_string_bridge_ir' and info['method_view'] == view
             assert view['calls'][-1]['symbol'] == '_objc_autoreleaseReturnValue'
             assert len(view['calls']) == 8 and view['size'] == 16
-        else:
+        elif method == 'method_7':
             assert view['basis'] == 'swift_integer_cfg' and view['branch']['operation'] == 'min'
-        direct = [tool, 'decompile', image, info['target'], '--store', out / f'cold-{field}']
+        else:
+            check_constant_store(tool, out, image, classes, info, negatives=deployment == 13)
+        direct = [tool, 'decompile', image, info['target'], '--store', out / f"cold-{field}-{info['target']}"]
         assert subprocess.check_output(direct + ['--text'], text=True).rstrip() == view['text'].rstrip()
         assert json.loads(subprocess.check_output(direct + ['--detail', 'full']))['method_view'] == view
         assert text in (project / info['source_path']).read_text()

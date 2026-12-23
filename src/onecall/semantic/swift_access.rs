@@ -1,6 +1,6 @@
 //! A slot is an association, not a source name. Require a unique method and
 //! descriptor link, then verify actual register and storage effects.
-use super::{ImageMetadata, Session, hex, swift_fields};
+use super::{ImageMetadata, Session, hex, swift_fields, swift_fields::Method};
 use crate::macho_meta::pointer_source;
 use serde_json::{Value, json};
 use std::{cell::OnceCell, collections::BTreeMap};
@@ -141,15 +141,26 @@ pub(in crate::onecall) fn render(
     } else {
         access.field_type.strip_prefix("Swift.")?.to_owned()
     };
-    let (view_kind, basis, name, expression) = if let Some(guard) = &access.guard {
+    let (view_kind, basis, name, expression) = if let Some(method) = &access.method {
         let label = format!("{kind}_{slot}");
-        let op = if guard.min { "min" } else { "max" };
-        let expression = format!(
-            "func {label}(_ arg1: Int) -> Int {{\n    if arg1 < 0 {{ return 0 }}\n    return {op}(arg1, self.{field})\n}}"
-        );
+        let (basis, expression) = match method {
+            Method::Guarded(guard) => {
+                let op = if guard.min { "min" } else { "max" };
+                (
+                    "swift_integer_cfg",
+                    format!(
+                        "func {label}(_ arg1: Int) -> Int {{\n    if arg1 < 0 {{ return 0 }}\n    return {op}(arg1, self.{field})\n}}"
+                    ),
+                )
+            }
+            Method::ConstantStore { literal, .. } => (
+                "swift_constant_store_ir",
+                format!("self.{field} = {literal}"),
+            ),
+        };
         (
             "swift_method",
-            "swift_integer_cfg",
+            basis,
             format!("{owner}.{label}"),
             expression,
         )
@@ -177,6 +188,9 @@ pub(in crate::onecall) fn render(
             super::super::import_view::line(raw)?
         ));
     }
+    if matches!(&access.method, Some(Method::ConstantStore { .. })) {
+        text.push_str("// Method body only · signature unknown\n");
+    }
     text.push_str(&format!(
         "// {} +{} · {} bytes · {pc:#x}\n{expression}\n",
         access.access, access.offset, access.size
@@ -190,7 +204,7 @@ pub(in crate::onecall) fn render(
         "name":name,"raw_name":raw,"expression":expression,"text":text, "field":field,"field_type":access.field_type,"size":access.size,"offset":access.offset,
         "field_access":{"field":field,"operation":access.access,"offset":access.offset,"size":access.size,"instruction":instructions.first()},
         "instructions":instructions,"calls":access.calls.iter().map(|(at,s)|json!({"instruction":hex(*at),"symbol":s})).collect::<Vec<_>>() });
-    if let Some(g) = access.guard {
+    if let Some(Method::Guarded(g)) = &access.method {
         view["branch"] = json!({"compare":hex(g.test), "instruction":hex(g.jump),
             "condition": if g.negative_taken {"<"} else {">="}, "signed":true,
             "taken":hex(g.taken), "fallthrough":hex(g.fall),
@@ -199,6 +213,9 @@ pub(in crate::onecall) fn render(
             view["branch"]["merge"] = json!(hex(merge));
         }
         view["signature_inferred"] = json!(true);
+    } else if let Some(Method::ConstantStore { literal, signed }) = &access.method {
+        view["signature_inferred"] = json!(false);
+        view["constant"] = json!({"literal":literal, "signed":signed, "bits":64});
     }
     if let Some((site, helper)) = access.ownership_helper {
         view["ownership_helper"] = json!({"instruction":hex(site), "entry":hex(helper.entry),

@@ -11,6 +11,7 @@ private struct Inputs: Decodable {
 private struct Results: Encodable {
     var board: [Int] = []
     var limits: [Int] = []
+    var reset: [Int] = []
     var presenter: [[String]] = []
     var formatter: [[String]] = []
 }
@@ -30,6 +31,9 @@ private struct Results: Encodable {
             limits.maximum = pair[0]
             results.board.append(board.value(pair[1]))
             results.limits.append(limits.apply(pair[1]))
+            limits.maximum = pair[1]
+            limits.reset()
+            results.reset.append(limits.maximum)
         }
         for pair in inputs.strings {
             precondition(pair.count == 2)

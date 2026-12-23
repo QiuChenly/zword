@@ -51,7 +51,8 @@ def read_source(project, row):
 
 def view(row):
     source = row.get('source_view', {})
-    if source.get('basis') in ('swift_accessor_ir', 'swift_integer_cfg', 'swift_string_bridge_ir'):
+    if source.get('basis') in ('swift_accessor_ir', 'swift_integer_cfg', 'swift_string_bridge_ir',
+                              'swift_constant_store_ir'):
         return source
     method = row.get('method_view', {})
     if method.get('kind') in ('objc_field_access', 'objc_super_send'):

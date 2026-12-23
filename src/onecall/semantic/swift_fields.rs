@@ -1,4 +1,4 @@
-//! Recover complete native Swift accessors from typed storage and lifted effects.
+//! Recover native Swift field accesses from typed storage and lifted effects.
 //! Keep runtime calls and whole-value transfers as separate evidence. Only a
 //! matching field type and layout can distinguish a word from half a String.
 use crate::{
@@ -18,6 +18,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 mod bridge;
 pub(super) use bridge::string_bridge;
+mod constant;
 mod guarded;
 mod optional_closure;
 use optional_closure::Helper;
@@ -37,7 +38,13 @@ pub(super) struct FieldAccess {
     #[serde(skip)]
     pub(super) ownership_helper: Option<(u64, Helper)>,
     #[serde(skip)]
-    pub(super) guard: Option<guarded::Guard>,
+    pub(super) method: Option<Method>,
+}
+
+#[derive(Debug)]
+pub(super) enum Method {
+    Guarded(guarded::Guard),
+    ConstantStore { literal: String, signed: bool },
 }
 
 // A label or a stub-shaped instruction sequence alone cannot identify the
@@ -680,7 +687,7 @@ fn link(
         instructions: proof.instructions,
         calls: proof.calls,
         ownership_helper: proof.ownership_helper,
-        guard: None,
+        method: None,
     })
 }
 
@@ -730,14 +737,17 @@ pub(super) fn infer(
     }
     let ir = ir::lift_function(&graph);
     if kind == "method" {
-        let (proof, guard) = guarded::infer(&ir, md.meta.is_arm64(), |addr| {
-            runtime(image, md, &table, addr) == Some("_swift_beginAccess")
-        })?;
+        let begin = |addr| runtime(image, md, &table, addr) == Some("_swift_beginAccess");
+        if ir.blocks.len() == 1 {
+            let (proof, value) = constant::infer(&ir, md.meta.is_arm64(), begin)?;
+            return constant::link(proof, value, md, class, ty);
+        }
+        let (proof, guard) = guarded::infer(&ir, md.meta.is_arm64(), begin)?;
         let mut hit = link(proof, md, class, ty)?;
         if hit.field_type != "Swift.Int" {
             return None;
         }
-        hit.guard = Some(guard);
+        hit.method = Some(Method::Guarded(guard));
         return Some(hit);
     }
     let proof = prove(&ir, md.meta.is_arm64(), write, |addr| {

@@ -762,6 +762,20 @@ pub fn export(
                     .entry(field.to_owned())
                     .or_default()
                     .push(format!("{operation} {target}"));
+            } else if item["source_view"]["basis"] == "swift_constant_store_ir" {
+                // A statement is an inferred method body, never an initializer
+                // at class scope. Keep the unknown signature explicit.
+                let statement = item["source_view"]["expression"]
+                    .as_str()
+                    .context("missing store statement")?;
+                writeln!(
+                    listing,
+                    "    // Method body only · signature unknown · {location}"
+                )?;
+                writeln!(
+                    listing,
+                    "    {scope}func {label}(...) {{\n        {statement}\n    }}"
+                )?;
             } else if let Some(expr) = item["source_view"]["expression"].as_str() {
                 writeln!(listing, "    // Inferred from {location}")?;
                 for row in expr.lines() {

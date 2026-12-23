@@ -43,6 +43,10 @@ def evaluate(text, field, operation):
         if match and match[3] == slot:
             combine = {'min': min, 'max': max}[match[2]]
             return lambda old, arg: 0 if {'<': arg < 0, '<=': arg <= 0, '>=': arg >= 0, '>': arg > 0}[match[1]] else combine(arg, old)
+    if operation == 'store':
+        match = re.fullmatch(rf'{re.escape(slot)} = (-?\d{{1,20}})', text)
+        if match and -(1 << 63) <= int(match[1]) < (1 << 63):
+            return lambda old, arg: int(match[1])
     if operation == 'getter' and text == f'get {{ return {slot} }}':
         return lambda old, arg: old
     if operation == 'setter' and text == f'set {{ {slot} = newValue }}':
@@ -74,14 +78,17 @@ def score(root, arch, inputs, expected):
         def check(cls, label, field, operation, pairs, answers):
             row, = (m for m in project['implementations'] if (m['owner'], m['method']) == (cls, label))
             view = row['source_view']
-            basis = 'swift_integer_cfg' if operation == 'bound' else 'swift_string_bridge_ir'
-            if view['basis'] != basis or view['field'] != field or view.get('bridge_operation', 'bound') != operation:
+            basis = {'bound': 'swift_integer_cfg', 'store': 'swift_constant_store_ir'}.get(operation, 'swift_string_bridge_ir')
+            bridge = None if operation in ('bound', 'store') else operation
+            if view['basis'] != basis or view['field'] != field or view.get('bridge_operation') != bridge:
                 raise ValueError(f'unexpected proof for {name} {cls}.{label}')
             compute = evaluate(view['expression'], field, operation)
             wrong = [i for i, (pair, truth) in enumerate(zip(pairs, answers, strict=True)) if compute(*pair) != truth]
             rows.append({'build': name, 'owner': cls, 'method': label, 'entry': row['target'], 'operation': operation,
                          'matches': [len(pairs) - len(wrong), len(pairs)], 'first_mismatch': wrong[0] if wrong else None})
         check(owner, method, field, 'bound', inputs['integers'], expected[key])
+        if name.startswith('Storage-'):
+            check(owner, 'method_8', field, 'store', inputs['integers'], expected['reset'])
         if name == 'Pure':
             continue
         cls, field, append, key = (('TBPresenter', 'caption', 'decorate:', 'presenter') if name == 'Mixed'
