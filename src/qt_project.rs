@@ -4,13 +4,15 @@ use crate::classes::demangle::{Work, itanium_symbol_within};
 use crate::function_index::{Function, FunctionIndex, NameKind};
 use crate::onecall::{DecompileOptions, Session, Subject, decompile};
 use anyhow::{Result, ensure};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
+
+#[path = "qt_project/x86.rs"]
+mod x86;
 
 struct Project<'a> {
     output: &'a Path,
@@ -71,6 +73,31 @@ fn indexed_target(index: &FunctionIndex, dispatcher: u64, target: u64) -> bool {
     target != dispatcher && index.at_entry(target).is_some()
 }
 
+fn stack_failure_stub(image: &crate::image::Image, target: u64) -> bool {
+    let Some(slot) = crate::analysis::import_stub_slot(image, target) else {
+        return false;
+    };
+    let Some(table) = image.macho_fixups() else {
+        return false;
+    };
+    let Some(fixup) = table.at(slot) else {
+        return false;
+    };
+    let crate::macho_fixups::FixupTarget::Bind { import, addend: 0 } = fixup.target else {
+        return false;
+    };
+    // A nearby non-returning function alone cannot identify a guard exit.
+    table.is_exhaustive()
+        && fixup.width == 8
+        && table.import(import).is_some_and(|binding| {
+            !binding.weak
+                && binding.addend == 0
+                && table.is_regular_library_load(binding.library_ordinal)
+                && binding.name.as_deref() == Some("___stack_chk_fail")
+                && binding.library.as_deref() == Some("/usr/lib/libSystem.B.dylib")
+        })
+}
+
 fn invoke_evidence(
     case_pc: u64,
     call_pc: Option<u64>,
@@ -87,157 +114,6 @@ fn invoke_evidence(
         relation,
         evidence,
     }
-}
-
-fn immediate(ins: &Instruction) -> Option<u64> {
-    match ins.op1_kind() {
-        OpKind::Immediate8
-        | OpKind::Immediate16
-        | OpKind::Immediate32
-        | OpKind::Immediate64
-        | OpKind::Immediate8to16
-        | OpKind::Immediate8to32
-        | OpKind::Immediate8to64
-        | OpKind::Immediate32to64 => Some(ins.immediate(1)),
-        _ => None,
-    }
-}
-
-fn x86_instructions(
-    image: &crate::image::Image,
-    function: Function,
-) -> Option<Vec<(u64, Instruction)>> {
-    let length = usize::try_from(function.end.checked_sub(function.address)?).ok()?;
-    if length == 0 || length > 65_536 {
-        return None;
-    }
-    let bytes = image.read_code(function.address, length).ok()?;
-    let mut decoder = Decoder::with_ip(64, &bytes, function.address, DecoderOptions::NONE);
-    let mut rows = Vec::new();
-    while decoder.can_decode() {
-        let instruction = decoder.decode();
-        if instruction.is_invalid() || instruction.len() == 0 {
-            return None;
-        }
-        rows.push((instruction.ip(), instruction));
-    }
-    Some(rows)
-}
-
-fn x86_direct_edge(
-    rows: &[(u64, Instruction)],
-    case_pc: u64,
-    index: &FunctionIndex,
-    dispatcher: u64,
-) -> (Option<u64>, Option<u64>, &'static str) {
-    for &(_, instruction) in rows.iter().filter(|(pc, _)| *pc >= case_pc) {
-        let flow = instruction.flow_control();
-        let direct = matches!(flow, FlowControl::Call | FlowControl::UnconditionalBranch);
-        if direct && indexed_target(index, dispatcher, instruction.near_branch_target()) {
-            let relation = if flow == FlowControl::Call {
-                "direct_call"
-            } else {
-                "tail_jump"
-            };
-            return (
-                Some(instruction.ip()),
-                Some(instruction.near_branch_target()),
-                relation,
-            );
-        }
-        if matches!(flow, FlowControl::Return | FlowControl::IndirectBranch)
-            || flow == FlowControl::UnconditionalBranch
-        {
-            break;
-        }
-    }
-    (None, None, "branch_only")
-}
-
-fn x86_invocations(
-    image: &crate::image::Image,
-    index: &FunctionIndex,
-    class: &MetaObject,
-    dispatcher: u64,
-) -> Option<Vec<Option<InvokeEvidence>>> {
-    let function = index.at_entry(dispatcher)?;
-    let rows = x86_instructions(image, function)?;
-    let methods = class.methods.len();
-    if methods == 0 {
-        return Some(Vec::new());
-    }
-    let mut table = None;
-    for i in 0..rows.len().saturating_sub(3) {
-        let (_, cmp) = rows[i];
-        if cmp.mnemonic() != Mnemonic::Cmp
-            || cmp.op0_register() != Register::EDX
-            || immediate(&cmp).and_then(|n| usize::try_from(n).ok()) != Some(methods - 1)
-        {
-            continue;
-        }
-        for j in i + 2..(i + 5).min(rows.len()) {
-            let (_, lea) = rows[j];
-            if lea.mnemonic() != Mnemonic::Lea
-                || lea.memory_base() != Register::RIP
-                || lea.op0_kind() != OpKind::Register
-            {
-                continue;
-            }
-            let base = lea.op0_register();
-            let table_address = lea.ip_rel_memory_address();
-            if rows[j + 1..].iter().take(3).any(|(_, ins)| {
-                ins.mnemonic() == Mnemonic::Movsxd
-                    && ins.memory_base() == base
-                    && ins.memory_index() != Register::None
-                    && ins.memory_index_scale() == 4
-            }) {
-                table = Some(table_address);
-                break;
-            }
-        }
-        if table.is_some() {
-            break;
-        }
-    }
-    let table = table?;
-    let table_bytes = image.read_code(table, methods.checked_mul(4)?).ok()?;
-    let mut cases = vec![None; methods];
-    for (local, slot) in cases.iter_mut().enumerate() {
-        let raw = u32::from_le_bytes(table_bytes[local * 4..local * 4 + 4].try_into().ok()?);
-        let offset = i64::from(raw as i32);
-        let case_pc = if offset >= 0 {
-            table.checked_add(offset as u64)?
-        } else {
-            table.checked_sub(offset.unsigned_abs())?
-        };
-        if case_pc >= function.address && case_pc < function.end {
-            *slot = Some(case_pc);
-        }
-    }
-    if cases.iter().any(Option::is_none) {
-        return None;
-    }
-    Some(
-        cases
-            .into_iter()
-            .map(|case_pc| {
-                let case_pc = case_pc?;
-                let (call_pc, call_target, relation) =
-                    x86_direct_edge(&rows, case_pc, index, dispatcher);
-                let mut evidence = vec!["invoke_meta_method", "case_branch", "function_starts"];
-                if call_target.is_some() {
-                    evidence.push("direct_call_target");
-                }
-                Some(invoke_evidence(
-                    case_pc,
-                    call_pc,
-                    call_target,
-                    relation,
-                    evidence,
-                ))
-            })
-            .collect(),
-    )
 }
 
 fn signed_branch_offset(word: u32, bits: u32) -> i64 {
@@ -260,55 +136,87 @@ fn arm_branch(word: u32, pc: u64) -> Option<(u64, bool)> {
     None
 }
 
-fn arm_cbz(word: u32, pc: u64) -> Option<(u8, bool, u64)> {
-    if word & 0x7e00_0000 != 0x3400_0000 {
-        return None;
-    }
-    let register = (word & 31) as u8;
-    let nonzero = word & 0x0100_0000 != 0;
-    let offset = signed_branch_offset(word >> 5, 19).checked_mul(4)?;
-    let target = if offset >= 0 {
-        pc.checked_add(offset as u64)?
-    } else {
-        pc.checked_sub(offset.unsigned_abs())?
-    };
-    Some((register, nonzero, target))
+fn arm_cond_target(word: u32, pc: u64) -> Option<u64> {
+    pc.checked_add_signed(signed_branch_offset(word >> 5, 19) * 4)
 }
 
-fn arm_cmp(word: u32) -> Option<(u8, u32)> {
-    if word & 0x7f00_0000 != 0x7100_0000 || word & 0x0040_0000 != 0 {
-        return None;
+// Restrict the prefix to selector-preserving frame and stack-guard setup.
+fn arm_prologue(word: u32) -> bool {
+    let preserves_args = !matches!(word & 31, 1 | 2);
+    match word & 0xffc0_0000 {
+        0xa900_0000 | 0xf900_0000 => true,     // STP / STR, no writeback
+        0xa980_0000 => (word >> 5) & 31 == 31, // STP [sp, ...]!
+        0x9100_0000 | 0xd100_0000 | 0xf940_0000 => preserves_args, // ADD / SUB / LDR
+        _ => word & 0x9f00_0000 == 0x9000_0000 && preserves_args, // ADRP
     }
-    Some((((word >> 5) & 31) as u8, (word >> 10) & 0xfff))
 }
 
-fn arm_cond(word: u32, pc: u64) -> Option<(u8, u64)> {
-    if word & 0xff00_0010 != 0x5400_0000 {
-        return None;
+// A range comparison may select a subtree. Only equality on the actual
+// 32-bit selector proves an individual Call arm or local method entry.
+fn arm_select(
+    words: &BTreeMap<u64, u32>,
+    mut pc: u64,
+    register: u32,
+    value: u32,
+    boundaries: &mut BTreeSet<u64>,
+    equality_exits: &mut BTreeSet<u64>,
+) -> Option<u64> {
+    let entry = pc;
+    for _ in 0..64 {
+        let word = *words.get(&pc)?;
+        let (rhs, cond, branch) = if word & 0xfe00_001f == 0x3400_0000 | register {
+            (0, (word >> 24) & 1, word) // CBZ / CBNZ Wn
+        } else if word & 0xffc0_03ff == 0x7100_001f | (register << 5) {
+            // CMP Wn, #imm (SUBS WZR), immediately followed by B.cond.
+            pc = pc.checked_add(4)?;
+            let branch = *words.get(&pc)?;
+            if branch & 0xff00_0010 != 0x5400_0000 {
+                return None;
+            }
+            ((word >> 10) & 0xfff, branch & 15, branch)
+        } else {
+            return None;
+        };
+        // Both operands here are nonnegative and fit in a signed word.
+        let take = match cond {
+            0 => value == rhs,
+            1 => value != rhs,
+            2 | 10 => value >= rhs,
+            3 | 11 => value < rhs,
+            8 | 12 => value > rhs,
+            9 | 13 => value <= rhs,
+            _ => return None,
+        };
+        let target = arm_cond_target(branch, pc)?;
+        let fallthrough = pc.checked_add(4)?;
+        // Separate subtrees may share an earlier default block. Allow only
+        // an untaken inequality edge to a known exit. The selected path
+        // must still advance, even for the last ID in a split switch.
+        let shared_default =
+            cond == 1 && !take && target > entry && target < pc && equality_exits.contains(&target);
+        if (target <= fallthrough && !shared_default)
+            || !words.contains_key(&target)
+            || !words.contains_key(&fallthrough)
+        {
+            return None;
+        }
+        let (next, other) = if take {
+            (target, fallthrough)
+        } else {
+            (fallthrough, target)
+        };
+        // For local tests the equality arm of a different ID is checked
+        // separately. Keep the other exits distinct from all ID leaves.
+        if register == 1 || cond > 1 || value == rhs {
+            boundaries.insert(other);
+        }
+        if cond <= 1 && value == rhs {
+            equality_exits.insert(other);
+            return Some(next);
+        }
+        pc = next;
     }
-    let offset = signed_branch_offset(word >> 5, 19).checked_mul(4)?;
-    let target = if offset >= 0 {
-        pc.checked_add(offset as u64)?
-    } else {
-        pc.checked_sub(offset.unsigned_abs())?
-    };
-    Some(((word & 15) as u8, target))
-}
-
-fn arm_condition(condition: u8, lhs: u32, rhs: u32) -> bool {
-    match condition {
-        0 => lhs == rhs,
-        1 => lhs != rhs,
-        2 => lhs >= rhs,
-        3 => lhs < rhs,
-        8 => lhs > rhs,
-        9 => lhs <= rhs,
-        10 => (lhs as i32) >= (rhs as i32),
-        11 => (lhs as i32) < (rhs as i32),
-        12 => (lhs as i32) > (rhs as i32),
-        13 => (lhs as i32) <= (rhs as i32),
-        _ => false,
-    }
+    None
 }
 
 fn arm_instructions(image: &crate::image::Image, function: Function) -> Option<BTreeMap<u64, u32>> {
@@ -327,6 +235,82 @@ fn arm_instructions(image: &crate::image::Image, function: Function) -> Option<B
     Some(words)
 }
 
+fn arm_cases(
+    words: &BTreeMap<u64, u32>,
+    dispatcher: u64,
+    methods: usize,
+) -> Option<(Vec<u64>, BTreeSet<u64>)> {
+    if !(1..=4096).contains(&methods) {
+        return None;
+    }
+    let mut pc = dispatcher;
+    while arm_prologue(*words.get(&pc)?) {
+        pc = pc.checked_add(4)?;
+    }
+    let mut boundaries = BTreeSet::new();
+    let invoke = arm_select(words, pc, 1, 0, &mut boundaries, &mut BTreeSet::new())?;
+    if boundaries.contains(&invoke) {
+        return None;
+    }
+    let mut local_arms = BTreeSet::new();
+    let mut exits = BTreeSet::new();
+    let mut starts = Vec::with_capacity(methods);
+    for local in 0..methods as u32 {
+        let start = arm_select(words, invoke, 2, local, &mut local_arms, &mut exits)?;
+        if !boundaries.insert(start) {
+            return None;
+        }
+        starts.push(start);
+    }
+    if starts.iter().any(|start| local_arms.contains(start)) {
+        return None;
+    }
+    boundaries.extend(local_arms);
+    Some((starts, boundaries))
+}
+
+fn arm_direct_edge(
+    words: &BTreeMap<u64, u32>,
+    start: u64,
+    boundaries: &BTreeSet<u64>,
+    indexed: impl Fn(u64) -> bool,
+    stack_failure: impl Fn(u64) -> bool,
+) -> Option<(u64, u64, &'static str)> {
+    let mut pc = start;
+    let mut compared = false;
+    for _ in 0..128 {
+        if pc != start && boundaries.contains(&pc) {
+            return None;
+        }
+        let word = *words.get(&pc)?;
+        if let Some((target, call)) = arm_branch(word, pc) {
+            if !call && target > pc && words.contains_key(&target) {
+                pc = target;
+                compared = false;
+                continue;
+            }
+            let relation = if call { "direct_call" } else { "tail_jump" };
+            return (indexed(target) && !stack_failure(target)).then_some((pc, target, relation));
+        }
+        if compared && word & 0xff00_001f == 0x5400_0001 {
+            // B.NE may leave the normal path only for a bound failure stub.
+            let fail = arm_cond_target(word, pc)?;
+            let (target, call) = arm_branch(*words.get(&fail)?, fail)?;
+            if !call || boundaries.contains(&fail) || !stack_failure(target) {
+                return None;
+            }
+        } else {
+            let ins = crate::aarch64::decode(&word.to_le_bytes()).ok()?;
+            if crate::aarch64::flow(&ins)? != iced_x86::FlowControl::Next {
+                return None;
+            }
+        }
+        compared = word & 0xffe0_fc1f == 0xeb00_001f; // CMP Xn, Xm
+        pc = pc.checked_add(4)?;
+    }
+    None
+}
+
 fn arm_invocations(
     image: &crate::image::Image,
     index: &FunctionIndex,
@@ -335,129 +319,141 @@ fn arm_invocations(
 ) -> Option<Vec<Option<InvokeEvidence>>> {
     let function = index.at_entry(dispatcher)?;
     let words = arm_instructions(image, function)?;
-    let methods = class.methods.len();
-    if methods == 0 || methods > 4096 {
-        return Some(Vec::new());
-    }
-    let mut paths = Vec::with_capacity(methods);
-    let mut edges = Vec::with_capacity(methods);
-    for local in 0..methods as u32 {
-        let mut pc = dispatcher;
-        let mut previous_cmp = None;
-        let mut visited = Vec::new();
-        let mut edge = None;
-        let mut seen = BTreeSet::new();
-        for _ in 0..512 {
-            if !seen.insert(pc) {
-                break;
-            }
-            let Some(&word) = words.get(&pc) else { break };
-            visited.push(pc);
-            if let Some((register, value)) = arm_cmp(word) {
-                previous_cmp = Some((register, value));
-                pc += 4;
-                continue;
-            }
-            if let Some((register, nonzero, target)) = arm_cbz(word, pc) {
-                let value = match register {
-                    1 => Some(0),
-                    2 => Some(local),
-                    _ => None,
-                };
-                let Some(value) = value else { break };
-                let take = (value != 0) == nonzero;
-                if register == 2 {
-                    let next = if take { target } else { pc + 4 };
-                    if !visited.iter().any(|&address| address == next) {
-                        // The first block unique to this local ID is chosen
-                        // after all paths are compared below.
-                    }
-                }
-                pc = if take { target } else { pc + 4 };
-                previous_cmp = None;
-                continue;
-            }
-            if let Some((condition, target)) = arm_cond(word, pc) {
-                let Some((register, rhs)) = previous_cmp else {
-                    break;
-                };
-                let lhs = match register {
-                    1 => 0,
-                    2 => local,
-                    _ => break,
-                };
-                let take = arm_condition(condition, lhs, rhs);
-                pc = if take { target } else { pc + 4 };
-                if register == 2 {
-                    // See the path comparison below for the stable local
-                    // block. The branch itself is still retained in `visited`.
-                }
-                previous_cmp = None;
-                continue;
-            }
-            if let Some((target, is_call)) = arm_branch(word, pc) {
-                if indexed_target(index, dispatcher, target) {
-                    edge = Some((
-                        pc,
-                        target,
-                        if is_call { "direct_call" } else { "tail_jump" },
-                    ));
-                    if !is_call {
-                        break;
-                    }
-                }
-                if is_call {
-                    pc += 4;
-                } else {
-                    pc = target;
-                }
-                continue;
-            }
-            if word == 0xd65f_03c0 {
-                break;
-            }
-            pc += 4;
-        }
-        paths.push(visited);
-        edges.push(edge);
-    }
-    let common = paths.iter().skip(1).fold(
-        paths
-            .first()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        |set, path| {
-            set.intersection(&path.iter().copied().collect())
-                .copied()
-                .collect()
-        },
-    );
+    let (starts, boundaries) = arm_cases(&words, dispatcher, class.methods.len())?;
     Some(
-        paths
+        starts
             .into_iter()
-            .zip(edges)
-            .map(|(path, edge)| {
-                let case_pc = path.into_iter().find(|pc| !common.contains(pc))?;
-                let (call_pc, call_target, relation) = match edge {
-                    Some((pc, target, relation)) => (Some(pc), Some(target), relation),
+            .map(|case_pc| {
+                let edge = arm_direct_edge(
+                    &words,
+                    case_pc,
+                    &boundaries,
+                    |target| {
+                        !function.contains(target) && indexed_target(index, dispatcher, target)
+                    },
+                    |target| stack_failure_stub(image, target),
+                );
+                let (site, target, relation) = match edge {
+                    Some((site, target, relation)) => (Some(site), Some(target), relation),
                     None => (None, None, "branch_only"),
                 };
-                let mut evidence = vec!["invoke_meta_method", "case_branch", "function_starts"];
-                if call_target.is_some() {
+                let mut evidence = vec![
+                    "invoke_meta_method",
+                    "case_branch",
+                    "function_starts",
+                    "selector_comparison",
+                ];
+                if target.is_some() {
                     evidence.push("direct_call_target");
                 }
-                Some(invoke_evidence(
-                    case_pc,
-                    call_pc,
-                    call_target,
-                    relation,
-                    evidence,
-                ))
+                Some(invoke_evidence(case_pc, site, target, relation, evidence))
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::*;
+
+    fn words(code: &[u32]) -> BTreeMap<u64, u32> {
+        code.iter()
+            .enumerate()
+            .map(|(i, &word)| (i as u64 * 4, word))
+            .collect()
+    }
+
+    #[test]
+    fn arm_requires_individual_method_leaves_and_unmodified_selectors() {
+        let code = words(&[
+            0xd101_03ff, // sub sp, sp, #64
+            0x3500_0161, // cbnz w1, default
+            0x7100_045f, // cmp w2, #1
+            0x5400_00ac, // b.gt 32
+            0x3400_00e2, // cbz w2, 44
+            0x7100_045f, // cmp w2, #1
+            0x5400_00c1, // b.ne default
+            0x1400_0010, // ID 1
+            0x7100_085f, // cmp w2, #2
+            0x5400_0061, // b.ne default
+            0x9400_0010, // ID 2
+            0x9400_0010, // ID 0
+            0xd65f_03c0, // default
+        ]);
+        assert_eq!(arm_cases(&code, 0, 3).unwrap().0, [44, 28, 40]);
+        assert!(arm_cases(&code, 0, 4).is_none());
+        for (pc, word) in [
+            (0, 0xf940_0002),  // ldr x2, [x0] clobbers the ID
+            (4, 0x3500_0162),  // no Call check
+            (8, 0x7100_0442),  // subs w2, w2, #1, not cmp
+            (8, 0xf100_045f),  // cmp x2, #1 uses unspecified upper bits
+            (12, 0x5400_00a4), // unsupported condition
+            (16, 0x3400_0062), // IDs 0 and 1 share their entry
+            (16, 0x3400_0102), // ID 0 reaches the Call default
+            (16, 0x3400_0082), // ID 0 points at a selector subtree
+            (36, 0x5400_0041), // local default aliases ID 0
+            (24, 0xd503_201f), // compare without an adjacent branch
+        ] {
+            let mut changed = code.clone();
+            changed.insert(pc, word);
+            assert!(
+                arm_cases(&changed, 0, 3).is_none(),
+                "word {word:#x} at {pc}"
+            );
+        }
+    }
+
+    #[test]
+    fn arm_split_switch_can_reuse_an_earlier_default_without_following_it() {
+        let mut code = words(&[
+            0x3500_0081, // cbnz w1, 16
+            0x7100_005f, // cmp w2, #0
+            0x5400_008c, // b.gt 24
+            0x3400_0042, // cbz w2, 20
+            0xd65f_03c0, // shared default at 16
+            0x9400_0010, // ID 0
+            0x7100_045f, // cmp w2, #1
+            0x54ff_ffa1, // b.ne 16
+            0x9400_0010, // ID 1
+        ]);
+        assert_eq!(arm_cases(&code, 0, 2).unwrap().0, [20, 32]);
+        assert!(arm_cases(&code, 0, 3).is_none());
+        code.insert(28, 0x54ff_ffe1); // back to the comparison, not a known exit
+        assert!(arm_cases(&code, 0, 2).is_none());
+    }
+
+    #[test]
+    fn arm_stops_at_unproven_branches_and_the_first_transfer() {
+        let edge = |code: &[u32], boundaries: &[u64]| {
+            arm_direct_edge(
+                &words(code),
+                0,
+                &boundaries.iter().copied().collect(),
+                |target| target >= 64,
+                |target| target == 80,
+            )
+        };
+        let guarded = [
+            0x1400_0002, // b 8
+            0xd65f_03c0, // ret
+            0xeb08_013f, // cmp x9, x8
+            0x5400_0041, // b.ne 20
+            0x1400_000c, // b 64
+            0x9400_000f, // bl 80, verified failure stub
+        ];
+        assert_eq!(edge(&guarded, &[]), Some((16, 64, "tail_jump")));
+        assert_eq!(edge(&guarded, &[8]), None);
+        let mut unknown = guarded;
+        unknown[5] = 0x9400_0010;
+        assert_eq!(edge(&unknown, &[]), None);
+        assert_eq!(
+            edge(&[0x9400_0010, 0x9400_0010], &[]),
+            Some((0, 64, "direct_call"))
+        );
+        for first in [0x9400_0001, 0xd63f_0100, 0x3600_0042, 0xd65f_03c0] {
+            assert_eq!(edge(&[first, 0x9400_0010], &[]), None);
+        }
+    }
 }
 
 fn recover_invocations(
@@ -467,10 +463,20 @@ fn recover_invocations(
 ) -> Option<Vec<Option<InvokeEvidence>>> {
     let dispatcher = class.dispatcher?;
     match image.info.architecture.as_str() {
-        "x86_64" => x86_invocations(image, index, class, dispatcher),
+        "x86_64" => x86::invocations(image, index, dispatcher, class.methods.len()),
         "aarch64" => arm_invocations(image, index, class, dispatcher),
         _ => None,
     }
+}
+
+fn write_invoke_note(text: &mut String, method: &Method) -> std::fmt::Result {
+    if let Some(invoke) = &method.invoke {
+        write!(text, " · invoke branch {}", invoke.case_pc)?;
+        if let (Some(site), Some(target)) = (&invoke.call_pc, &invoke.call_target) {
+            write!(text, " · {} {site} -> {target}", invoke.relation)?;
+        }
+    }
+    Ok(())
 }
 
 fn body_note(
@@ -496,11 +502,11 @@ fn body_note(
         )?;
         writeln!(
             text,
-            "// InvokeMetaMethod local IDs [0, {}). Per-method branch evidence is recorded in index.json when verified.",
+            "// InvokeMetaMethod local IDs [0, {}). Edges show observed transfers, including shared helpers and import stubs.",
             class.methods.len()
         )?;
         for m in &class.methods {
-            writeln!(
+            write!(
                 text,
                 "// [{}] {} {} {}{}",
                 m.local_index,
@@ -509,6 +515,8 @@ fn body_note(
                 m.signature(),
                 m.qualifier()
             )?;
+            write_invoke_note(&mut text, m)?;
+            text.push('\n');
         }
     }
     Ok(text)
@@ -658,13 +666,7 @@ impl Project<'_> {
                 m.kind,
                 i
             )?;
-            if let Some(invoke) = &m.invoke {
-                write!(
-                    header,
-                    " // invoke {} at {}",
-                    invoke.relation, invoke.case_pc
-                )?;
-            }
+            write_invoke_note(&mut header, m)?;
             self.implementation(session, class, m, &mut row["methods"][i], &mut header)?;
             header.push('\n');
         }

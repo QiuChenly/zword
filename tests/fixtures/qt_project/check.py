@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import struct
 import subprocess
 
 
@@ -103,6 +104,131 @@ TARGETS = [
     ('Panel', 'setLevel', 'int', '__ZN7Gallery5Panel8setLevelEi'),
     ('Inspector', 'select', 'int', '__ZN7Gallery9Inspector6selectEi'),
 ]
+
+
+def arm_starts(asm, count):
+    """Trace the fixture's textual otool comparisons to the exact local-ID leaves."""
+    instructions = dict(asm)
+    invoke, = [pc + 4 if op.startswith('cbnz') else int(op.split()[-1], 16)
+               for pc, op in asm if re.fullmatch(r'cbn?z w1, 0x[0-9a-f]+', op)]
+
+    def leaf(local):
+        pc = invoke
+        for _ in range(len(asm)):
+            op = instructions[pc]
+            if op.startswith('cbz w2, '):
+                if local == 0:
+                    return int(op.split()[-1], 16)
+                pc += 4
+                continue
+            assert op.startswith('cmp w2, #'), (local, hex(pc), op)
+            value = int(op.split('#')[1], 0)
+            branch, dest = instructions[pc + 4].split()
+            assert branch in ('b.gt', 'b.eq', 'b.ne')
+            if branch != 'b.gt' and local == value:
+                return int(dest, 16) if branch == 'b.eq' else pc + 8
+            pc = int(dest, 16) if branch == 'b.ne' or (branch == 'b.gt' and local > value) else pc + 8
+        raise AssertionError(f'no leaf for local ID {local}')
+
+    return [leaf(i) for i in range(count)]
+
+
+def dispatch_reference(image, declarations, symbol_table, arch):
+    """Read the fixture dispatchers with otool. Check transfers against nm or the import stub."""
+    def otool(*args):
+        return subprocess.check_output(['xcrun', 'otool', *args, image], text=True).splitlines()
+
+    if arch == 'x86_64':
+        text = [line.split(None, 1) for line in otool('-s', '__TEXT', '__text')
+                if re.match(r'^[a-f0-9]{16}\s', line)]
+        base = int(text[0][0], 16)
+        code = bytes.fromhex(' '.join(data for _, data in text))
+    listing = [(int(p[0], 16), ' '.join(p[1:])) for line in otool('-tv')
+               if len(p := line.partition(';')[0].split()) >= 2 and re.fullmatch(r'[a-f0-9]{16}', p[0])]
+    stubs = '\n'.join(otool('-Iv')).split('(__TEXT,__stubs)', 1)[1].split('Indirect symbols', 1)[0]
+    activate, = [int(line.split()[0], 16) for line in stubs.splitlines() if 'QMetaObject8activate' in line]
+    failure, = [int(line.split()[0], 16) for line in stubs.splitlines() if line.rstrip().endswith('___stack_chk_fail')]
+    symbols_by_method = {(owner, name, args): symbol for owner, name, args, symbol in TARGETS}
+    symbols_by_method.update({
+        ('Panel', 'toggle', 'Mode'): '__ZN7Gallery5Panel6toggleENS0_4ModeE',
+        ('Panel', 'setTitle', 'QString'): '__ZN7Gallery5Panel8setTitleERK7QString',
+        ('Inspector', 'select', 'QString'): '__ZN7Gallery9Inspector6selectERK7QString',
+    })
+    result = {}
+    for cls in declarations:
+        owner = cls['name'].split('::')[-1]
+        start = cls['dispatcher']
+        limit = min(addr for addr in symbol_table.values() if addr > start)
+        asm = [(pc, op) for pc, op in listing if start <= pc < limit]
+        instructions = dict(asm)
+        count = len(cls['methods'])
+        if arch == 'x86_64':
+            # The local ID is in %edx. The outer Call switch uses %esi.
+            guard, = [i for i, (_, op) in enumerate(asm)
+                      if op == f'cmpl ${count - 1:#x}, %edx' and asm[i + 1][1].startswith('ja ')]
+            lea, = [i for i in range(guard + 1, guard + 5) if asm[i][1].startswith('leaq ')]
+            displacement = int(asm[lea][1].split()[1].split('(')[0], 0)
+            table = asm[lea + 1][0] + displacement
+            assert base <= start < table and table + 4 * count <= limit
+            starts = [table + delta for delta in struct.unpack_from(f'<{count}i', code, table - base)]
+            limit = table
+        else:
+            starts = arm_starts(asm, count)
+        assert len(set(starts)) == count and all(start < pc < limit and pc in instructions for pc in starts)
+        successor = {pc: next_pc for (pc, _), (next_pc, _) in zip(asm, asm[1:])}
+        for m, case in zip(cls['methods'], starts):
+            args = ','.join(a['ty'] for a in m['arguments'])
+            key = (owner, m['name'], args)
+            target = activate if m['kind'] == 'signal' else symbol_table[symbols_by_method[key]]
+            kind = 'tail_jump' if m['kind'] == 'slot' else 'direct_call'
+            site = case
+            seen = set()
+            while True:
+                assert site < limit and site not in seen and (site == case or site not in starts), key
+                seen.add(site)
+                op = instructions[site]
+                mnemonic = op.split()[0]
+                if mnemonic in ('jne', 'b.ne'):
+                    # Stack guard failure leaves the normal path.
+                    fail = instructions[int(op.split()[1], 16)]
+                    assert fail in (f'bl {failure:#x}', f'callq {failure:#x}')
+                elif mnemonic in ('b', 'bl', 'jmp', 'jmpq', 'callq'):
+                    dest = int(op.split()[1], 16)
+                    if mnemonic == 'b' and dest in instructions:
+                        site = dest  # A slot may join a property setter's epilogue.
+                        continue
+                    assert dest == target, (key, op, hex(target))
+                    assert (mnemonic in ('jmp', 'jmpq', 'b')) == (kind == 'tail_jump')
+                    break
+                else:
+                    assert not mnemonic.startswith(('b.', 'cb', 'tb', 'br', 'blr', 'j', 'ret', 'call')), (key, op)
+                site = successor[site]
+            result[cls['name'], m['local_index']] = (hex(case), hex(site), hex(target), kind)
+    assert len(result) == 10
+    return result
+
+
+def check_dispatch(project, reference, arch):
+    data = json.loads((project / 'index.json').read_text())
+    assert data['architecture'] == arch
+    required = 'relative_jump_table' if arch == 'x86_64' else 'selector_comparison'
+    checked = set()
+    for cls in data['declarations']:
+        header = (project / cls['path']).read_text()
+        for m in cls['methods']:
+            i = m['local_index']
+            case, site, target, kind = reference[cls['name'], i]
+            invoke = m['invoke']
+            assert (cls['name'], i) not in checked
+            checked.add((cls['name'], i))
+            assert {required, 'direct_call_target'} <= set(invoke['evidence'])
+            assert (invoke['case_pc'], invoke['call_pc'], invoke['call_target'], invoke['relation']) == (case, site, target, kind)
+            note = f'invoke branch {case} · {kind} {site} -> {target}'
+            assert any(f'// {m["kind"]} [{i}]' in line and note in line for line in header.splitlines())
+            if m['code_kind'] == 'dispatcher':
+                body = (project / m['body_path']).read_text()
+                assert any(line.startswith(f'// [{i}] ') and note in line for line in body.splitlines())
+    assert checked == reference.keys()
 
 
 def checked_code(text, arch, owner, name):
@@ -246,6 +372,13 @@ def main():
     declarations = analyze(image, 'Declarations', '--method-limit', '0')
     assert not list((declarations / 'Implementations').iterdir())
     named = analyze(source_image, 'Named')
+    classes = json.loads((full / 'index.json').read_text())['declarations']
+    branches = dispatch_reference(image, classes, symbol_table, args.arch)
+    check_dispatch(full, branches, args.arch)
+    check_dispatch(named, branches, args.arch)
+    selected = next(c for c in classes if c['name'] == data['declarations'][0]['name'])
+    assert methods[0]['invoke'] == selected['methods'][methods[0]['local_index']]['invoke']
+    print(args.arch, 'dispatcher evidence: 10/10 cases, 7 method edges, 3 signal edges to the shared import stub')
     check_behavior(named, symbol_table, args.qt_sdk.resolve(), args.arch, out)
     print(args.arch, 'repeat, no overwrite, overload, declaration-only, exact symbol checks passed')
 
