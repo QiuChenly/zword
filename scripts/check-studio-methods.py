@@ -6,6 +6,7 @@ address query gets a fresh store. Project-only expressions are counted
 separately because the address API does not promise to reconstruct them.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -27,11 +28,22 @@ def cases(root, arch):
         yield f'storage-{version}', case / 'Sample.dylib', case / 'Project'
 
 
-def read_source(project, row):
-    path = (project / row['source_path']).resolve()
+def read_file(project, relative):
+    path = (project / relative).resolve()
     if not path.is_relative_to(project.resolve()):
-        raise ValueError('source path outside the exported project')
-    text = path.read_text().rstrip()
+        raise ValueError('path outside the exported project')
+    return path.read_text().rstrip()
+
+
+def read_body(project, row):
+    lines = read_file(project, row['body_path']).split('\n', 2)
+    if len(lines) != 3 or not lines[1].startswith('// Inferred native pseudocode (') or not lines[2]:
+        raise ValueError('missing native listing')
+    return lines[2]
+
+
+def read_source(project, row):
+    text = read_file(project, row['source_path'])
     if '// Native listing: ' + row['body_path'] not in text.splitlines():
         raise ValueError('unexpected native listing reference')
     return text
@@ -39,7 +51,7 @@ def read_source(project, row):
 
 def view(row):
     source = row.get('source_view', {})
-    if source.get('basis') == 'swift_accessor_ir':
+    if source.get('basis') in ('swift_accessor_ir', 'swift_integer_cfg', 'swift_string_bridge_ir'):
         return source
     method = row.get('method_view', {})
     if method.get('kind') in ('objc_field_access', 'objc_super_send'):
@@ -51,6 +63,7 @@ def check_method(cli, image, project, row, folder):
     folder.mkdir()
     expected = view(row)
     text = read_source(project, row)
+    body = read_body(project, row)
     if expected is not None and expected['text'].rstrip() != text.partition('\n')[2]:
         raise ValueError('project source differs from its own index')
 
@@ -70,13 +83,16 @@ def check_method(cli, image, project, row, folder):
         direct = json.loads(invoke('decompile', pc, '--detail', 'full', '--store', folder / 'cold'))
         if direct.get('method_view') != expected:
             raise ValueError('address query differs from project evidence')
+        if direct.get('pseudocode', '').rstrip() != body:
+            raise ValueError('address query differs from native listing')
     single = folder / 'single'
     invoke('swift-project', '--filter', row['owner'], '--method', row['method'],
            '--store', folder / 'export', '--output', single)
     only, = json.loads((single / 'index.json').read_text())['implementations']
     if (any(only[k] != row[k] for k in ('owner', 'method', 'target'))
             or only.get('source_view') != row.get('source_view') or view(only) != expected
-            or read_source(single, only) != text):
+            or only.get('method_view') != row.get('method_view')
+            or read_source(single, only) != text or read_body(single, only) != body):
         raise ValueError('single-method export differs from project')
 
 
@@ -92,7 +108,11 @@ def main():
     if summary['engine'] != version or summary['status'] != 'passed':
         parser.error('requires a passing fixture report for the same engine version')
     args.output.mkdir(mode=0o700)
-    report = {'engine': version, 'targets': {}}
+    # Ad-hoc signing can change the executable after the fixture run. Keep both
+    # identities and verify the CLI stays unchanged throughout this audit.
+    digest = hashlib.sha256(cli.read_bytes()).hexdigest()
+    report = {'engine': version, 'engine_sha256': digest,
+              'fixture_engine_sha256': summary.get('engine_sha256'), 'targets': {}}
     for arch in ARCHES:
         passed = attempted = exported = total = matched = 0
         errors, project_only = [], []
@@ -125,6 +145,8 @@ def main():
               'project only', len(project_only), 'errors', len(errors), flush=True)
         if errors:
             print(arch, 'first error', errors[0], file=sys.stderr)
+    if hashlib.sha256(cli.read_bytes()).hexdigest() != digest:
+        parser.error('engine changed during method audit')
     (args.output / 'methods.json').write_text(json.dumps(report, indent=2) + '\n')
     return int(any(not r['address_views'][1] or r['errors'] for r in report['targets'].values()))
 

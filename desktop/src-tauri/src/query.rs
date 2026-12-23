@@ -413,7 +413,13 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                     if let (Some(owner), Some(entry)) =
                         (hex(&method["owner_address"]), hex(&method["entry"]))
                     {
+                        // A bridge has an Objective-C IMP and a distinct Swift type.
+                        // Record observations under the class that lists this IMP.
                         let (group, descriptor, label) = match hex(&method["swift_descriptor"]) {
+                            Some(address) if method["basis"] == "swift_string_bridge_ir" => {
+                                related.push(json!({"id":format!("swift-owner:{address}"),"kind":"swift","address":address,"name":method["swift_owner"],"detail":"桥接的 Swift 类型"}));
+                                ("objc", owner, "所属 Objective-C 类型")
+                            }
                             Some(address) => ("swift", address, "所属 Swift 类型"),
                             None => ("objc", owner, "所属 Objective-C 类型"),
                         };
@@ -450,7 +456,12 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                     }
                     if matches!(
                         method["kind"].as_str(),
-                        Some("objc_super_send" | "objc_field_access" | "swift_accessor")
+                        Some(
+                            "objc_super_send"
+                                | "objc_field_access"
+                                | "swift_accessor"
+                                | "swift_method"
+                        )
                     ) {
                         source = Some(rendered.to_owned());
                         source_basis = method["basis"].as_str().map(str::to_owned);
@@ -461,7 +472,12 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                             if let (Some(addr), Some(symbol)) =
                                 (hex(&call["instruction"]), call["symbol"].as_str())
                             {
-                                related.push(json!({"id":format!("call:{addr}"),"kind":"instruction","address":addr,"name":symbol,"detail":format!("运行时调用 · {addr}")}));
+                                let mut detail = format!("运行时调用 · {addr}");
+                                if let Some(provider) = call["provider"].as_str() {
+                                    detail.push_str(" · ");
+                                    detail.push_str(provider);
+                                }
+                                related.push(json!({"id":format!("call:{addr}"),"kind":"instruction","address":addr,"name":symbol,"detail":detail}));
                             }
                         }
                         for (site, label) in [
@@ -470,17 +486,25 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                             (&method["branch"]["taken"], "条件成立"),
                             (&method["branch"]["fallthrough"], "条件不成立"),
                             (&method["branch"]["merge"], "分支合流"),
+                            (&method["branch"]["bound_compare"], "限幅比较"),
+                            (&method["branch"]["select"], "限幅选择"),
                             (
                                 &method["ownership_helper"]["instruction"],
                                 "闭包引用计数调用",
                             ),
                             (&method["ownership_helper"]["entry"], "闭包判空"),
                             (&method["ownership_helper"]["nil_return"], "空闭包返回"),
+                            (&method["offset_instruction"], "读取字段偏移"),
                             (&method["call_site"], "桥接调用"),
                             (&method["evidence"]["type_query"], "动态类型查询"),
                             (&method["evidence"]["send"], "父类消息发送"),
                         ] {
                             if let Some(addr) = hex(site) {
+                                // AArch64 TBNZ both tests the sign and transfers control.
+                                if label == "比较操作数" && method["branch"]["instruction"] == *site
+                                {
+                                    continue;
+                                }
                                 related.push(json!({"id":format!("instruction:{addr}"),"kind":"instruction","address":addr,"name":label,"detail":format!("查看汇编 · {addr}")}));
                             }
                         }
@@ -514,6 +538,19 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                         let selected = project.method(key, &pc)?;
                         if selected.1["code_kind"] == "dispatcher" {
                             notes.push("当前为 Qt 共享分发器，不能据此确定单独的方法实现。".into());
+                        }
+                        if key.group == "qt" {
+                            let invoke = &selected.1["invoke"];
+                            for (field, label) in
+                                [("case_pc", "Qt 方法分支"), ("call_pc", "Qt 分支转移")]
+                            {
+                                if let Some(address) = hex(&invoke[field]) {
+                                    related.push(json!({"id":format!("qt:{field}:{address}"), "kind":"instruction", "address":address, "name":label,"detail":format!("查看汇编 · {address}")}));
+                                }
+                            }
+                            if let Some(address) = hex(&invoke["call_target"]) {
+                                related.push(json!({"id":address, "kind":"function", "address":address,"name":"Qt 分支调用目标", "detail":"可能指向共享函数或导入跳板"}));
+                            }
                         }
                         let declaration = project.declaration(target, key.owner)?;
                         fields = rows(&declaration["fields"]).to_vec();

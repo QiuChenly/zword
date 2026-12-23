@@ -29,7 +29,7 @@ npm --prefix desktop ci
 
 1. 将文件拖入窗口或通过系统对话框打开。Universal 文件先选切片。准备阶段显示当前步骤和已用时间。取消后可以重试。
 2. 在 Objective-C 或 Swift 页选择类型。检查器中点字段名查找文本，点字段下的访问器跳转方法。显式属性存储来自声明，读写链接来自已分析的方法。后者按当前切片逐步积累，最多缓存 8,192 个方法，首次打开类时不会扫描全部实现。
-3. 在方法里切换近源码和原生伪代码。检查器可以跳到字段读写、运行时调用、比较指令和条件分支的两个入口。两条路径共用返回块时，点击「分支合流」查看公共计算的第一条指令。从函数列表打开已识别的 Swift 访问器，也可沿所属类型返回 Swift 声明。Qt 的多个方法可能共用一个分发器，类视图会显示证据来源。
+3. 在方法里切换近源码和原生伪代码。检查器可以跳到字段读写、运行时调用、比较指令和条件分支的两个入口。两条路径共用返回块时，点击「分支合流」查看公共计算的第一条指令。Swift 限幅方法可分别跳到比较与选择指令。字符串桥接方法可查看偏移槽的读取位置、运行时调用的提供库，并返回 Swift 类型和 Objective-C 声明。Qt 的多个方法可能共用一个分发器，选择重载后可沿「Qt 方法分支」查看对应入口。分支调用目标仍可能是共享函数或导入跳板。
 4. 用 `⌘K` 查找函数或地址，`⇧⌘F` 聚焦列表搜索，`⌘F` 搜当前代码，`⌘J` 并排查看指令，`⌘D` 切换书签。`⌘[` 和 `⌘]` 沿历史导航。选中类型按 `F1` 或 `⇧⌘K` 查询文档。悬停只显示有内容的条目。文档窗口的「资料来源」可限定到具体 SDK 或库版本。指定来源后，未找到的词条保持空结果，不会套用其他版本或内置声明。
 5. 导出时选择 Swift / Objective-C 或 Qt 工程和保存位置。打开生成的 `README.md` 导航，`index.json` 中保留原始符号、地址、方法状态和推断证据。项目仅供阅读，无法保证重编译。
 
@@ -63,8 +63,8 @@ python3 -I scripts/check-studio-methods.py --engine "$ZWORD_ENGINE" \
   --fixtures "$run_dir" --output "$run_dir/methods"
 ```
 
-浏览器测试使用模拟 IPC。`check-ipc.sh` 使用 Tauri 模拟窗口、实际命令处理器和真实 CLI，另可设置 `ZWORD_TEST_ASSETS=1` 检查 Apple 和 QtCore 实测资料，或设置 `ZWORD_TEST_CPP` 和 `ZWORD_TEST_QT` 指定自建薄切片。详见[宿主测试说明](src-tauri/README.md)。原生文件对话框和 Finder 拖入仍需独立走查。macOS 14+ 可在已解锁、已获辅助功能与屏幕录制权限的本地会话运行 `xcrun swift desktop/tests/native-smoke.swift --picker`。该试验性脚本单独启动打包版，向该进程发送快捷键，通过本机视觉框架检查欢迎页和快捷键窗口。`--picker` 还要求检测到指定标题的系统选择框并取消，未选文件。机器锁定、休眠、缺少权限或系统未公开该窗口时无法验证。
+浏览器测试使用模拟 IPC。`check-ipc.sh` 使用 Tauri 模拟窗口、实际命令处理器和真实 CLI，另可设置 `ZWORD_TEST_ASSETS=1` 检查 Apple 和 QtCore 实测资料，或设置 `ZWORD_TEST_CPP` 和 `ZWORD_TEST_QT` 指定自建薄切片。使用完整的 Panel 样本时加 `ZWORD_TEST_QT_CASES=1` 检查每条本地分支与汇编链接。详见[宿主测试说明](src-tauri/README.md)。原生文件对话框和 Finder 拖入需独立走查。macOS 14+ 可在已解锁、已获辅助功能与屏幕录制权限的本地会话运行 `xcrun swift desktop/tests/native-smoke.swift --resize --picker`。脚本单独启动打包版，向该进程发送快捷键，通过本机视觉框架检查欢迎页和快捷键窗口。`--resize` 缩放并恢复测试窗口，在两个尺寸下核对欢迎页。`--picker` 用辅助功能接口检查新面板的打开和取消按钮，再点取消。支持中英文按钮，不读取文件列表，也不截取选择框。机器锁定、休眠、缺少权限或系统未公开该窗口时无法验证。
 
-`check-studio-methods.py` 在私有目录用独立存储重放完整回归生成的受控样本。每个有近源码文件的方法都对照单方法导出，支持直接查询的入口另核对首次 `--text` 与详细 JSON。结果保存在 `methods.json`。验证签名后的应用时，将最后一条命令的引擎改为 `"$PWD/target/release/Zword Studio.app/Contents/MacOS/zword"`，指定新的输出目录。脚本检查版本和逐方法结果，签名前的二进制摘要由打包脚本单独核对。
+`check-studio-methods.py` 在私有目录用独立存储重放完整回归生成的受控样本。每个有近源码文件的方法都对照单方法导出，支持直接查询的入口另核对首次 `--text`、详细 JSON 与原生 `.c` 正文。`methods.json` 分别保存验收时及逐方法审计时的 CLI 文件摘要。验证签名后的应用时，将最后一条命令的引擎改为 `"$PWD/target/release/Zword Studio.app/Contents/MacOS/zword"`，指定新的输出目录。脚本检查版本和逐方法结果，签名前的二进制摘要由打包脚本单独核对。
 
 综合回归只为仓库内受控样本构建行为对照。结果在新目录的 `summary.json`。需要逐方法检查历史回退时，在上述命令中加 `--baseline-engine "$OLD_ZWORD_ENGINE"`，指定可信旧版 CLI。它会把同一批输入用旧版另存到 `baseline/`，逐一对照两架构的纯 Swift、混合、Accessors、Plan 及两种部署目标的 Storage 工程。丢失表达式或输入不可比会使验证失败。发生变化的正文见 `baseline/*.json`，仍需逐项核对语义。省略 `--qt` 时标记为部分验证。字段一致、方法片段、可读表达式和宿主重编行为分开计数，范围见[验收清单](../docs/product-goals.md)和[语义分析说明](../docs/semantic-reconstruction.md)。

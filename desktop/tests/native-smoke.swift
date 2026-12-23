@@ -144,18 +144,87 @@ func run() throws {
     try press(53) // Escape
     try expect("welcome after Escape", ["开始分析", "打开文件"])
     print("Native shortcuts displayed and dismissed")
-    if CommandLine.arguments.contains("--picker") {
-        let initial = Set(windows().compactMap { $0["kCGWindowNumber"] as? UInt32 })
-        try press(31, .maskCommand) // Cmd-O
-        let picker: UInt32 = try waitFor("file chooser") {
-            for w in windows() {
-                if let id = w["kCGWindowNumber"] as? UInt32, !initial.contains(id),
-                   w["kCGWindowName"] as? String == "选择二进制文件或应用" { return id }
-            }
-            return nil
+    if CommandLine.arguments.contains("--resize") {
+        guard let window = axWindow() else { throw Failure("Missing Studio test window") }
+        func windowSize() -> CGSize? {
+            var value: CFTypeRef?
+            var size = CGSize.zero
+            guard AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &value) == .success,
+                  let raw = value, CFGetTypeID(raw) == AXValueGetTypeID(),
+                  AXValueGetValue(raw as! AXValue, .cgSize, &size) else { return nil }
+            return size
         }
-        try press(53)
-        _ = try waitFor("closed chooser") { windows().contains { $0["kCGWindowNumber"] as? UInt32 == picker } ? nil : true }
+        func resize(_ target: CGSize) throws {
+            var size = target
+            guard let value = AXValueCreate(.cgSize, &size),
+                  AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success else {
+                throw Failure("Resizing the test window failed")
+            }
+            _ = try waitFor("window resize") { windowSize() == target ? true : nil }
+            try expect("welcome after resize", ["开始分析", "打开文件"])
+        }
+        guard let original = windowSize() else { throw Failure("Could not measure Studio window") }
+        let compact = CGSize(width: 960, height: 660)
+        try resize(original == compact ? CGSize(width: 1000, height: 700) : compact)
+        try resize(original)
+        print("Native welcome resized and restored")
+    }
+    if CommandLine.arguments.contains("--picker") {
+        // NSOpenPanel can be a sheet, with no separate titled CGWindow.
+        // Inspect only the test process's top-level dialogs and their buttons.
+        func attribute(_ item: AXUIElement, _ key: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
+            return value
+        }
+        func panels() -> [AXUIElement] {
+            let top = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            return top.filter { window in
+                let subrole = attribute(window, kAXSubroleAttribute) as? String
+                return subrole == kAXDialogSubrole || subrole == kAXSystemDialogSubrole ||
+                    attribute(window, kAXModalAttribute) as? Bool == true
+            } + top.flatMap { window in
+                (attribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? []).filter {
+                    attribute($0, kAXRoleAttribute) as? String == kAXSheetRole
+                }
+            }
+        }
+        guard panels().isEmpty else { throw Failure("Unexpected dialog before Cmd-O") }
+        try press(31, .maskCommand) // Cmd-O
+        // Remote open panels can expose the buttons only under an AXGroup.
+        // Never walk the browser, file table, sidebar or text fields.
+        func chooserCancel(_ panel: AXUIElement) -> AXUIElement? {
+            var queue = [panel]
+            var cancel: AXUIElement?
+            var open = false
+            var seen = 0
+            while let group = queue.popLast(), seen < 32 {
+                seen += 1
+                let children = attribute(group, kAXChildrenAttribute) as? [AXUIElement] ?? []
+                for child in children.prefix(48) {
+                    switch attribute(child, kAXRoleAttribute) as? String {
+                    case kAXGroupRole, kAXSplitGroupRole: queue.append(child)
+                    case kAXButtonRole:
+                        switch attribute(child, kAXTitleAttribute) as? String {
+                        case "Open", "打开": open = true
+                        case "Cancel", "取消": cancel = child
+                        default: break
+                        }
+                    default: break
+                    }
+                }
+            }
+            return open ? cancel : nil
+        }
+        let cancel: AXUIElement = try waitFor("file chooser") {
+            let dialogs = panels()
+            guard dialogs.count == 1 else { return nil }
+            return chooserCancel(dialogs[0])
+        }
+        guard AXUIElementPerformAction(cancel, kAXPressAction as CFString) == .success else {
+            throw Failure("Could not cancel the file chooser")
+        }
+        _ = try waitFor("closed chooser") { panels().isEmpty && axWindow() != nil ? true : nil }
         try expect("welcome after cancellation", ["开始分析", "打开文件"])
         print("Native chooser displayed and cancelled")
     }

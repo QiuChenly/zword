@@ -8,6 +8,7 @@ Exit 0 means all requested checks passed, 1 means a check failed, 2 means a
 usage or preflight error. Omitting --qt records a partial run.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -79,11 +80,25 @@ def swift_methods(data):
     attempted = data['methods_attempted']
     if not (len(bodies) == data['method_bodies'] <= attempted <= rows):
         raise ValueError('inconsistent Swift method counts')
+    # Swift bridges also have a method_view. Count each source_view only once,
+    # retaining legacy text-based identifiers without inferring an IR operation.
+    bases = Counter(swift_accessor_ir=0, swift_integer_cfg=0, swift_string_bridge_ir=0)
+    operations = Counter(getter=0, setter=0, append=0)
+    for body in bodies:
+        if 'source_view' not in body:
+            continue
+        view = body['source_view']
+        basis = view.get('basis') or 'unspecified'
+        bases[basis] += 1
+        if basis == 'swift_string_bridge_ir':
+            operation = view.get('bridge_operation') or 'unspecified'
+            operations[operation] += 1
     return {'attempted_per_row': [attempted, rows], 'fragments_per_attempt': [len(bodies), attempted],
             'complete_per_row': [sum(m['body_status'] == 'complete' for m in bodies), rows],
-            'expressions_per_row': [sum('source_view' in m for m in bodies), rows],
-            'swift_ir_accessors_per_row': [sum(m.get('source_view', {}).get('basis') == 'swift_accessor_ir'
-                                               for m in bodies), rows],
+            'expressions_per_row': [sum(bases.values()), rows],
+            'swift_ir_accessors_per_row': [bases['swift_accessor_ir'], rows],
+            'swift_basis_per_row': {name: [n, rows] for name, n in bases.items()},
+            'swift_bridge_operations_per_row': {name: [n, rows] for name, n in operations.items()},
             'all_expression_rows': [sum(bool(m.get('source_path')) for m in bodies), rows],
             'objc_ir_expressions_per_row': [sum(m.get('method_view', {}).get('kind') in
                                                 ('objc_super_send', 'objc_field_access') for m in bodies), rows]}
@@ -99,6 +114,39 @@ def swift_score(folder, arch, log):
         result[variant] = {'declaration_and_field_facts': [hits, total], 'unexpected': extra,
                            'methods': swift_methods(data)}
     return result
+
+
+def callback_score(folder, arch, log):
+    # Storage.m with STORAGE_ACCESS is a separate image. The notify selectors
+    # prove property bindings, while header.retain has observed accessor IMPs.
+    data = index(folder / f'{arch}-callbacks' / 'Project', arch)
+    packet, = (c for c in data['declarations'] if c['name'] == 'StoragePacket')
+    fields = packet['ivars']
+    notify, = (v for v in fields if v['name'] == 'notify')
+    header, = (v for v in fields if v['name'] == 'header')
+    members = header['storage']['members']
+    retain, = (m for m in members if m['name'] == 'retain')
+    methods = packet['methods']['instance']
+    if (len(methods) != 5 or any('decoded_type' in v for v in fields)
+            or any('getter' in m or 'setter' in m for m in members if m != retain)):
+        raise ValueError(f'inconsistent callback storage for {arch}')
+
+    def links(selector, member_selector, key):
+        prop, = (m for m in methods if m['selector'] == selector)
+        accessor, = (m for m in methods if m['selector'] == member_selector)
+        binding = (prop.get('property') == 'notification' and prop.get('backing_ivar') == notify['name']
+                   and bool(prop.get('imp')))
+        observed = bool(accessor.get('imp')) and retain.get(key) == accessor['imp']
+        return binding, observed
+
+    read = links('readNotify', 'readRetain', 'getter')
+    write = links('writeNotify:', 'writeRetain:', 'setter')
+    total = [sum(read + write), 4]
+    reported = numbers(log, rf'^{arch} callback access links (\d+) / (\d+)$')
+    if total != [4, 4] or reported != total:
+        raise ValueError(f'inconsistent callback links for {arch}: {read=}, {write=}, log {reported}')
+    return {'access_links': total, 'read_links': [sum(read), 2], 'write_links': [sum(write), 2],
+            'notify_property_bindings': [read[0] + write[0], 2], 'header_retain_accessors': [read[1] + write[1], 2]}
 
 
 def storage_score(folder, arch, log):
@@ -117,6 +165,7 @@ def storage_score(folder, arch, log):
             if rejected != [3, 3]:
                 raise ValueError(f'unexpected provider accepted for {tag}')
             result[deployment]['wrong_provider_rejected'] = rejected
+    result['callbacks'] = callback_score(folder, arch, log)
     return result
 
 
@@ -187,21 +236,63 @@ def vector_score(folder, arch, log):
     return score
 
 
-def qt_score(folder, arch, log):
-    data = index(folder / 'Recovered', arch)
+def qt_methods(data, reflected):
     methods = [m for c in data['declarations'] for m in c['methods']]
+    if len(methods) != reflected:
+        raise ValueError('inconsistent Qt method denominators')
+    dispatchers = {int(m['target'], 16) for m in methods if m.get('code_kind') == 'dispatcher'}
+    direct = [m for m in methods if m.get('code_kind') == 'method']
+    if any(int(m['target'], 16) in dispatchers for m in direct):
+        raise ValueError('Qt dispatcher counted as an independent method')
+    # Count local moc IDs, including overloads and signals that share a stub.
+    # Relations partition the cases. Evidence tags can overlap within one case.
+    relations = Counter(branch_only=0, direct_call=0, tail_jump=0)
+    tags = Counter()
+    signals = sum(m['kind'] == 'signal' for m in methods)
+    signal_edges = 0
+    for method in methods:
+        if 'invoke' not in method:
+            continue
+        invoke = method['invoke']
+        relation = invoke['relation']
+        evidence = set(invoke['evidence'])
+        case_pc = int(invoke.get('case_pc', '0'), 16)
+        if (relation not in relations or not case_pc or case_pc in dispatchers
+                or not {'invoke_meta_method', 'case_branch', 'function_starts'} <= evidence):
+            raise ValueError('inconsistent Qt branch evidence')
+        edge = relation != 'branch_only'
+        if (bool(int(invoke.get('call_pc', '0'), 16)) != edge
+                or bool(int(invoke.get('call_target', '0'), 16)) != edge
+                or ('direct_call_target' in evidence) != edge):
+            raise ValueError('inconsistent Qt transfer evidence')
+        relations[relation] += 1
+        tags.update(sorted(evidence))
+        signal_edges += edge and method['kind'] == 'signal'
+    edges = relations['direct_call'] + relations['tail_jump']
+    return {'shared_dispatchers': len(dispatchers),
+            'method_targets': [len(direct), reflected],
+            'direct_methods': [sum(bool(m.get('body_path')) for m in direct), reflected],
+            'invoke_cases': [sum(relations.values()), reflected],
+            'invoke_relations': {name: [count, reflected] for name, count in relations.items()},
+            'invoke_evidence': {tag: [n, reflected] for tag, n in tags.items()},
+            'invoke_transfers': [edges, reflected],
+            'signal_transfers': [signal_edges, signals],
+            'non_signal_transfers': [edges - signal_edges, reflected - signals]}
+
+
+def qt_score(folder, arch, log):
     classes, reflected, properties, enums = numbers(
         log, r'^moc records verified: (\d+) classes, (\d+) methods, (\d+) properties, (\d+) enum')
+    stripped = qt_methods(index(folder / 'Recovered', arch), reflected)
+    named = qt_methods(index(folder / 'Named', arch), reflected)
     results = json.loads((folder / 'behavior.json').read_text())
     behavior = results['host_behavior']
-    if (len(methods) != reflected or results['architecture'] != arch
+    if (results['architecture'] != arch or results['named_methods'] != named['method_targets']
             or behavior['methods_compared'][1] != reflected or behavior['methods_matching'][1] != reflected):
         raise ValueError('inconsistent Qt method denominators')
-    dispatchers = {m['target'] for m in methods if m.get('code_kind') == 'dispatcher'}
-    direct = sum(m.get('code_kind') == 'method' and 'body_path' in m for m in methods)
     return {'moc_verified': {'classes': classes, 'methods': reflected, 'properties': properties,
                              'enums': enums},
-            'stripped': {'shared_dispatchers': len(dispatchers), 'direct_methods': [direct, reflected]},
+            'stripped': stripped, 'symbol_bearing': named,
             'symbol_bearing_host_behavior': behavior}
 
 

@@ -239,6 +239,23 @@ fn real_ipc() {
                 assert_eq!(asm["address"], site["address"]);
             }
         }
+        let guarded = state::rows(&decl["related"])
+            .iter()
+            .find(|m| m["name"] == "method_13")
+            .unwrap();
+        let bound =
+            call(json!({"operation":"view","section":"swift","view":"decompile","item":guarded}));
+        assert_eq!(bound["sourceBasis"], "swift_integer_cfg");
+        for name in ["限幅比较", "限幅选择", "条件跳转"] {
+            let site = state::rows(&bound["related"])
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap();
+            let asm = call(
+                json!({"operation":"view","section":"functions","view":"assembly","item":site}),
+            );
+            assert_eq!(asm["address"], site["address"]);
+        }
         let p = list("objc", "Presenter", 0);
         let c = call(
             json!({"operation":"view","section":"objc","view":"declaration","item":p["items"][0]}),
@@ -247,6 +264,62 @@ fn real_ipc() {
             c["text"].as_str().unwrap().contains("Swift.String caption"),
             "{c}"
         );
+        for (selector, source, access) in [
+            ("caption", "get { return self.caption }", "读取 caption"),
+            (
+                "setCaption:",
+                "set { self.caption = newValue }",
+                "写入 caption",
+            ),
+        ] {
+            let link = state::rows(&c["related"])
+                .iter()
+                .find(|m| m["name"] == selector)
+                .unwrap();
+            let view = call(
+                json!({"operation":"view","section":"functions","view":"decompile","item":link}),
+            );
+            assert_eq!(view["sourceBasis"], "swift_string_bridge_ir");
+            assert!(view["source"].as_str().unwrap().contains(source));
+            let links = state::rows(&view["related"]);
+            let transfer = links.iter().find(|r| r["name"] == access).unwrap();
+            let asm = call(
+                json!({"operation":"view","section":"functions","view":"assembly","item":transfer}),
+            );
+            assert_eq!(asm["address"], transfer["address"]);
+            assert!(links.iter().any(|r| {
+                r["detail"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Foundation.framework/"))
+            }));
+            let swift = links
+                .iter()
+                .find(|r| r["name"] == "TrailBook.Presenter" && r["kind"] == "swift")
+                .unwrap();
+            let declaration = call(
+                json!({"operation":"view","section":"swift","view":"declaration","item":swift}),
+            );
+            assert!(
+                declaration["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("var caption: Swift.String")
+            );
+        }
+        let updated = call(
+            json!({"operation":"view","section":"objc","view":"declaration","item":p["items"][0]}),
+        );
+        let caption = state::rows(&updated["fields"])
+            .iter()
+            .find(|f| f["name"] == "caption")
+            .unwrap();
+        for name in ["caption", "setCaption:"] {
+            assert!(
+                state::rows(&caption["accessors"])
+                    .iter()
+                    .any(|m| m["name"] == name)
+            );
+        }
         let method = state::rows(&c["related"])
             .iter()
             .find(|m| m["name"] == "decorate:")
@@ -271,6 +344,18 @@ fn real_ipc() {
                     "{content}"
                 );
                 assert_eq!(state::rows(&content["fields"]).len(), 2);
+                assert_eq!(content["sourceBasis"], "swift_string_bridge_ir");
+                for name in [
+                    "读取字段偏移",
+                    "_swift_beginAccess",
+                    "_objc_autoreleaseReturnValue",
+                ] {
+                    assert!(
+                        state::rows(&content["related"])
+                            .iter()
+                            .any(|r| r["name"] == name)
+                    );
+                }
             }
             if v == "callees" {
                 assert!(!state::rows(&content["related"]).is_empty());
@@ -468,6 +553,20 @@ fn real_ipc() {
         for item in state::rows(&list["items"]) {
             let content=ipc(&window,"analyze",json!({"request":{"id":file["id"],"section":section,"operation":"view","view":"declaration","item":item}})).unwrap();
             methods += state::rows(&content["related"]).len();
+            if section == "qt" && std::env::var_os("ZWORD_TEST_QT_CASES").is_some() {
+                let mut branches = std::collections::BTreeSet::new();
+                for link in state::rows(&content["related"]) {
+                    let code = ipc(&window, "analyze", json!({"request":{"id":file["id"],"operation":"view","section":"qt","view":"decompile","item":link}})).unwrap();
+                    let branch = state::rows(&code["related"])
+                        .iter()
+                        .find(|m| m["name"] == "Qt 方法分支")
+                        .unwrap_or_else(|| panic!("{link}: {code}"));
+                    assert_ne!(branch["address"], link["address"]);
+                    assert!(branches.insert(branch["address"].as_str().unwrap().to_owned()));
+                    let asm = ipc(&window, "analyze", json!({"request":{"id":file["id"],"operation":"view","section":"functions","view":"assembly","item":branch}})).unwrap();
+                    assert_eq!(asm["address"], branch["address"]);
+                }
+            }
             if section == "classes"
                 && !checked_cpp_method
                 && let Some(link) = state::rows(&content["related"]).iter().find(|m| {
