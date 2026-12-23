@@ -124,6 +124,10 @@ fn resolve<'a>(image: &'a Image, md: &ImageMetadata, pc: u64) -> Option<&'a str>
 }
 
 fn lift(image: &Image, pc: u64) -> Option<ir::FunctionIr> {
+    Some(ir::lift_function(&method_graph(image, pc)?))
+}
+
+fn method_graph(image: &Image, pc: u64) -> Option<crate::analysis::FunctionGraph> {
     let graph = analyze_function(
         image,
         pc,
@@ -138,7 +142,7 @@ fn lift(image: &Image, pc: u64) -> Option<ir::FunctionIr> {
     if graph.exception_cleanup.is_some() {
         return None;
     }
-    Some(ir::lift_function(&graph))
+    Some(graph)
 }
 
 fn enclosing(session: &Session<'_>, index: &FunctionIndex, pc: u64) -> Option<u64> {
@@ -344,9 +348,31 @@ fn render(
     } else if !is_class
         && !class.ivars.is_empty()
         && !session.out_of_budget()
-        && let Some(ir) = lift(image, entry)
+        && let Some(graph) = method_graph(image, entry)
     {
         let intel = md.meta.is_x86_64();
+        let ir = ir::lift_function(&graph);
+        // A verified import stub can end in an indirect jump. Outside that
+        // case require full traversal, even when ABI calls lift as partial.
+        if (graph.status == crate::analysis::AnalysisStatus::Complete || ir.blocks.len() == 2)
+            && let Some(bridge) = swift_fields::string_bridge(image, md, &ir, class, m)
+        {
+            text.push_str(&format!(
+                "// Inferred Swift bridge · {}.{} · Swift.String · +{} · {} bytes\n",
+                bridge["swift_owner"].as_str()?,
+                bridge["field"].as_str()?,
+                bridge["offset"].as_u64()?,
+                bridge["size"].as_u64()?
+            ));
+            text.push_str(bridge["expression"].as_str()?);
+            text.push('\n');
+            if text.len() > limit {
+                return None;
+            }
+            view.as_object_mut()?.extend(bridge.as_object()?.clone());
+            view["text"] = json!(text);
+            return Some(view);
+        }
         let expr = if let Some(expr) = scalar::infer(&ir, intel, class, m) {
             // Keep the first access for clients predating multi-field expressions.
             view["field_access"] = expr.reads.first()?.clone();

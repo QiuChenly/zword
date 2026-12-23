@@ -138,6 +138,51 @@ def score(root, mixed, layouts):
     return data
 
 
+def check_bridges(root, data, runtime, owner, field, append):
+    """Require a whole Swift String transfer and the exact runtime call sequence."""
+    declarations = {c['name']: c for c in data['declarations']}
+    cls = declarations[runtime]
+    header = (root / cls['path']).read_text()
+    ivar, = (v for v in cls['ivars'] if v['name'] == field)
+    assert ivar['swift_type'] == 'Swift.String' and (ivar['offset'], ivar['size']) == (8, 16)
+    begin = '_swift_beginAccess'
+    retain, release = '_swift_bridgeObjectRetain', '_swift_bridgeObjectRelease'
+    convert = '_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ'
+    bridge = '_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF'
+    autorelease = '_objc_autoreleaseReturnValue'
+    setter = 'set' + field[0].upper() + field[1:] + ':'
+    for selector, operation, expression, symbols in [
+            (field, 'getter', f'get {{ return self.{field} }}', [begin, retain, bridge, release, autorelease]),
+            (setter, 'setter', f'set {{ self.{field} = newValue }}', [convert, begin, release]),
+            (append, 'append', f'return self.{field} + arg1',
+             [convert, begin, retain, '_$sSS6appendyySSF', release, bridge, release, autorelease])]:
+        row, = (m for m in data['implementations'] if m['owner'] == runtime and m['method'] == selector)
+        method, = (m for m in cls['methods']['instance'] if m['selector'] == selector)
+        view = row['source_view']
+        assert row['method_view'] == view and view['basis'] == 'swift_string_bridge_ir'
+        assert view['bridge_operation'] == operation and view['signature_inferred']
+        assert view['swift_owner'] == owner and view['swift_descriptor'] == declarations[owner]['descriptor']
+        assert view['raw_name'] == f'-[{runtime} {selector}]' and view['raw_name'] in view['text']
+        assert view['field_type'] == 'Swift.String' and view['field'] == field and view['size'] == 16
+        assert view['offset'] == ivar['offset'] and int(view['offset_slot'], 16) == ivar['offset_slot']
+        assert method['field_access'] == view['field_access']
+        assert method['field_access']['operation'] == ('write' if operation == 'setter' else 'read')
+        assert method['field_access']['instruction'] == view['instructions'][0]
+        assert len(set(view['instructions'])) == (1 if data['architecture'] == 'arm64' else 2)
+        assert int(view['offset_instruction'], 16) < int(view['instructions'][0], 16)
+        assert [c['symbol'] for c in view['calls']] == symbols
+        assert [c['symbol'] for c in view['calls'] if c.get('tail')] == ([] if operation == 'setter' else [autorelease])
+        for call in view['calls']:
+            provider = '/usr/lib/swift/libswiftCore.dylib'
+            if call['symbol'] in (convert, bridge):
+                provider = '/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'
+            elif call['symbol'] == autorelease:
+                provider = '/usr/lib/libobjc.A.dylib'
+            assert call['provider'] == provider and call['target'] != call['instruction']
+        assert expression in view['expression'] and view['text'] in (root / row['source_path']).read_text()
+        assert row['source_path'] in header and row['body_path'] in header
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('zword', type=Path)
@@ -168,10 +213,10 @@ def main():
             assert methods[0]['source_path'] in header
             assert methods[0]['source_view']['field_type'] == 'Swift.String'
             assert 'return self.caption + arg1' in (single / methods[0]['source_path']).read_text()
-            body = (single / methods[0]['body_path']).read_text().split('\n', 2)[2]
-            direct = subprocess.check_output([args.zword.resolve(), 'decompile', image, methods[0]['target'],
-                                              '--store', out / 'store', '--text'], text=True)
-            assert body.rstrip('\n') == direct.rstrip('\n')
+            view = methods[0]['source_view']
+            assert view == methods[0]['method_view'] and view['basis'] == 'swift_string_bridge_ir'
+            assert view['offset'] == 8 and view['size'] == 16 and view['offset_slot']
+            assert view['calls'][-1]['tail'] and len(view['calls']) == 8
         else:
             single = out / 'FocusedSwift'
             subprocess.run(project + ['--filter', 'Board', '--method', 'method_13', '--output', single],
@@ -182,6 +227,18 @@ def main():
             assert methods[0]['body_path'] in source and 'min(arg1, self.budget)' in source
             assert methods[0]['source_view']['offset'] == 32
             assert methods[0]['source_view']['field_type'] == 'Swift.Int'
+            view = methods[0]['source_view']
+            assert view['basis'] == 'swift_integer_cfg' and view['branch']['operation'] == 'min'
+            assert view['branch']['signed'] and view['branch']['select'] != view['branch']['bound_compare']
+            assert [c['symbol'] for c in view['calls']] == ['_swift_beginAccess']
+        # The first address view now has the same source as an individual
+        # export. The detailed JSON must still contain the full native listing.
+        body = (single / methods[0]['body_path']).read_text().split('\n', 2)[2]
+        direct = [args.zword.resolve(), 'decompile', image, methods[0]['target'],
+                  '--store', out / f'{variant}-method-cold']
+        assert subprocess.check_output(direct + ['--text'], text=True).rstrip() == view['text'].rstrip()
+        detail = json.loads(subprocess.check_output(direct + ['--detail', 'full']))
+        assert detail['method_view'] == view and detail['pseudocode'].rstrip() == body.rstrip()
         times = []
         baseline = None
         for i in range(args.rounds):
@@ -196,6 +253,8 @@ def main():
             assert baseline == result, 'project changed across identical runs'
         first = out / (variant + '-1')
         snapshot = (first / 'index.json').read_bytes()
+        if variant == 'Mixed':
+            check_bridges(first, json.loads(snapshot), 'TBPresenter', T+'Presenter', 'caption', 'decorate:')
         board = (first / 'Sources/TrailBook/Board.swift').read_text()
         assert '\n    get {' not in board and '\n    set {' not in board
         rows = {m['method']: m for m in json.loads(snapshot)['implementations'] if m['owner'] == T+'Board'}

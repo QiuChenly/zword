@@ -141,11 +141,30 @@ pub(in crate::onecall) fn render(
     } else {
         access.field_type.strip_prefix("Swift.")?.to_owned()
     };
-    let name = format!("{owner}.{field}.{kind}");
-    let expression = if access.access == "read" {
-        format!("get {{ return self.{field} }}")
+    let (view_kind, basis, name, expression) = if let Some(guard) = &access.guard {
+        let label = format!("{kind}_{slot}");
+        let op = if guard.min { "min" } else { "max" };
+        let expression = format!(
+            "func {label}(_ arg1: Int) -> Int {{\n    if arg1 < 0 {{ return 0 }}\n    return {op}(arg1, self.{field})\n}}"
+        );
+        (
+            "swift_method",
+            "swift_integer_cfg",
+            format!("{owner}.{label}"),
+            expression,
+        )
     } else {
-        format!("set {{ self.{field} = newValue }}")
+        let expression = if access.access == "read" {
+            format!("get {{ return self.{field} }}")
+        } else {
+            format!("set {{ self.{field} = newValue }}")
+        };
+        (
+            "swift_accessor",
+            "swift_accessor_ir",
+            format!("{owner}.{field}.{kind}"),
+            expression,
+        )
     };
     let mut text = format!("// {name} · {field_type}\n// Runtime class: {runtime}\n");
     let raw = raw.or_else(|| index.symbol(image, pc));
@@ -166,11 +185,21 @@ pub(in crate::onecall) fn render(
         return None;
     }
     let instructions: Vec<_> = access.instructions.iter().copied().map(hex).collect();
-    let mut view = json!({"kind":"swift_accessor","basis":"swift_accessor_ir", "language":"swift", "owner":runtime,"display_owner":owner,
+    let mut view = json!({"kind":view_kind,"basis":basis, "language":"swift", "owner":runtime,"display_owner":owner,
         "owner_address":hex(class.address), "swift_descriptor":hex(ty.address), "swift_class":true,"entry":hex(pc),"slot":slot,
         "name":name,"raw_name":raw,"expression":expression,"text":text, "field":field,"field_type":access.field_type,"size":access.size,"offset":access.offset,
         "field_access":{"field":field,"operation":access.access,"offset":access.offset,"size":access.size,"instruction":instructions.first()},
         "instructions":instructions,"calls":access.calls.iter().map(|(at,s)|json!({"instruction":hex(*at),"symbol":s})).collect::<Vec<_>>() });
+    if let Some(g) = access.guard {
+        view["branch"] = json!({"compare":hex(g.test), "instruction":hex(g.jump),
+            "condition": if g.negative_taken {"<"} else {">="}, "signed":true,
+            "taken":hex(g.taken), "fallthrough":hex(g.fall),
+            "bound_compare":hex(g.compare), "select":hex(g.select), "operation":if g.min {"min"} else {"max"}});
+        if let Some(merge) = g.merge {
+            view["branch"]["merge"] = json!(hex(merge));
+        }
+        view["signature_inferred"] = json!(true);
+    }
     if let Some((site, helper)) = access.ownership_helper {
         view["ownership_helper"] = json!({"instruction":hex(site), "entry":hex(helper.entry),
             "nil_return":hex(helper.nil_return), "tail":hex(helper.tail), "target":hex(helper.target)});

@@ -19,7 +19,7 @@
 
 mod accessor;
 pub use accessor::AccessorType;
-pub(crate) use accessor::runtime_symbol;
+pub(crate) use accessor::verified_import;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};

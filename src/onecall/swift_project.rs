@@ -17,8 +17,6 @@ mod layout;
 pub(super) fn short_class(name: &str) -> Option<&str> {
     layout::runtime_class(name)
 }
-#[path = "swift_view.rs"]
-mod view;
 
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
 const MAX_FRAGMENT: usize = 1024 * 1024;
@@ -215,7 +213,7 @@ fn write_partial_storage(
                 "    struct {{ // anonymous, offsets relative to {name}"
             )?;
             for m in members {
-                writeln!(
+                write!(
                     text,
                     "        {} {}; // +{}, {} bytes",
                     m.spelling,
@@ -223,6 +221,12 @@ fn write_partial_storage(
                     m.offset,
                     m.size
                 )?;
+                for (operation, site) in [("read", m.getter), ("write", m.setter)] {
+                    if let Some(pc) = site {
+                        write!(text, ", {operation} at {pc:#x}")?;
+                    }
+                }
+                text.push('\n');
             }
             writeln!(
                 text,
@@ -409,7 +413,6 @@ impl Methods<'_> {
         owner: &str,
         name: &str,
         pc: Option<u64>,
-        context: Option<view::Context<'_>>,
     ) -> Result<Value> {
         let meta = &self.metadata.meta;
         let Some(pc) = pc.filter(|pc| {
@@ -467,56 +470,40 @@ impl Methods<'_> {
             "- [{}]({path}) · `{pc:#x}` · {state}",
             label.replace(['[', ']', '<', '>', '`', '\\'], "_")
         )?;
-        if objc
-            && d["complete_text"] == true
-            && let Some(method) =
-                super::semantic::for_project(session, self.metadata, pc, options.max_bytes)
-            && method["selector"] == name
-        {
+        // Single-method export and direct queries use the same evidence.
+        // Neither path parses the native C listing to infer Swift semantics.
+        let method = if d["complete_text"] != true {
+            None
+        } else if objc {
+            super::semantic::for_project(session, self.metadata, pc, options.max_bytes)
+                .filter(|view| view["selector"] == name)
+        } else {
+            super::semantic::swift_accessor(session, self.metadata, pc, None, options.max_bytes)
+        };
+        if let Some(method) = method {
+            let swift = method["language"] == "swift";
             if method["kind"] != "objc_method"
-                && let Some(source) = method["text"].as_str()
+                && let Some(text) = method["text"].as_str()
             {
-                let source_path = format!("{}.m", path.trim_end_matches(".c"));
+                let (ext, label) = match method["kind"].as_str() {
+                    Some("swift_accessor") => ("swift", "Swift accessor"),
+                    Some("swift_method") => ("swift", "Swift expression"),
+                    _ => ("m", "Objective-C interpretation"),
+                };
+                let source_path = format!("{}.{ext}", path.trim_end_matches(".c"));
                 project.write(
                     &source_path,
-                    format!("// Native listing: {path}\n{source}").as_bytes(),
+                    format!("// Native listing: {path}\n{text}").as_bytes(),
                 )?;
-                write!(self.links, " · [Objective-C interpretation]({source_path})")?;
+                write!(self.links, " · [{label}]({source_path})")?;
                 entry["source_path"] = json!(source_path);
             }
-            entry["method_view"] = method;
-        }
-        if !objc
-            && d["complete_text"] == true
-            && context.is_some()
-            && (name.starts_with("getter_") || name.starts_with("setter_"))
-            && let Some(swift) =
-                super::semantic::swift_accessor(session, self.metadata, pc, None, options.max_bytes)
-            && let Some(text) = swift["text"].as_str()
-        {
-            let source_path = format!("{}.swift", path.trim_end_matches(".c"));
-            project.write(
-                &source_path,
-                format!("// Native listing: {path}\n{text}").as_bytes(),
-            )?;
-            write!(self.links, " · [Swift accessor]({source_path})")?;
-            entry["source_path"] = json!(source_path);
-            entry["source_view"] = swift;
-        }
-        if d["complete_text"] == true
-            && entry.get("source_path").is_none()
-            && let Some(ctx) = context
-            && let Some(view) = view::infer(ctx, meta.is_x86_64(), name, body)
-        {
-            let source_path = format!("{}.swift", path.trim_end_matches(".c"));
-            let text = format!(
-                "// Inferred expression for {label}, native analysis {state}\n// self.{}: {} at +{}, {} bytes\n// Native listing: {path}\n{}\n",
-                view.field, view.field_type, view.offset, view.size, view.expression
-            );
-            project.write(&source_path, text.as_bytes())?;
-            write!(self.links, " · [Swift expression]({source_path})")?;
-            entry["source_view"] = json!(view);
-            entry["source_path"] = json!(source_path);
+            if objc {
+                entry["method_view"] = method.clone();
+            }
+            if swift {
+                entry["source_view"] = method;
+            }
         }
         self.links.push('\n');
         self.bodies.push(entry.clone());
@@ -530,19 +517,10 @@ impl Methods<'_> {
         owner: &str,
         group: &crate::objc::MethodGroup,
         row: &mut Value,
-        context: Option<view::Context<'_>>,
     ) -> Result<()> {
         for (key, items) in [("instance", &group.instance), ("class", &group.class)] {
             for (i, m) in items.iter().enumerate() {
-                let evidence = self.recover(
-                    project,
-                    session,
-                    true,
-                    owner,
-                    &m.selector,
-                    m.imp,
-                    context.filter(|_| key == "instance"),
-                )?;
+                let evidence = self.recover(project, session, true, owner, &m.selector, m.imp)?;
                 for field in ["field_access", "field_accesses"] {
                     if let Some(access) = evidence["method_view"].get(field) {
                         row["methods"][key][i][field] = access.clone();
@@ -766,13 +744,6 @@ pub fn export(
                 name,
                 &label,
                 m.implementation.filter(|_| !m.is_async),
-                objc_class
-                    .filter(|_| m.instance)
-                    .map(|class| view::Context {
-                        class,
-                        ty,
-                        bridged: false,
-                    }),
             )?;
             let location = item["body_path"]
                 .as_str()
@@ -958,18 +929,7 @@ pub fn export(
             }
             text.push_str("}\n");
         }
-        code.objc(
-            &mut project,
-            session,
-            &display,
-            &class.methods,
-            &mut row,
-            link.map(|ty| view::Context {
-                class,
-                ty,
-                bridged: true,
-            }),
-        )?;
+        code.objc(&mut project, session, &display, &class.methods, &mut row)?;
         header_members(
             &mut text,
             &class.properties,
@@ -991,14 +951,7 @@ pub fn export(
         );
         let name = format!("{owner}+{label}");
         let mut row = serde_json::to_value(category)?;
-        code.objc(
-            &mut project,
-            session,
-            &name,
-            &category.methods,
-            &mut row,
-            None,
-        )?;
+        code.objc(&mut project, session, &name, &category.methods, &mut row)?;
         header_members(
             &mut text,
             &category.properties,

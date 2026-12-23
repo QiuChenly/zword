@@ -16,6 +16,9 @@ use crate::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
+mod bridge;
+pub(super) use bridge::string_bridge;
+mod guarded;
 mod optional_closure;
 use optional_closure::Helper;
 
@@ -33,6 +36,8 @@ pub(super) struct FieldAccess {
     pub(super) calls: Vec<(u64, String)>,
     #[serde(skip)]
     pub(super) ownership_helper: Option<(u64, Helper)>,
+    #[serde(skip)]
+    pub(super) guard: Option<guarded::Guard>,
 }
 
 // A label or a stub-shaped instruction sequence alone cannot identify the
@@ -43,17 +48,29 @@ fn runtime<'a>(
     table: &'a FixupTable,
     pc: u64,
 ) -> Option<&'a str> {
-    crate::swift::runtime_symbol(image, &md.meta, table, pc)
+    let (symbol, "/usr/lib/swift/libswiftCore.dylib" | "@rpath/libswiftCore.dylib") =
+        crate::swift::verified_import(image, &md.meta, table, pc)?
+    else {
+        return None;
+    };
+    Some(symbol)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Word {
     SelfAt(i64),
+    ObjcReceiver,
+    ObjcArgument,
+    IvarOffset(i64),
+    Converted(u8),
+    Appended(u8),
+    BridgedResult,
     Frame(i64),
     Saved(&'static str),
     Input(u8),
     Field(i64),
     WeakResult,
+    Bound { min: bool },
     Immediate(u64),
 }
 use Word::*;
@@ -78,6 +95,51 @@ struct Abi {
     saved: &'static [&'static str],
 }
 impl Abi {
+    fn entry(&self) -> State<'static> {
+        let mut state = State::default();
+        for &reg in self.saved {
+            state.regs.insert(reg, Saved(reg));
+        }
+        if self.arm {
+            state.regs.insert("x30", Saved("x30"));
+        }
+        state.regs.insert(self.receiver, SelfAt(0));
+        state.regs.insert(self.sp, Frame(0));
+        state
+    }
+
+    fn writable(&self, reg: &str) -> bool {
+        reg == self.sp
+            || self.saved.contains(&reg)
+            || self.args.contains(&reg)
+            || self.result.contains(&reg)
+            || (self.arm && matches!(reg, "x8" | "x9" | "x10" | "x11" | "x30"))
+    }
+
+    fn direct_call(&self, ins: &ir::InstructionIr) -> Option<u64> {
+        let [
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                convention,
+                link_address,
+                go_evidence: None,
+            },
+        ] = ins.effects.as_slice()
+        else {
+            return None;
+        };
+        let expected = if self.arm {
+            CallConvention::Aapcs64
+        } else {
+            CallConvention::SysvAmd64
+        };
+        let next = ins.address.checked_add(u64::from(ins.size))?;
+        (ins.status != LiftStatus::Opaque
+            && *convention == expected
+            && *link_address == self.arm.then_some(next))
+        .then_some(*address)
+    }
+
     fn new(arm: bool) -> Self {
         if arm {
             Self {
@@ -120,14 +182,24 @@ impl State<'_> {
     }
     fn addr(&self, a: &EffectiveAddress) -> Option<Word> {
         if a.address_bits != 64
-            || a.index.is_some()
             || a.segment.is_some()
             || a.absolute.is_some()
             || a.linear_bits.is_some()
+            || a.index_signed
+            || a.scale != 1
         {
             return None;
         }
-        self.reg(a.base.as_ref()?)?.add(a.displacement)
+        let base = self.reg(a.base.as_ref()?)?;
+        let address = if let Some(index) = &a.index {
+            let (ObjcReceiver, IvarOffset(offset)) = (base, self.reg(index)?) else {
+                return None;
+            };
+            SelfAt(offset)
+        } else {
+            base
+        };
+        address.add(a.displacement)
     }
     fn sp(&self, abi: &Abi) -> Option<i64> {
         let Frame(sp) = self.get(abi.sp)? else {
@@ -175,6 +247,12 @@ impl State<'_> {
                     }
                     (BinaryOp::Subtract, l, Value::Constant { value, bits: 64 }) => {
                         read(l)?.add((*value as i64).checked_neg()?)
+                    }
+                    (BinaryOp::Add, l, r) => {
+                        let (ObjcReceiver, IvarOffset(n)) = (read(l)?, read(r)?) else {
+                            return None;
+                        };
+                        Some(SelfAt(n))
                     }
                     _ => None,
                 }
@@ -395,12 +473,7 @@ fn transfer<'a>(
                 zero_extend_upper,
             } if slice.low_bit == 0 && destinations.insert(slice.root.as_str()) => {
                 let reg = slice.root.as_str();
-                if reg != abi.sp
-                    && !abi.saved.contains(&reg)
-                    && !abi.args.contains(&reg)
-                    && !abi.result.contains(&reg)
-                    && !(abi.arm && reg == "x30")
-                {
+                if !abi.writable(reg) {
                     return None;
                 }
                 let word = match (slice.bits, zero_extend_upper, value) {
@@ -476,16 +549,8 @@ fn prove<'a>(
         return None;
     }
     let abi = Abi::new(arm);
-    let mut state = State::default();
-    for &r in abi.saved {
-        state.regs.insert(r, Saved(r));
-    }
-    if arm {
-        state.regs.insert("x30", Saved("x30"));
-    }
-    state.regs.insert(abi.receiver, SelfAt(0));
-    state.regs.insert(abi.sp, Frame(0));
-    let entry = state.clone();
+    let entry = abi.entry();
+    let mut state = entry.clone();
     if write {
         state.regs.insert(abi.args[0], Input(0));
         state.regs.insert(abi.args[1], Input(1));
@@ -505,22 +570,8 @@ fn prove<'a>(
         }
         next = next.checked_add(u64::from(ins.size))?;
         match ins.effects.as_slice() {
-            [
-                Effect::AbiCall {
-                    target: ControlTarget::Direct { address },
-                    convention,
-                    link_address,
-                    go_evidence: None,
-                },
-            ] if *convention
-                == (if arm {
-                    CallConvention::Aapcs64
-                } else {
-                    CallConvention::SysvAmd64
-                })
-                && *link_address == arm.then_some(next) =>
-            {
-                let (name, helper) = resolve(*address)?;
+            [Effect::AbiCall { .. }] => {
+                let (name, helper) = resolve(abi.direct_call(ins)?)?;
                 proof.call(&mut state, &abi, name, ins.address, helper)?;
             }
             _ if ins.status != LiftStatus::Exact => return None,
@@ -629,6 +680,7 @@ fn link(
         instructions: proof.instructions,
         calls: proof.calls,
         ownership_helper: proof.ownership_helper,
+        guard: None,
     })
 }
 
@@ -641,7 +693,7 @@ pub(super) fn infer(
     kind: &str,
 ) -> Option<FieldAccess> {
     let write = match kind {
-        "getter" => false,
+        "getter" | "method" => false,
         "setter" => true,
         _ => return None,
     };
@@ -669,7 +721,7 @@ pub(super) fn infer(
         pc,
         Limits {
             max_instructions: 64,
-            max_blocks: 1,
+            max_blocks: if kind == "method" { 4 } else { 1 },
         },
     )
     .ok()?;
@@ -677,6 +729,17 @@ pub(super) fn infer(
         return None;
     }
     let ir = ir::lift_function(&graph);
+    if kind == "method" {
+        let (proof, guard) = guarded::infer(&ir, md.meta.is_arm64(), |addr| {
+            runtime(image, md, &table, addr) == Some("_swift_beginAccess")
+        })?;
+        let mut hit = link(proof, md, class, ty)?;
+        if hit.field_type != "Swift.Int" {
+            return None;
+        }
+        hit.guard = Some(guard);
+        return Some(hit);
+    }
     let proof = prove(&ir, md.meta.is_arm64(), write, |addr| {
         runtime(image, md, &table, addr)
             .map(|name| (name, None))

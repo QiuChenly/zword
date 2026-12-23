@@ -87,51 +87,31 @@ fn returning<'a>(
     }
 }
 
-fn incoming_body(block: &IrBlock, merge: u64) -> Option<&[InstructionIr]> {
-    let (last, body) = block.instructions.split_last()?;
-    match last.effects.as_slice() {
-        [
-            Effect::Branch {
-                target: ControlTarget::Direct { address },
-                condition: None,
-            },
-        ] if *address == merge => Some(body),
-        _ if last.address.checked_add(u64::from(last.size))? == merge => Some(&block.instructions),
-        _ => None,
-    }
-}
-
 pub(super) fn conditional(b: &mut Builder<'_>, ir: &FunctionIr) -> Option<(Id, Json)> {
     let entry = ir.blocks.iter().find(|x| x.start == ir.entry)?;
     let [frame @ .., cmp, jump] = entry.instructions.as_slice() else {
         return None;
     };
     let (target, op) = conditional_jump(jump, b)?;
-    let (taken, fall) = access::fork(ir, target)?;
+    let access::Fork { taken, fall, merge } = access::fork(ir, target, |_| false)?;
     let intel = b.intel;
     let mut evidence = json!({"compare":hex(cmp.address),"instruction":hex(jump.address),
         "taken":hex(target),"fallthrough":hex(fall.start),"condition":op.symbol(),"signed":b.signed});
-    let (yes_body, no_body, tail) = match (
-        ir.blocks.len(),
-        taken.successors.as_slice(),
-        fall.successors.as_slice(),
-    ) {
-        (3, [], []) => (
+    let (yes_body, no_body, tail) = match merge {
+        None => (
             returning(taken, frame, intel)?,
             returning(fall, frame, intel)?,
             None,
         ),
-        (4, [a], [c]) if a == c && ![ir.entry, target, fall.start].contains(a) => {
-            let merge = ir.blocks.iter().find(|block| block.start == *a)?;
+        Some(merge) => {
             evidence["shape"] = json!("merge");
-            evidence["merge"] = json!(hex(*a));
+            evidence["merge"] = json!(hex(merge.start));
             (
-                incoming_body(taken, *a)?,
-                incoming_body(fall, *a)?,
+                access::incoming_body(taken, merge.start)?,
+                access::incoming_body(fall, merge.start)?,
                 Some(returning(merge, frame, intel)?),
             )
         }
-        _ => return None,
     };
     evaluate(b, std::slice::from_ref(cmp))?;
     let (left, right) = b.comparison.take()?;

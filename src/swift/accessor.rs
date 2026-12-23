@@ -21,12 +21,12 @@ struct Context<'a> {
 
 /// Value accessors and metadata helpers require the same argument-preserving
 /// stub. A value accessor additionally requires a non-weak Swift runtime bind.
-pub(crate) fn runtime_symbol<'a>(
+pub(crate) fn verified_import<'a>(
     image: &crate::image::Image,
     meta: &MachoMeta,
     table: &'a crate::macho_fixups::FixupTable,
     pc: u64,
-) -> Option<&'a str> {
+) -> Option<(&'a str, &'a str)> {
     let pointers = crate::macho_meta::FixupPointers { meta, table };
     let ctx = Context {
         meta,
@@ -35,9 +35,7 @@ pub(crate) fn runtime_symbol<'a>(
         arm: meta.is_arm64(),
     };
     let slot = ctx.stub_slot(pc)?;
-    let (_, CORE | "@rpath/libswiftCore.dylib") = ctx.import(slot)? else {
-        return None;
-    };
+    ctx.import(slot)?;
     let crate::macho_fixups::FixupTarget::Bind { import, .. } = table.at(slot)?.target else {
         return None;
     };
@@ -45,7 +43,7 @@ pub(crate) fn runtime_symbol<'a>(
     if row.weak {
         return None;
     }
-    row.name.as_deref()
+    Some((row.name.as_deref()?, row.library.as_deref()?))
 }
 
 #[derive(Clone, Debug, Serialize)]

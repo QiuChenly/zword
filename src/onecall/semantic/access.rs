@@ -68,9 +68,19 @@ pub(super) fn saved_frame(push: &InstructionIr, mov: &InstructionIr, pop: &Instr
 }
 
 pub(super) fn checked_end(block: &crate::ir::IrBlock) -> Option<u64> {
+    checked_end_with(block, |_| false)
+}
+
+pub(super) fn checked_end_with(
+    block: &crate::ir::IrBlock,
+    modeled: impl Fn(&InstructionIr) -> bool,
+) -> Option<u64> {
     let mut next = block.start;
     for i in &block.instructions {
-        if i.address != next || i.size == 0 || i.status != LiftStatus::Exact || i.effects.is_empty()
+        if i.address != next
+            || i.size == 0
+            || i.effects.is_empty()
+            || !(i.status == LiftStatus::Exact || (i.status == LiftStatus::Partial && modeled(i)))
         {
             return None;
         }
@@ -81,10 +91,17 @@ pub(super) fn checked_end(block: &crate::ir::IrBlock) -> Option<u64> {
 
 /// Verify the two outgoing edges and the full instruction ranges, including
 /// an optional shared return block. A cold arm may follow the shared return.
+pub(super) struct Fork<'a> {
+    pub taken: &'a crate::ir::IrBlock,
+    pub fall: &'a crate::ir::IrBlock,
+    pub merge: Option<&'a crate::ir::IrBlock>,
+}
+
 pub(super) fn fork(
     ir: &FunctionIr,
     target: u64,
-) -> Option<(&crate::ir::IrBlock, &crate::ir::IrBlock)> {
+    modeled: impl Fn(&InstructionIr) -> bool,
+) -> Option<Fork<'_>> {
     if !matches!(ir.blocks.len(), 3 | 4) {
         return None;
     }
@@ -100,7 +117,7 @@ pub(super) fn fork(
         if block.start < end || block.instructions.is_empty() {
             return None;
         }
-        end = checked_end(block)?;
+        end = checked_end_with(block, &modeled)?;
     }
     let fall = ordered[1];
     if fall.start != next
@@ -112,7 +129,34 @@ pub(super) fn fork(
         return None;
     }
     let taken = ordered.into_iter().find(|block| block.start == target)?;
-    Some((taken, fall))
+    let merge = match (
+        ir.blocks.len(),
+        taken.successors.as_slice(),
+        fall.successors.as_slice(),
+    ) {
+        (3, [], []) => None,
+        (4, [a], [b]) if a == b && ![ir.entry, target, next].contains(a) => Some(
+            ir.blocks
+                .iter()
+                .find(|block| block.start == *a && block.successors.is_empty())?,
+        ),
+        _ => return None,
+    };
+    Some(Fork { taken, fall, merge })
+}
+
+pub(super) fn incoming_body(block: &crate::ir::IrBlock, merge: u64) -> Option<&[InstructionIr]> {
+    let (last, body) = block.instructions.split_last()?;
+    match last.effects.as_slice() {
+        [
+            Effect::Branch {
+                target: crate::ir::ControlTarget::Direct { address },
+                condition: None,
+            },
+        ] if *address == merge => Some(body),
+        _ if last.address.checked_add(u64::from(last.size))? == merge => Some(&block.instructions),
+        _ => None,
+    }
 }
 
 pub(super) fn returning(block: &crate::ir::IrBlock, intel: bool) -> Option<&[InstructionIr]> {

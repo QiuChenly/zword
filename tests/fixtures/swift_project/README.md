@@ -28,6 +28,8 @@ The first two commands generate an optimized mixed library and remove local and 
 
 ## Expression regression
 
+`check.py` and `check_storage.py` use `check_bridges` to check an NSString getter, setter and append method on each bridge class. They compare the Swift descriptor, ivar offset slot, field transfer sites, ownership calls, provider libraries and links in the Objective-C header. `swift_integer_cfg` records the signed guard, comparison and bound selection. Both paths retain the original native listing. These are static checks. The host comparisons below cover separate Objective-C methods.
+
 `check.py` compares the same eight Board accessors in stripped and symbol-bearing Pure and Mixed builds. The optional closure getter and setter require the code pointer and context, a nil return path, and a non-nil call to the expected ownership operation. The helper entry, return, tail transfer and final runtime target remain visible in `ownership_helper`. All four modify accessors stay outside the inferred set. Each project is exported before the direct address queries. The exported view must equal the direct result, including transfer sites and runtime calls. For named builds `xcrun nm -n` independently checks the symbol at each address. An unnamed entry must not acquire a synthetic original symbol.
 
 ```sh
@@ -57,7 +59,7 @@ python3 -I tests/fixtures/swift_project/check_storage.py target/release/zword \
   "$HOME/Library/Caches/zword/storage-$(date +%s)"
 ```
 
-Both architectures target macOS 13 and 15. The three `Snapshot` fields must have complete generic types. The earlier target also checks the constructor and helper evidence for one imported argument and two local type records. An additional static copy names a different provider for the same constructor symbol. All three fields must stay partial in this copy. The opaque callback, anonymous record and vector register checks describe storage independently of the Swift results.
+Both architectures target macOS 13 and 15. The three `Snapshot` fields must have complete generic types. The earlier target also checks the constructor and helper evidence for one imported argument and two local type records. An additional static copy names a different provider for the same constructor symbol. All three fields must stay partial in this copy. The opaque callback, anonymous record and vector register checks describe storage independently of the Swift results. A separate `STORAGE_ACCESS` build checks two property bindings and two anonymous member accessor addresses without changing the original method count. The callback prototypes stay unknown.
 
 ## Scoring
 
