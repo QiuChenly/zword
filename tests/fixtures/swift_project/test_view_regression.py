@@ -45,6 +45,27 @@ class RegressionTest(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr)
         return json.loads(result.stdout) if result.stdout else None
 
+    def test_swift_oracle_checks_the_guard_and_order_of_operands(self):
+        swift = runpy.run_path(str(Path(__file__).with_name('check_swift_behavior.py')))
+        evaluate = swift['evaluate']
+        vectors = swift['vectors']()
+        bound = 'func method_3(_ arg1: Int) -> Int { if arg1 < 0 { return 0 } return min(arg1, self.limit) }'
+        func = evaluate(bound, 'limit', 'bound')
+        self.assertEqual(func(-3, 0), -3)
+        self.assertEqual(func(0, -1), 0)
+        for mutation in [bound.replace('min', 'max'), bound.replace('<', '<=')]:
+            other = evaluate(mutation, 'limit', 'bound')
+            self.assertTrue(any(other(*pair) != func(*pair) for pair in vectors['integers']))
+        text = 'func join(_ arg1: String) -> String { return self.prefix + arg1 }'
+        join = evaluate(text, 'prefix', 'append')
+        self.assertEqual(join('x\x00', '中'), 'x\x00中')
+        for expr in ['arg1 + self.prefix', 'self.prefix + self.prefix']:
+            other = evaluate(text.replace('self.prefix + arg1', expr), 'prefix', 'append')
+            self.assertTrue(any(other(*pair) != join(*pair) for pair in vectors['strings']))
+        for bad in [text + ' extra', text.replace('prefix', 'title'), text.replace('arg1 }', 'other() }')]:
+            with self.assertRaises(ValueError):
+                evaluate(bad, 'prefix', 'append')
+
     def test_loss_survives_net_gain(self):
         self.write(self.after, self.rows, 'bc')
         report = self.compare(1)

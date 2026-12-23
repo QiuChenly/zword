@@ -61,10 +61,12 @@ python3 -I scripts/verify-studio-fixtures.py --engine "$ZWORD_ENGINE" --qt "$QT_
   --rounds 2 --output "$run_dir"
 python3 -I scripts/check-studio-methods.py --engine "$ZWORD_ENGINE" \
   --fixtures "$run_dir" --output "$run_dir/methods"
+python3 -I -B tests/fixtures/swift_project/check_swift_behavior.py \
+  --fixtures "$run_dir" --output "$run_dir/swift-behavior"
 ```
 
 浏览器测试使用模拟 IPC。`check-ipc.sh` 使用 Tauri 模拟窗口、实际命令处理器和真实 CLI，另可设置 `ZWORD_TEST_ASSETS=1` 检查 Apple 和 QtCore 实测资料，或设置 `ZWORD_TEST_CPP` 和 `ZWORD_TEST_QT` 指定自建薄切片。使用完整的 Panel 样本时加 `ZWORD_TEST_QT_CASES=1` 检查每条本地分支与汇编链接。详见[宿主测试说明](src-tauri/README.md)。原生文件对话框和 Finder 拖入需独立走查。macOS 14+ 可在已解锁、已获辅助功能与屏幕录制权限的本地会话运行 `xcrun swift desktop/tests/native-smoke.swift --resize --picker`。脚本单独启动打包版，向该进程发送快捷键，通过本机视觉框架检查欢迎页和快捷键窗口。`--resize` 缩放并恢复测试窗口，在两个尺寸下核对欢迎页。`--picker` 用辅助功能接口检查新面板的打开和取消按钮，再点取消。支持中英文按钮，不读取文件列表，也不截取选择框。机器锁定、休眠、缺少权限或系统未公开该窗口时无法验证。
 
-`check-studio-methods.py` 在私有目录用独立存储重放完整回归生成的受控样本。每个有近源码文件的方法都对照单方法导出，支持直接查询的入口另核对首次 `--text`、详细 JSON 与原生 `.c` 正文。`methods.json` 分别保存验收时及逐方法审计时的 CLI 文件摘要。验证签名后的应用时，将最后一条命令的引擎改为 `"$PWD/target/release/Zword Studio.app/Contents/MacOS/zword"`，指定新的输出目录。脚本检查版本和逐方法结果，签名前的二进制摘要由打包脚本单独核对。
+`check-studio-methods.py` 在私有目录用独立存储重放完整回归生成的受控样本。每个有近源码文件的方法都对照单方法导出，支持直接查询的入口另核对首次 `--text`、详细 JSON 与原生 `.c` 正文。`methods.json` 分别保存验收时及逐方法审计时的 CLI 文件摘要。`check_swift_behavior.py` 单独编译自建 Swift 原始源码，在宿主进行限幅及字符串操作的结果对照。验证签名后的应用时，将 `check-studio-methods.py` 命令的引擎改为 `"$PWD/target/release/Zword Studio.app/Contents/MacOS/zword"`，指定新的输出目录。脚本检查版本和逐方法结果，签名前的二进制摘要由打包脚本单独核对。
 
 综合回归只为仓库内受控样本构建行为对照。结果在新目录的 `summary.json`。需要逐方法检查历史回退时，在上述命令中加 `--baseline-engine "$OLD_ZWORD_ENGINE"`，指定可信旧版 CLI。它会把同一批输入用旧版另存到 `baseline/`，逐一对照两架构的纯 Swift、混合、Accessors、Plan 及两种部署目标的 Storage 工程。丢失表达式或输入不可比会使验证失败。发生变化的正文见 `baseline/*.json`，仍需逐项核对语义。省略 `--qt` 时标记为部分验证。字段一致、方法片段、可读表达式和宿主重编行为分开计数，范围见[验收清单](../docs/product-goals.md)和[语义分析说明](../docs/semantic-reconstruction.md)。

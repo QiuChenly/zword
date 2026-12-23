@@ -12,6 +12,7 @@ extension UUID: Displayable {
 }
 #endif
 
+#if !BEHAVIOR_ORACLE
 @main enum Runner {
     static func main() {
         let arguments = CommandLine.arguments
@@ -37,3 +38,4 @@ extension UUID: Displayable {
         #endif
     }
 }
+#endif

@@ -183,6 +183,29 @@ def check_bridges(root, data, runtime, owner, field, append):
         assert row['source_path'] in header and row['body_path'] in header
 
 
+def check_other_foundation(tool, image, out, arch):
+    # On a private, never executed fixture copy change just the library name.
+    # The same bridge symbols must no longer justify a Swift interpretation.
+    provider = b'/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'
+    original = image.read_bytes()
+    assert original.count(provider) == 1
+    altered = out / 'Mixed.other-foundation'
+    altered.write_bytes(original.replace(provider, provider[:-1] + b'X'))
+    project = out / 'Mixed-other-foundation'
+    subprocess.run([tool, 'swift-project', altered, '--output', project, '--store', out / 'negative-store',
+                    '--budget-ms', '60000', '--method-limit', '32'], check=True, stdout=subprocess.DEVNULL)
+    data = json.loads((project / 'index.json').read_text())
+    assert data['architecture'] == arch
+    rows = data['implementations']
+    labels = {'caption', 'setCaption:', 'decorate:'}
+    affected = [r for r in rows if r['owner'] == 'TBPresenter' and r['method'] in labels]
+    assert len(affected) == len(labels) and {r['method'] for r in affected} == labels
+    assert all('source_path' not in r and 'source_view' not in r and r['method_view']['kind'] == 'objc_method'
+               and (project / r['body_path']).is_file() for r in affected)
+    assert sum(r.get('source_view', {}).get('basis') == 'swift_accessor_ir' for r in rows) == 8
+    print(arch, 'wrong Foundation provider rejected', len(affected), '/', len(labels))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('zword', type=Path)
@@ -255,6 +278,7 @@ def main():
         snapshot = (first / 'index.json').read_bytes()
         if variant == 'Mixed':
             check_bridges(first, json.loads(snapshot), 'TBPresenter', T+'Presenter', 'caption', 'decorate:')
+            check_other_foundation(args.zword.resolve(), image, out, args.arch)
         board = (first / 'Sources/TrailBook/Board.swift').read_text()
         assert '\n    get {' not in board and '\n    set {' not in board
         rows = {m['method']: m for m in json.loads(snapshot)['implementations'] if m['owner'] == T+'Board'}

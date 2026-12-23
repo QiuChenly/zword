@@ -43,6 +43,17 @@ The first command compiles `Accessors.m` and `Bridge.swift` into two thin librar
 
 For the second command, export the same input with the same filters and method limit using each engine. Supply the two output directories. The comparison rejects a different binary, slice, declaration scope, duplicate method identity or changed set of recovered entries. Exit code 1 indicates a lost expression even when other gains mask it in the totals. Code 2 indicates incomparable inputs. Changed expressions are printed for review. A passing comparison alone cannot establish their correctness.
 
+## Swift expression behavior
+
+```sh
+python3 -I -B tests/fixtures/swift_project/check_swift_behavior.py \
+  --fixtures "$run_dir" --output "$run_dir/swift-behavior"
+```
+
+Use a passing `scripts/verify-studio-fixtures.py` run for `run_dir`. The checker compiles the original models and `BehaviorOracle.swift` on the host. `BEHAVIOR_ORACLE` omits the regular `Runner` entry point. The oracle calls the original integer methods, uses Objective-C key-value coding to exercise NSString properties and sends the original append selectors. Only the host oracle runs. A restricted Python interpreter reads the emitted expressions as data and compares results, including negative bounds, both 64-bit limits, embedded NULs, strings around the small-string boundary, combining marks and emoji. It records per-build rows and first mismatches in `swift-behavior.json`. Repeated builds share reference values. This checks the displayed operations on the given inputs and cannot establish ARC lifetime equivalence, general method coverage or native execution on another architecture.
+
+The normal Mixed regression also changes the Foundation provider in a private fixture copy. All three bridges must fall back to native listings while eight independent Swift accessors remain available.
+
 ## Conditional returns
 
 ```sh
