@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[3] / 'scripts'
@@ -44,6 +45,29 @@ class RegressionTest(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, status, result.stderr)
         return json.loads(result.stdout) if result.stdout else None
+
+    def test_prepared_query_needs_the_same_binary_and_evidence(self):
+        audit = runpy.run_path(str(SCRIPTS / 'check-studio-methods.py'))
+        image = self.before / 'Mixed'
+        index = self.before / 'prepared'
+        for state, identity in [('preparing', 'demo'), ('ready', 'another')]:
+            with patch('subprocess.run') as run:
+                run.return_value.stdout = json.dumps({'status': state, 'binary_id': identity})
+                with self.assertRaisesRegex(ValueError, 'index not ready'):
+                    audit['prepare']('tool', image, index, 'demo')
+        row = {'target': '0x100', 'body_path': 'test.c', 'source_path': 'test.swift',
+               'source_view': {'basis': 'swift_integer_cfg', 'text': 'display'}}
+        (self.before / 'test.c').write_text('// method\n// Inferred native pseudocode (partial)\nraw')
+        (self.before / 'test.swift').write_text('// Native listing: test.c\ndisplay')
+        detail = {'method_view': row['source_view'], 'pseudocode': 'raw'}
+        for stage, message in [('pseudocode', 'native listing'), ('method_view', 'prepared address')]:
+            with patch('subprocess.run') as run:
+                views = [copy.deepcopy(detail), copy.deepcopy(detail)]
+                views[int(stage == 'method_view')][stage] = 'wrong'
+                run.side_effect = [subprocess.CompletedProcess([], 0, text) for text in
+                                   ['display', json.dumps(views[0]), json.dumps(views[1])]]
+                with self.assertRaisesRegex(ValueError, message):
+                    audit['check_method']('tool', image, self.before, row, self.before / stage, index)
 
     def test_swift_oracle_checks_the_guard_and_order_of_operands(self):
         swift = runpy.run_path(str(Path(__file__).with_name('check_swift_behavior.py')))

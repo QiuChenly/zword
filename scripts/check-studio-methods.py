@@ -59,7 +59,15 @@ def view(row):
     return None
 
 
-def check_method(cli, image, project, row, folder):
+def prepare(cli, image, store, binary_id):
+    result = subprocess.run([cli, 'prepare', image, '--store', store, '--budget-ms', '60000'],
+                            capture_output=True, text=True, timeout=90, check=True)
+    info = json.loads(result.stdout)
+    if info['status'] != 'ready' or info['binary_id'] != binary_id:
+        raise ValueError(f'index not ready for {image.name} or binary identity changed')
+
+
+def check_method(cli, image, project, row, folder, prepared=None):
     folder.mkdir()
     expected = view(row)
     text = read_source(project, row)
@@ -85,6 +93,10 @@ def check_method(cli, image, project, row, folder):
             raise ValueError('address query differs from project evidence')
         if direct.get('pseudocode', '').rstrip() != body:
             raise ValueError('address query differs from native listing')
+        if prepared is not None:
+            indexed = json.loads(invoke('decompile', pc, '--detail', 'full', '--store', prepared))
+            if indexed.get('method_view') != expected:
+                raise ValueError('prepared address query differs from project evidence')
     single = folder / 'single'
     invoke('swift-project', '--filter', row['owner'], '--method', row['method'],
            '--store', folder / 'export', '--output', single)
@@ -101,6 +113,7 @@ def main():
     parser.add_argument('--engine', required=True, type=Path, help='trusted local CLI, including a signed bundle copy')
     parser.add_argument('--fixtures', required=True, type=Path, help='trusted full verification directory')
     parser.add_argument('--output', required=True, type=Path, help='new private directory')
+    parser.add_argument('--prepared', action='store_true', help='also verify method evidence with a prepared index per image')
     args = parser.parse_args()
     cli, root = args.engine.resolve(), args.fixtures.resolve()
     summary = json.loads((root / 'summary.json').read_text())
@@ -111,7 +124,7 @@ def main():
     # Ad-hoc signing can change the executable after the fixture run. Keep both
     # identities and verify the CLI stays unchanged throughout this audit.
     digest = hashlib.sha256(cli.read_bytes()).hexdigest()
-    report = {'engine': version, 'engine_sha256': digest,
+    report = {'engine': version, 'engine_sha256': digest, 'prepared': args.prepared,
               'fixture_engine_sha256': summary.get('engine_sha256'), 'targets': {}}
     for arch in ARCHES:
         passed = attempted = exported = total = matched = 0
@@ -120,6 +133,10 @@ def main():
             data = json.loads((project / 'index.json').read_text())
             if data['architecture'] != arch:
                 raise ValueError(f'wrong slice for {name}')
+            prepared = None
+            if args.prepared:
+                prepared = args.output / f'{arch}-{name}-index'
+                prepare(cli, image, prepared, data['binary_id'])
             for row in data['implementations']:
                 total += 1
                 if not row.get('source_path'):
@@ -131,7 +148,7 @@ def main():
                     project_only.append(label)
                 attempted += queryable
                 try:
-                    check_method(cli, image, project, row, args.output / f'{arch}-{exported}')
+                    check_method(cli, image, project, row, args.output / f'{arch}-{exported}', prepared)
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                     errors.append({'method': label, 'error': str(exc)})
                 else:
