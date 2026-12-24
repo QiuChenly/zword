@@ -4448,10 +4448,15 @@ impl Printer<'_> {
     ///
     /// A `_stret` send on x86_64 prints the struct return pointer as its
     /// first argument: the row's arguments would need the return type to
-    /// account for it, so that list is never quieted. The selector stub's
-    /// printed list holds a recovered selector literal only when the stub
-    /// met an argument list the text knows (and then the stub hides
-    /// nothing else); a stub with hidden arguments keeps its note.
+    /// account for it, so that list is never quieted. A selector stub
+    /// (`objc_msgSend_<selector>`, the arm64 `objc_msgSend_<selector as
+    /// identifier>` form) prints no selector argument: its list is the
+    /// receiver followed by the selector's arguments (the recovered
+    /// receiver alone when the stub hides arguments, `calls::describe`).
+    /// Its explicit count therefore leaves out the receiver only; a
+    /// `-init`-like selector (no arguments) is quieted at the receiver
+    /// alone, and any other keeps its note until the printed list accounts
+    /// for its colons.
     fn send_signature(&mut self, call: &RecoveredCall) -> Option<&'static super::objc_api::Method> {
         if !self.quiet_send_arguments || !self.valid_c {
             return None;
@@ -4470,9 +4475,18 @@ impl Printer<'_> {
             }
             _ => call.selector.clone()?,
         };
-        // The arguments printed after the receiver and the selector.
         let args = call.displayed_arguments();
-        let explicit = args.len().checked_sub(2)?;
+        // The arguments printed after the receiver and the selector: a
+        // stub prints no selector argument (its name carries the selector,
+        // `Entry::Stub`), so its list holds the receiver followed by the
+        // selector's arguments, and with hidden arguments
+        // (`call.hide_arguments`) the recovered receiver alone (its
+        // selector's count is zero then, unless the selector wants no
+        // argument). An empty list proves nothing and keeps the note.
+        let explicit = match entry {
+            super::objc_messages::Entry::Stub(_) => args.len().checked_sub(1)?,
+            _ => args.len().checked_sub(2)?,
+        };
         if call.incomplete_arguments {
             return None;
         }

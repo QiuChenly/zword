@@ -13,7 +13,7 @@
 //! for this call under the source layer's flags, and the emitter is the
 //! real one.
 
-use super::calls::{self, CalleeSource, NoCallees, Prototype};
+use super::calls::{self, CalleeSource, Prototype};
 use super::emit_text;
 use super::hir;
 use super::pipeline::GraphSideInfo;
@@ -23,6 +23,8 @@ use super::ssa_build::tests::{absolute, constant, instruction, load, straight_li
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, LiftStatus};
 
 const SEND: u64 = 0x9000;
+/// A selector stub's address (an arm64 `__objc_stubs` entry).
+const STUB: u64 = 0x9200;
 const OPT_SELF: u64 = 0x9500;
 const NSAPP: u64 = 0x7000;
 const CLASS_NSAPP: u64 = 0x6900;
@@ -105,14 +107,15 @@ fn line(effects: Vec<Effect>) -> FunctionIr {
 }
 
 /// Print `ir` under `profile` with a call table holding the recovered
-/// call at instruction index `call_index` of the line (0-based).
-fn print(
+/// call at instruction index `call_index` of the line (0-based), against
+/// the given image.
+fn print_image(
     ir: FunctionIr,
     arch: &str,
     profile: &'static SemanticProfile,
     call_index: usize,
+    image: &dyn CalleeSource,
 ) -> String {
-    let image = Image;
     let options = BuildOptions {
         call_results: true,
         ..BuildOptions::default()
@@ -138,7 +141,7 @@ fn print(
                     })
         })
         .expect("call value");
-    let table = calls::table_for_test(function, call_value, &image).expect("recovered call");
+    let table = calls::table_for_test(function, call_value, image).expect("recovered call");
     let convention = Some(match arch {
         "aarch64" => CallConvention::Aapcs64,
         _ => CallConvention::SysvAmd64,
@@ -158,10 +161,21 @@ fn print(
         &[],
         super::limits::Budget::new(1 << 40),
         None,
-        &image,
+        image,
     )
     .expect("printed");
     emitted.decompilation.text()
+}
+
+/// Print `ir` under `profile` with a call table holding the recovered
+/// call at instruction index `call_index` of the line (0-based).
+fn print(
+    ir: FunctionIr,
+    arch: &str,
+    profile: &'static SemanticProfile,
+    call_index: usize,
+) -> String {
+    print_image(ir, arch, profile, call_index, &Image)
 }
 
 /// The pseudocode line that holds the send call printed as
@@ -344,4 +358,205 @@ fn profiles_before_the_source_layer_keep_every_note() {
         new_line.replace(" /* arguments inferred */", "").replace(" ...", ""),
         "the source layer changes only the notes"
     );
+}
+
+/// A selector stub `objc_msgSend$<selector>` (printed `objc_msgSend_<sel>`)
+/// at `stub`, whose name the image prints at that address (the call is a
+/// direct symbol there), whose selector the image answers (`None` for a
+/// selector it does not know) and whose prototype, when given, is the
+/// stub's own.
+struct StubImage {
+    stub: u64,
+    name: &'static str,
+    selector: Option<&'static str>,
+    prototype: Option<Prototype>,
+}
+
+impl CalleeSource for StubImage {
+    fn name(&self, address: u64) -> Option<String> {
+        (address == self.stub).then(|| self.name.to_owned())
+    }
+
+    fn prototype(&self, callee: &calls::Callee<'_>) -> Option<Prototype> {
+        match callee {
+            calls::Callee::Address(address) if *address == self.stub => self.prototype,
+            _ => None,
+        }
+    }
+
+    fn objc_selector(&self, slot: u64) -> Option<String> {
+        if slot != self.stub {
+            return None;
+        }
+        self.selector.map(str::to_owned)
+    }
+
+    fn objc_class_ref(&self, slot: u64) -> Option<String> {
+        (slot == CLASS_NSAPP).then(|| "NSApplication".to_owned())
+    }
+
+    fn import_pointer_class(&self, slot: u64) -> Option<String> {
+        (slot == NSAPP).then(|| "NSApplication *".to_owned())
+    }
+}
+
+/// An arm64 message to the stub at `target` from the `NSApp` global with
+/// the given extra argument registers set after the receiver.
+fn nsapp_stub_send(target: u64, extra: &[(&str, u64)]) -> FunctionIr {
+    let mut effects = vec![write("x0", load(absolute(NSAPP)))];
+    for &(register, value) in extra {
+        effects.push(write(register, constant(value)));
+    }
+    effects.push(call(target, CallConvention::Aapcs64));
+    line(effects)
+}
+
+#[test]
+fn a_selector_stub_prints_the_receiver_only_and_a_zero_argument_row_quiets_it() {
+    // An arm64 selector stub (`objc_msgSend_init`, selector `init`): the
+    // stub loads the selector itself, so the call's printed list is the
+    // recovered receiver alone. With the receiver (`x0`) set, the list
+    // holds that one argument, and `-[NSObject init]` takes no arguments:
+    // the SDK row accounts for the list, so the unknown-count note goes.
+    let image = StubImage {
+        stub: STUB,
+        name: "objc_msgSend_init",
+        selector: Some("init"),
+        prototype: None,
+    };
+    let ir = nsapp_stub_send(STUB, &[]);
+    let printed = print_image(ir.clone(), "aarch64", current(), 1, &image);
+    let stubbed = send_line(&printed, "objc_msgSend_init(");
+    assert!(stubbed.contains("/* inferred receiver */"), "{printed}");
+    assert!(!has_notes(&stubbed), "{printed}");
+    // The selector is never printed as an argument of a stub: its name
+    // carries it, and no string literal appears in the list.
+    assert!(!stubbed.contains("\"init\""), "{printed}");
+    // An earlier profile keeps its note on the same call.
+    let old = print_image(ir, "aarch64", earlier(), 1, &image);
+    let old_line = send_line(&old, "objc_msgSend_init(");
+    assert!(old_line.contains("argument count unknown"), "{old}");
+}
+
+#[test]
+fn a_selector_stub_whose_sdk_row_wants_arguments_keeps_its_unknown_count_note() {
+    // `objc_msgSend_setDelegate_` (selector `setDelegate:` takes one
+    // argument): the stub hides its arguments from the text, which lists
+    // the recovered receiver alone (`x0`). No printed argument accounts
+    // for the selector's colon, so the count note stays.
+    let image = StubImage {
+        stub: STUB,
+        name: "objc_msgSend_setDelegate_",
+        selector: Some("setDelegate:"),
+        prototype: None,
+    };
+    let ir = nsapp_stub_send(STUB, &[("x2", 1)]);
+    let printed = print_image(ir, "aarch64", current(), 2, &image);
+    let stubbed = send_line(&printed, "objc_msgSend_setDelegate_(");
+    assert!(stubbed.contains("/* inferred receiver */"), "{printed}");
+    assert!(stubbed.contains("argument count unknown"), "{printed}");
+}
+
+#[test]
+fn a_selector_stub_with_recovered_arguments_counts_only_the_receiver_apart() {
+    // System V x86_64 does not hide a stub's arguments: the call prints
+    // the receiver and the argument it recovered (`rdi`, `rsi`). The
+    // selector is the stub's name, so the printed list holds one value
+    // fewer than a non-stub send's `(receiver, selector, arguments)`:
+    // `setDelegate:` (one colon) is accounted for by the two printed values
+    // and `-[NSApplication setDelegate:]` (one argument) agrees, so the
+    // inferred-argument note goes. Counting the selector twice would see
+    // zero explicit arguments, disagree with the row, and keep the note.
+    let image = StubImage {
+        stub: STUB,
+        name: "objc_msgSend_setDelegate_",
+        selector: Some("setDelegate:"),
+        prototype: None,
+    };
+    let mut effects = vec![
+        write("rdi", load(absolute(NSAPP))),
+        write("rsi", constant(7)),
+    ];
+    effects.push(call(STUB, CallConvention::SysvAmd64));
+    let printed = print_image(line(effects), "x86_64", current(), 2, &image);
+    let stubbed = send_line(&printed, "objc_msgSend_setDelegate_(");
+    assert!(stubbed.contains(", 7)"), "{printed}");
+    assert!(!has_notes(&stubbed), "{printed}");
+
+    // The same count for a zero-argument row: only the receiver prints,
+    // and `-[NSObject init]` accounts for it.
+    let image = StubImage {
+        stub: STUB,
+        name: "objc_msgSend_init",
+        selector: Some("init"),
+        prototype: None,
+    };
+    let mut effects = vec![write("rdi", load(absolute(NSAPP)))];
+    effects.push(call(STUB, CallConvention::SysvAmd64));
+    let printed = print_image(line(effects), "x86_64", current(), 1, &image);
+    let stubbed = send_line(&printed, "objc_msgSend_init(");
+    assert!(!has_notes(&stubbed), "{printed}");
+}
+
+#[test]
+fn a_selector_stub_with_a_printed_argument_the_row_does_not_name_keeps_its_note() {
+    // A stub whose printed list holds the receiver and two arguments
+    // (`rdi`, `rsi`, `rdx`) for `setDelegate:` (one colon, one argument):
+    // the printed argument count disagrees with both, so the note stays.
+    let image = StubImage {
+        stub: STUB,
+        name: "objc_msgSend_setDelegate_",
+        selector: Some("setDelegate:"),
+        prototype: None,
+    };
+    let mut effects = vec![
+        write("rdi", load(absolute(NSAPP))),
+        write("rsi", constant(7)),
+        write("rdx", constant(9)),
+    ];
+    effects.push(call(STUB, CallConvention::SysvAmd64));
+    let printed = print_image(line(effects), "x86_64", current(), 3, &image);
+    let stubbed = send_line(&printed, "objc_msgSend_setDelegate_(");
+    assert!(stubbed.contains(", 9)"), "{printed}");
+    assert!(stubbed.contains("arguments inferred"), "{printed}");
+}
+
+#[test]
+fn a_hidden_selector_stub_with_no_printed_argument_keeps_the_unknown_count() {
+    // An arm64 stub with no recovered receiver (`x0` not set before the
+    // call): its printed list is empty and hides its arguments. No empty
+    // count is guessed: the unknown-count note stays and nothing panics,
+    // even for a `-init`-like selector that takes no argument.
+    let image = StubImage {
+        stub: STUB,
+        name: "objc_msgSend_init",
+        selector: Some("init"),
+        prototype: None,
+    };
+    let printed = print_image(
+        line(vec![call(STUB, CallConvention::Aapcs64)]),
+        "aarch64",
+        current(),
+        0,
+        &image,
+    );
+    let stubbed = send_line(&printed, "objc_msgSend_init(");
+    assert!(stubbed.contains("argument count unknown"), "{printed}");
+    assert!(stubbed.contains("objc_msgSend_init("), "{printed}");
+}
+
+#[test]
+fn a_selector_stub_whose_selector_the_image_cannot_name_keeps_its_note() {
+    // A stub name whose address the image answers no selector for: no SDK
+    // row can be looked up, so nothing is quieted.
+    let image = StubImage {
+        stub: STUB,
+        name: "objc_msgSend_secretThing",
+        selector: None,
+        prototype: None,
+    };
+    let ir = nsapp_stub_send(STUB, &[]);
+    let printed = print_image(ir, "aarch64", current(), 1, &image);
+    let stubbed = send_line(&printed, "objc_msgSend_secretThing(");
+    assert!(stubbed.contains("argument count unknown"), "{printed}");
 }

@@ -5223,6 +5223,40 @@ fn describe(
         for argument in &mut args {
             argument.confidence = argument.confidence.min(Confidence::Medium);
         }
+        // A selector stub carries the selector in its own name, so the
+        // sender's x0 (and any register arguments the caller placed) may
+        // be unset in the computed list: take them from the call site's
+        // argument registers up to the last one the caller set.
+        if let Some(convention) = site.convention {
+            let roots = argument_registers(convention);
+            let mut candidates: Vec<RecoveredArg> = Vec::new();
+            for root in roots {
+                let Some(var) = register(function, root) else {
+                    break;
+                };
+                let Some(arg) = site.args.iter().find(|arg| arg.loc == ArgLoc::Register(var)) else {
+                    break;
+                };
+                if held(function, arg) == Held::Unknown {
+                    break;
+                }
+                candidates.push(RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    float: None,
+                    value: narrow_argument(function, arg.value, calls_at),
+                    confidence: Confidence::Medium,
+                });
+                // x0 is the receiver; x1.. are the method's arguments,
+                // shown only when the caller set them.
+                if held(function, arg) == Held::Entry && candidates.len() > 1 {
+                    candidates.pop();
+                    break;
+                }
+            }
+            if args.len() < candidates.len() {
+                args = candidates;
+            }
+        }
     }
     // The use-types layer: a variadic function whose documentation gives
     // its variable part one argument at most takes no more, whatever else
