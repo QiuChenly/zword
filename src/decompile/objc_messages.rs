@@ -486,10 +486,47 @@ fn is_init_selector(selector: &str) -> bool {
 
 /// The class a normalized SDK return type names, when it is a pointer to a
 /// known Objective-C class (`NSApplication *`, `__kindof` normalized away).
-/// `id`, `instancetype`, `void`, scalars and unknown types give `None`.
+/// `id`, `instancetype`, `void`, scalars, unknown types and parameterized
+/// types give `None`.
+///
+/// The pointer must be to the plain class name: the spelling before `*` has
+/// to be a C identifier of a class the SDK table knows. A lightweight
+/// generic (`NSArray<NSString *> *`), a protocol qualification
+/// (`NSView<SomeProtocol> *`), `id`/`Class`, `void *` and the NSError
+/// out-parameter double pointer (`-error:` returns `NSError **`, written
+/// below as `NSError * *`) are not instances of that class and stay unknown
+/// unless a concrete class is named (rules of C type spelling for object
+/// pointers; the table's normalized return type carries no nullability).
 fn declared_instance_class(returns: &str) -> Option<&str> {
     let base = returns.trim().strip_suffix('*')?.trim();
+    let mut chars = base.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
     super::objc_api::is_known_type(base).then_some(base)
+}
+
+/// The class whose `isa` pointer a class object holds (`-class` on a class
+/// object), when it is the very class the class object stands for. A
+/// message sent to the result is a class method of that class, so its
+/// receiver is [`Receiver::ClassObject`] with the slot the class object was
+/// loaded from.
+fn class_object_result(receiver: &Receiver, selector: &str, returns: Option<&str>) -> Option<Receiver> {
+    if !receiver.is_class_object() || selector != "class" || returns != Some("Class") {
+        return None;
+    }
+    match receiver {
+        Receiver::ClassObject { class, slot } | Receiver::SwiftGlobalClass { class, address: slot, .. } => {
+            Some(Receiver::ClassObject {
+                class: class.clone(),
+                slot: *slot,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The receiver class of a message send's result. Only rules that hold by
@@ -518,10 +555,12 @@ fn message_result(receiver: &Receiver, selector: &str) -> Receiver {
     };
     let returns =
         super::objc_api::method(class, class_object, selector).map(|method| method.returns);
+    if let Some(found) = class_object_result(receiver, selector, returns) {
+        return found;
+    }
     let init = !class_object && is_init_selector(selector);
     let allocate = class_object && matches!(selector, "alloc" | "allocWithZone:" | "new");
-    let same_class = returns == Some("instancetype");
-    if init || allocate || same_class {
+    if init || allocate || returns == Some("instancetype") {
         return Receiver::MessageInstance {
             class: class.to_owned(),
             selector: selector.to_owned(),

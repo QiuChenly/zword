@@ -157,6 +157,37 @@ impl CalleeSource for Image {
             .find(|row| row.0 == slot)
             .map(|row| row.2.to_owned())
     }
+
+    fn constant_literals(&self) -> Option<&dyn super::literals::LiteralSource> {
+        Some(self)
+    }
+}
+
+impl super::literals::LiteralSource for Image {
+    fn string_window(
+        &self,
+        _address: u64,
+        _max: usize,
+    ) -> Option<super::literals::StringWindow> {
+        None
+    }
+
+    fn data_symbol(&self, _address: u64) -> Option<(u64, String)> {
+        None
+    }
+
+    fn import_pointer(&self, slot: u64) -> Option<&super::literals::ImportPointer> {
+        self.imports
+            .iter()
+            .find(|row| row.0 == slot)
+            .map(|row| {
+                Box::leak(Box::new(super::literals::ImportPointer {
+                    name: row.1.to_owned(),
+                    raw: row.1.to_owned(),
+                    library: None,
+                })) as &super::literals::ImportPointer
+            })
+    }
 }
 
 fn call(target: u64, convention: CallConvention) -> Effect {
@@ -188,7 +219,7 @@ fn line(effects: Vec<Effect>) -> FunctionIr {
 fn emit(
     ir: FunctionIr,
     arch: &str,
-    image: &Image,
+    image: &dyn CalleeSource,
     profile: &'static profile::SemanticProfile,
 ) -> Output {
     let options = super::ssa_build::BuildOptions {
@@ -983,7 +1014,7 @@ fn a_load_from_an_sdk_global_import_is_an_instance_of_its_declared_class() {
     // table does not name as a global keeps `receiver class unknown`.
     let unbound = Image::default();
     let output = emit(ir(), "x86_64", &unbound, annotating());
-    let found = sends(&output, &image);
+    let found = sends(&output, &unbound);
     assert_eq!(found[0].receiver, Receiver::Unknown);
     assert!(
         text(&output).contains("receiver class unknown"),
@@ -1026,3 +1057,335 @@ fn sdk_global_import_receiver_applies_only_under_the_objc_source_layer() {
     );
 }
 
+
+// ---------------------------------------------------------------------
+// Return types of SDK-declared sends as receiver facts
+
+const SEL_LABEL_COLOR: u64 = 0x6040;
+const SEL_CONTENT_VIEW: u64 = 0x6048;
+const SEL_WINDOW: u64 = 0x6050;
+const SEL_SHARED_WORKSPACE: u64 = 0x6060;
+const SEL_FRONTMOST_APP: u64 = 0x6068;
+const SEL_CLASS: u64 = 0x6070;
+const SEL_REMOVE: u64 = 0x6078;
+const SEL_OBJECT_AT: u64 = 0x6090;
+const CLASS_NSCOLOR: u64 = 0x6a00;
+const CLASS_NSWINDOW: u64 = 0x6a08;
+const CLASS_NSWORKSPACE: u64 = 0x6a10;
+const CLASS_NSARRAY: u64 = 0x6a18;
+
+/// The image of the return-type tests: the SDK class references and
+/// selectors they send. The declarations come from the built-in SDK table
+/// (`types/objc-api.tsv`), which declares each selector used here on the
+/// sending class in the test's chain.
+struct ReturnTypes;
+
+impl CalleeSource for ReturnTypes {
+    fn name(&self, address: u64) -> Option<String> {
+        match address {
+            SEND => Some("objc_msgSend".to_owned()),
+            ALLOC => Some("objc_alloc".to_owned()),
+            RETAIN_AUTO => Some("objc_retainAutoreleasedReturnValue".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn prototype(&self, callee: &super::calls::Callee<'_>) -> Option<Prototype> {
+        matches!(callee, super::calls::Callee::Address(ALLOC | RETAIN_AUTO)).then_some(Prototype {
+            parameters: 1,
+            variadic: false,
+            row: 1,
+        })
+    }
+
+    fn objc_selector(&self, slot: u64) -> Option<String> {
+        match slot {
+            SEL_LABEL_COLOR => Some("labelColor".to_owned()),
+            SEL_CONTENT_VIEW => Some("contentView".to_owned()),
+            SEL_WINDOW => Some("window".to_owned()),
+            SEL_SHARED_WORKSPACE => Some("sharedWorkspace".to_owned()),
+            SEL_FRONTMOST_APP => Some("frontmostApplication".to_owned()),
+            SEL_CLASS => Some("class".to_owned()),
+            SEL_REMOVE => Some("removeFromSuperview".to_owned()),
+            SEL_OBJECT_AT => Some("objectAtIndex:".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn objc_class_ref(&self, slot: u64) -> Option<String> {
+        match slot {
+            CLASS_NSCOLOR => Some("NSColor".to_owned()),
+            CLASS_NSWINDOW => Some("NSWindow".to_owned()),
+            CLASS_NSWORKSPACE => Some("NSWorkspace".to_owned()),
+            CLASS_NSARRAY => Some("NSArray".to_owned()),
+            _ => None,
+        }
+    }
+}
+
+fn sends_with(ir: FunctionIr, arch: &str) -> Vec<objc_messages::MessageSend> {
+    let output = emit(ir, arch, &ReturnTypes, annotating());
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let super::pipeline::SsaDocument::Pruned(ssa) = &output.ssa else {
+        panic!("no SSA");
+    };
+    objc_messages::sends(&ssa.function, &emitted.calls, &ReturnTypes).0
+}
+
+#[test]
+fn a_class_factory_returning_a_class_pointer_is_a_receiver_of_that_class() {
+    // +[NSWorkspace sharedWorkspace] returns NSWorkspace *, and the
+    // instance is sent -frontmostApplication, which returns
+    // NSRunningApplication *. The class factory's result goes through an
+    // ARC pass-through helper to the next send.
+    let ir = line(vec![
+        write("x0", load(absolute(CLASS_NSWORKSPACE))),
+        write("x1", load(absolute(SEL_SHARED_WORKSPACE))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_FRONTMOST_APP))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let found = sends_with(ir, "aarch64");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::ClassObject {
+            class: "NSWorkspace".to_owned(),
+            slot: CLASS_NSWORKSPACE
+        }
+    );
+    // The class factory's result passes through an ARC helper before
+    // -frontmostApplication is sent; the helper keeps the NSWorkspace
+    // instance.
+    let retained = line(vec![
+        write("x0", load(absolute(CLASS_NSWORKSPACE))),
+        write("x1", load(absolute(SEL_SHARED_WORKSPACE))),
+        call(SEND, CallConvention::Aapcs64),
+        call(RETAIN_AUTO, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_FRONTMOST_APP))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let found = sends_with(retained, "aarch64");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[1].receiver,
+        Receiver::MessageInstance {
+            class: "NSWorkspace".to_owned(),
+            selector: "sharedWorkspace".to_owned(),
+            class_method: true,
+            receiver_class: "NSWorkspace".to_owned()
+        }
+    );
+    assert_eq!(found[1].selector, "frontmostApplication");
+    // +[NSColor labelColor] is declared on the NSColor class object's
+    // chain and returns NSColor *: the result is an NSColor instance, and
+    // the next send's receiver is that instance (with the class method's
+    // provenance kept in the comment).
+    let label = line(vec![
+        write("x0", load(absolute(CLASS_NSCOLOR))),
+        write("x1", load(absolute(SEL_LABEL_COLOR))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_REMOVE))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let found = sends_with(label, "aarch64");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[1].receiver,
+        Receiver::MessageInstance {
+            class: "NSColor".to_owned(),
+            selector: "labelColor".to_owned(),
+            class_method: true,
+            receiver_class: "NSColor".to_owned()
+        }
+    );
+    assert_eq!(found[1].selector, "removeFromSuperview");
+}
+
+#[test]
+fn a_class_object_sent_class_returns_the_class_object() {
+    // -[NSObject class] returns Class: sent to a class object the result
+    // is the same class object, so the next -class is again a class method
+    // of the same class; +[NSColor labelColor] returns an NSColor instance,
+    // and -class sent to that instance (also an NSObject method returning
+    // Class) is not a known receiver.
+    let ir = line(vec![
+        write("x0", load(absolute(CLASS_NSWORKSPACE))),
+        write("x1", load(absolute(SEL_CLASS))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_CLASS))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x0", load(absolute(CLASS_NSCOLOR))),
+        write("x1", load(absolute(SEL_LABEL_COLOR))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_CLASS))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let found = sends_with(ir, "aarch64");
+    assert_eq!(found.len(), 4, "{found:?}");
+    assert_eq!(
+        found[1].receiver,
+        Receiver::ClassObject {
+            class: "NSWorkspace".to_owned(),
+            slot: CLASS_NSWORKSPACE
+        }
+    );
+    assert!(found[1].receiver.is_class_object());
+    assert_eq!(
+        found[2].receiver,
+        Receiver::ClassObject {
+            class: "NSColor".to_owned(),
+            slot: CLASS_NSCOLOR
+        }
+    );
+    assert!(found[2].receiver.is_class_object());
+    // The class factory's result is an NSColor instance: -class on that
+    // instance has the instance as its receiver (and its Class result
+    // names no receiver class).
+    assert_eq!(
+        found[3].receiver,
+        Receiver::MessageInstance {
+            class: "NSColor".to_owned(),
+            selector: "labelColor".to_owned(),
+            class_method: true,
+            receiver_class: "NSColor".to_owned()
+        }
+    );
+    assert!(!found[3].receiver.is_class_object());
+}
+
+#[test]
+fn an_instance_method_returning_a_class_pointer_continues_the_chain() {
+    // -[NSWindow contentView] returns NSView * and -[NSView window]
+    // returns NSWindow *: the chain of an NSWindow instance continues on
+    // the declared classes, and a class that does not declare the next
+    // selector leaves its result unknown.
+    let ir = line(vec![
+        write("x0", load(absolute(CLASS_NSWINDOW))),
+        call(ALLOC, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_CONTENT_VIEW))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_WINDOW))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_CONTENT_VIEW))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_OBJECT_AT))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_REMOVE))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let found = sends_with(ir, "aarch64");
+    assert_eq!(found.len(), 5, "{found:?}");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::Allocated {
+            class: "NSWindow".to_owned(),
+            slot: CLASS_NSWINDOW,
+            allocator: "objc_alloc".to_owned()
+        }
+    );
+    assert_eq!(found[0].selector, "contentView");
+    assert_eq!(
+        found[1].receiver,
+        Receiver::MessageInstance {
+            class: "NSView".to_owned(),
+            selector: "contentView".to_owned(),
+            class_method: false,
+            receiver_class: "NSWindow".to_owned()
+        }
+    );
+    assert_eq!(
+        found[1].receiver.class_chain(),
+        Some(vec![
+            "NSView".to_owned(),
+            "NSResponder".to_owned(),
+            "NSObject".to_owned()
+        ])
+    );
+    assert_eq!(found[1].selector, "window");
+    assert_eq!(
+        found[2].receiver,
+        Receiver::MessageInstance {
+            class: "NSWindow".to_owned(),
+            selector: "window".to_owned(),
+            class_method: false,
+            receiver_class: "NSView".to_owned()
+        }
+    );
+    assert_eq!(found[2].selector, "contentView");
+    // -objectAtIndex: is sent to the NSView result of -contentView (the
+    // receiver class is known); its own return type names no class, so
+    // the next send's receiver is unknown.
+    assert_eq!(
+        found[3].receiver,
+        Receiver::MessageInstance {
+            class: "NSView".to_owned(),
+            selector: "contentView".to_owned(),
+            class_method: false,
+            receiver_class: "NSWindow".to_owned()
+        }
+    );
+    assert_eq!(found[4].receiver, Receiver::Unknown);
+}
+
+#[test]
+fn return_types_that_name_no_class_stay_unknown() {
+    // -[NSArray objectAtIndex:] is declared on NSArray but its return type
+    // is the generic ObjectType, which names no class, so the send that
+    // follows has an unknown receiver.
+    let ir = line(vec![
+        write("x0", load(absolute(CLASS_NSARRAY))),
+        write("x1", load(absolute(SEL_OBJECT_AT))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_REMOVE))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let found = sends_with(ir, "aarch64");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::ClassObject {
+            class: "NSArray".to_owned(),
+            slot: CLASS_NSARRAY
+        }
+    );
+    assert_eq!(found[1].receiver, Receiver::Unknown);
+}
+
+#[test]
+fn return_type_facts_apply_only_under_the_objc_source_layer() {
+    // The frozen message-annotated profile keeps the original rules: the
+    // class factory's result is not a receiver class there.
+    let ir = || {
+        line(vec![
+            write("x0", load(absolute(CLASS_NSWORKSPACE))),
+            write("x1", load(absolute(SEL_SHARED_WORKSPACE))),
+            call(SEND, CallConvention::Aapcs64),
+            write("x1", load(absolute(SEL_FRONTMOST_APP))),
+            call(SEND, CallConvention::Aapcs64),
+            Effect::Return { stack_pop_bytes: 0 },
+        ])
+    };
+    let frozen = profile::with_objc_messages(profile::with_call_site_evidence(profile::native()));
+    let legacy = text(&emit(ir(), "aarch64", &ReturnTypes, frozen));
+    assert!(
+        legacy.contains("/* objc: [? frontmostApplication] receiver class unknown */"),
+        "{legacy}"
+    );
+    let extended = sends_with(ir(), "aarch64");
+    assert_eq!(
+        extended[1].receiver,
+        Receiver::MessageInstance {
+            class: "NSWorkspace".to_owned(),
+            selector: "sharedWorkspace".to_owned(),
+            class_method: true,
+            receiver_class: "NSWorkspace".to_owned()
+        }
+    );
+}
