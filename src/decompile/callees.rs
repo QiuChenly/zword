@@ -3571,16 +3571,23 @@ impl CalleeNames {
         name
     }
 
-    /// The function or slot entry a naming query (`swift_name`,
-    /// `swift_record_name`) answers for: a table entry with its own raw
-    /// symbol whose printed name (or C identifier form) is `shown`.
+    /// The raw symbol spelling of the function or slot entry at `which`: a
+    /// table entry whose own source defines the name, or one bound to an
+    /// import stub or import slot (the Swift source layer reads the raw
+    /// mangling of a call target bound through `__stubs` or a lazy slot).
+    /// Empty raw symbols have no spelling to answer.
     fn swift_raw_name(&self, which: calls::TableName) -> Option<String> {
         let entry = match which {
             calls::TableName::Function(address) => self.functions.get(&address)?,
             calls::TableName::Slot(slot) => self.slots.get(&slot)?,
             calls::TableName::Data(_) | calls::TableName::DataSlot(_) => return None,
         };
-        (entry.source.defines() && !entry.raw().is_empty()).then(|| entry.raw().to_owned())
+        let represents_symbol = entry.source.defines()
+            || matches!(
+                entry.source,
+                NameSource::ImportStub | NameSource::ImportSlot
+            );
+        (represents_symbol && !entry.raw().is_empty()).then(|| entry.raw().to_owned())
     }
 
     fn swift_table_entry(&self, which: calls::TableName, shown: &str) -> Option<&Entry> {
@@ -7825,5 +7832,85 @@ fn auth_stub_keeps_archived_name_and_rejects_conflicting_slot_binding() {
     assert_eq!(
         authenticated_stub_contract("_objc_release", slot, &named),
         Some(("_objc_release".to_owned(), None))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn swift_raw_name_answers_import_stubs_and_slots_as_well_as_definitions() {
+    // Synthetic Mach-O table entries only: the raw mangling is what the
+    // Swift source layer decodes for call targets, including targets bound
+    // through a stub or a lazy slot; inferred, thunk and empty spellings
+    // still answer nothing.
+    let defined = "_$s10FixtureKit6WidgetC4openyyF";
+    let stubbed = "_$s10FixtureKit6WidgetC6globalyyF";
+    let slotted = "_$s10FixtureKit6WidgetC5closeyyF";
+    let inferred = "_$s10FixtureKit6WidgetC5inferyyF";
+    let mut names = CalleeNames {
+        format: "macho".to_owned(),
+        architecture: "aarch64".to_owned(),
+        ..CalleeNames::default()
+    };
+    let entry = |raw: &str, source| {
+        Entry::new(
+            &display_name(raw, "macho"),
+            raw,
+            Some("/usr/lib/swift/libswiftCore.dylib".into()),
+            source,
+        )
+    };
+    names
+        .functions
+        .insert(0x1000, entry(defined, NameSource::Symbol));
+    names
+        .functions
+        .insert(0x1004, entry(stubbed, NameSource::ImportStub));
+    names
+        .functions
+        .insert(0x1008, entry("", NameSource::ImportStub));
+    names
+        .slots
+        .insert(0x2000, entry(slotted, NameSource::ImportSlot));
+    names
+        .functions
+        .insert(0x100c, entry(inferred, NameSource::VtableSlot));
+    names
+        .functions
+        .insert(0x1010, entry(inferred, NameSource::JumpThunk));
+    assert_eq!(
+        names
+            .swift_raw_name(calls::TableName::Function(0x1000))
+            .as_deref(),
+        Some(defined)
+    );
+    assert_eq!(
+        names
+            .swift_raw_name(calls::TableName::Function(0x1004))
+            .as_deref(),
+        Some(stubbed)
+    );
+    assert_eq!(
+        names.swift_raw_name(calls::TableName::Function(0x1008)),
+        None
+    );
+    assert_eq!(
+        names
+            .swift_raw_name(calls::TableName::Slot(0x2000))
+            .as_deref(),
+        Some(slotted)
+    );
+    assert_eq!(names.swift_raw_name(calls::TableName::Slot(0x2004)), None);
+    assert_eq!(
+        names.swift_raw_name(calls::TableName::Function(0x100c)),
+        None
+    );
+    assert_eq!(
+        names.swift_raw_name(calls::TableName::Function(0x1010)),
+        None
+    );
+    assert_eq!(names.swift_raw_name(calls::TableName::Data(0x2000)), None);
+    assert_eq!(
+        names.swift_raw_name(calls::TableName::DataSlot(0x2000)),
+        None
     );
 }

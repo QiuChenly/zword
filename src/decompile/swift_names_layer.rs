@@ -633,6 +633,22 @@ mod tests {
         let raw = profile::native();
         assert!(!raw.renders_objc_source());
     }
+
+    #[test]
+    fn raw_swift_names_forward_for_import_slots() {
+        // A slot the tables bind to a Swift mangled symbol keeps its raw
+        // spelling through the source layer's wrapper: the source layer
+        // decodes it for call targets bound through the slot.
+        let raw = "_$s10FixtureApp0B8DelegateC9showPanelyyF";
+        let table = CalleeNames::of_table_names(&[], &[(0x3000, raw)], &[]);
+        let source = profile::with_objc_source(profile::native());
+        let names = SwiftNames::for_profile(source, &table).unwrap();
+        assert_eq!(
+            names.swift_raw_name(TableName::Slot(0x3000)).as_deref(),
+            Some(raw)
+        );
+        assert_eq!(names.swift_raw_name(TableName::Slot(0x3004)), None);
+    }
 }
 
 #[cfg(test)]
