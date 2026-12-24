@@ -2824,11 +2824,14 @@ fn without_objc_messages(base: &'static SemanticProfile) -> &'static SemanticPro
 }
 
 /// The Objective-C source-rendering twin of a native profile; any other
-/// profile as it is.
+/// profile as it is. Only tests build a profile explicitly around the
+/// layer: `current()` and `for_graph` select it by format and architecture.
+#[cfg(test)]
 pub(crate) fn with_objc_source(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, OBJC_SOURCE_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_objc_source(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, OBJC_SOURCE_PROFILE_OFFSET)
 }

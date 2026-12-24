@@ -131,7 +131,6 @@ fn fixture_entry() -> Entry {
     Entry {
         symbol,
         raw: String::new(),
-        stdlib: false,
         objc_thunk: false,
         params_known: false,
     }
@@ -1391,9 +1390,82 @@ impl CalleeSource for SelectorGlobals {
         match address {
             0x100050000 => Some("addSubview:".to_owned()),
             0x100050010 => Some("setAction:".to_owned()),
+            0x100050020 => Some("openSettings".to_owned()),
+            0x100050030 => Some("doThing:with:".to_owned()),
             _ => None,
         }
     }
+}
+
+#[test]
+fn selector_global_spelling_follows_selector_shape() {
+    let entry = fixture_entry();
+    let globals = SelectorGlobals;
+    let facts = facts_with(&entry, &globals);
+    // One rule for a selector-ref global: a no-argument selector (no
+    // colon) is `#selector(name)`; a selector with arguments keeps the
+    // `Selector("name:...")` string spelling.
+    assert_eq!(
+        rewrite_expression("g_100050020", &facts),
+        "#selector(openSettings)"
+    );
+    assert_eq!(
+        rewrite_expression("g_100050010", &facts),
+        "Selector(\"setAction:\")"
+    );
+    assert_eq!(
+        rewrite_expression("g_100050030", &facts),
+        "Selector(\"doThing:with:\")"
+    );
+}
+
+#[test]
+fn selector_binding_used_before_its_declaration_is_dead() {
+    let mut function = hir(ENTRY, 5);
+    let calls = CallTable::default();
+    let o = |instruction: u32| instruction + 1;
+    let globals = SelectorGlobals;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod(struct s_1000_2 *rdi) {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        // The only mention of `v12` precedes its selector binding: a
+        // mention before the declaration is not a use of this binding.
+        source_line("    v11 = v12;", &[("v12", TokenKind::Local, o(1))]),
+        source_line(
+            "    uint64_t v12 = g_100050010;",
+            &[("g_100050010", TokenKind::Global, o(2))],
+        ),
+        source_line("    return 0;", &[("return", TokenKind::Keyword, o(3))]),
+        source_line("}", &[("}", TokenKind::Punct, o(4))]),
+    ];
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &globals, &mut out));
+    let rendered = out.text();
+    assert!(
+        !texts_contain(&out, "Selector(\"setAction:\")"),
+        "dead selector binding kept:\n{rendered}"
+    );
+    let mut cited = vec![false; 5];
+    for token in out.lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in function.origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for instruction in 0..5 {
+        assert!(
+            cited[instruction],
+            "instruction {instruction} uncited:\n{rendered}"
+        );
+    }
+}
+
+/// Whether any surviving line of `out` contains `needle`.
+fn texts_contain(out: &Decompilation, needle: &str) -> bool {
+    out.lines.iter().any(|line| line.text.contains(needle))
 }
 
 #[test]
@@ -1564,6 +1636,336 @@ fn mangled_name_instantiation_spells_the_metatype() {
     assert_eq!(
         rewrite_expression("FixtureApp(&_sBogusMd, UInt64(0x1000))", &facts),
         "Swift.instantiateConcreteTypeFromMangledName(&_sBogusMd, UInt64(0x1000))"
+    );
+    // The emitted C prints the metadata address as a C cast
+    // (`(uint64_t)0x... /* symbol */`): the tail still drops for a mangled
+    // metadata record and for a plain named type path.
+    assert_eq!(
+        rewrite_expression(
+            "FixtureApp(&_sShySSGMd, (uint64_t)0x100046220 /* _sShySSGMR */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(Set<String>.self)"
+    );
+    // A symbol comment spelling the type with `.self` is stripped before
+    // the address is read.
+    assert_eq!(
+        rewrite_expression(
+            "FixtureApp(&_sShySSGMd, (uint64_t)0x100046220 /* Set<String>.self */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(Set<String>.self)"
+    );
+    // A symbol comment with a comma inside a generic type does not split
+    // the metadata address argument.
+    assert_eq!(
+        rewrite_expression(
+            "FixtureApp(&_sSDySSSiGMd, (uint64_t)0x100046228 /* Dictionary<String, Int>.self */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(Dictionary<String, Int>.self)"
+    );
+    // A plain named path without `.self` (`&KeyedEncodingContainer`) is a
+    // metatype too; the metadata address tail drops.
+    assert_eq!(
+        rewrite_expression(
+            "FixtureApp(&KeyedEncodingContainer, (uint64_t)0x100046248 /* KeyedEncodingContainer */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(KeyedEncodingContainer.self)"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "__swift_instantiateConcreteTypeFromMangledNameV2(&NSView, (uint64_t)0x100047390 /* NSView */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(NSView.self)"
+    );
+    // A module name (`&Dispatch`) keeps the printed arguments; the C
+    // address cast is spelled as Swift `UInt64(...)`.
+    assert_eq!(
+        rewrite_expression(
+            "FixtureApp(&Dispatch, (uint64_t)0x100046cc0 /* Dispatch */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(&Dispatch, UInt64(0x100046cc0) /* Dispatch */)"
+    );
+}
+
+#[test]
+fn arm64_hex_offset_literals_are_not_register_names() {
+    let entry = fixture_entry();
+    let mut facts = facts(&entry);
+    // The arm64 self register is `x20`; parameter registers are `x0`..`x7`.
+    // A hex offset literal must keep its digits (`0x20` is not `0` + self).
+    facts.self_register = "x20";
+    facts
+        .param_names
+        .insert("x20".to_owned(), "self".to_owned());
+    facts.param_names.insert("x0".to_owned(), "arg0".to_owned());
+    facts.param_names.insert("x1".to_owned(), "to".to_owned());
+    assert_eq!(
+        rewrite_names_and_fields("*(uint64_t*)(v17 + 0x20)", &facts),
+        "*(uint64_t*)(v17 + 0x20)"
+    );
+    // The parameter registers `x0` and `x1` are not rewritten inside the
+    // hex literals `0x0` and `0x1` either.
+    assert_eq!(rewrite_names_and_fields("0x0", &facts), "0x0");
+    assert_eq!(rewrite_names_and_fields("0x1", &facts), "0x1");
+    assert_eq!(
+        rewrite_expression("*(uint64_t*)(v17 + 0x20)", &facts),
+        "(v17 + 0x20).pointee"
+    );
+    assert_eq!(
+        rewrite_expression("(self + 0x20).pointee", &facts),
+        "(self + 0x20).pointee"
+    );
+    // A bare register token still maps to its Swift name.
+    assert_eq!(rewrite_names_and_fields("self + x20", &facts), "self + self");
+    // The exact residual `self + 0self` zero offset is just `self`.
+    assert_eq!(rewrite_expression("self + 0self", &facts), "self");
+}
+
+/// A `SendFact` for a synthetic message send (the per-call receiver class
+/// facts the renderer receives from the Objective-C source layer).
+fn send_fact(
+    selector: &str,
+    class: Option<&str>,
+    class_method: bool,
+) -> crate::decompile::objc_messages::SendFact {
+    crate::decompile::objc_messages::SendFact {
+        instruction: 0,
+        class: class.map(str::to_owned),
+        class_method,
+        selector: selector.to_owned(),
+        super_send: false,
+    }
+}
+
+/// Rewrite lines through the whole `rewrite_all` pass (line fact matching,
+/// declaration/expression passes and the alloc/init fold) and return their
+/// trimmed texts.
+fn rewrite_lines(lines: Vec<SourceLine>, facts: &Facts<'_>, instructions: u32) -> Vec<String> {
+    let mut origins = OriginTable::new();
+    for instruction in 0..instructions {
+        origins.single(instruction);
+    }
+    let out = rewrite_all(&lines, 0, facts, &mut origins, instructions).expect("rewritten");
+    out.iter().map(|line| line.text.trim().to_owned()).collect()
+}
+
+#[test]
+fn arm64_selector_stub_identifier_reconstructs_selectors() {
+    // The arm64 `objc_msgSend$<selector>` stub is printed as an identifier:
+    // colons become underscores and the printer drops the trailing
+    // underscore; a table name may keep it. Internal underscores are the
+    // colon segments and the trailing underscore, when present, is the
+    // selector's last colon.
+    for stub in [
+        "initWithTitle_action_keyEquivalent_",
+        "initWithTitle_action_keyEquivalent",
+    ] {
+        let candidates = stub_selector_candidates(stub);
+        assert_eq!(
+            candidates.first().map(String::as_str),
+            Some("initWithTitle:action:keyEquivalent:"),
+            "{stub}: {candidates:?}"
+        );
+        assert_eq!(
+            crate::decompile::swift_expr::swift_labels(&candidates[0]),
+            vec!["title", "action", "keyEquivalent"],
+            "{stub}"
+        );
+    }
+    assert_eq!(stub_selector_candidates("setRowSpacing_"), vec!["setRowSpacing:"]);
+    assert_eq!(stub_selector_candidates("setAction_"), vec!["setAction:"]);
+    // A setter whose trailing underscore the printer dropped keeps its
+    // colon: a zero-argument selector without "set<Upper>" stays bare.
+    assert_eq!(
+        stub_selector_candidates("setRowSpacing").first().map(String::as_str),
+        Some("setRowSpacing:")
+    );
+    assert_eq!(
+        stub_selector_candidates("locationInWindow").first().map(String::as_str),
+        Some("locationInWindow")
+    );
+    assert_eq!(stub_selector_candidates(""), Vec::<String>::new());
+    assert_eq!(stub_selector_candidates("_"), Vec::<String>::new());
+    // A recovered selector matches the stub identifier in either spelling.
+    assert!(stub_names_selector("setRowSpacing", "setRowSpacing:"));
+    assert!(stub_names_selector("setRowSpacing_", "setRowSpacing:"));
+    assert!(stub_names_selector("initWithTitle_action_keyEquivalent", "initWithTitle:action:keyEquivalent:"));
+    assert!(stub_names_selector("locationInWindow", "locationInWindow"));
+    assert!(!stub_names_selector("setRowSpacing", "setTitle:"));
+    // The line matcher offers the reconstructed selector, so the recovered
+    // send fact attaches whether the printer kept the trailing underscore or
+    // dropped it.
+    for stub in [
+        "objc_msgSend_initWithTitle_action_keyEquivalent_",
+        "objc_msgSend_initWithTitle_action_keyEquivalent",
+    ] {
+        let printed = printed_message_selectors(&format!("{stub}(v1, v2, v3, v4)"));
+        assert_eq!(
+            printed.first().and_then(|candidates| candidates.first()).map(String::as_str),
+            Some("initWithTitle:action:keyEquivalent:"),
+            "{stub}: {printed:?}"
+        );
+        assert!(stub_selector_matches(
+            "initWithTitle:action:keyEquivalent:",
+            &printed[0][0]
+        ));
+    }
+}
+
+#[test]
+fn arm64_selector_stub_initializer_keeps_arguments_and_receiver_class() {
+    // `NSMenuItem(title:action:keyEquivalent:)` on arm64: the stub name is
+    // the selector with its colons as underscores (with or without the
+    // trailing underscore the printer drops). The per-call class fact
+    // (`send_facts`) names the receiver class, the printed arguments after
+    // the receiver stay labelled, and the alloc/init pair folds to the
+    // Swift initializer call.
+    for stub in [
+        "objc_msgSend_initWithTitle_action_keyEquivalent_",
+        "objc_msgSend_initWithTitle_action_keyEquivalent",
+    ] {
+        let entry = fixture_entry();
+        let mut facts = facts(&entry);
+        facts.send_facts = vec![send_fact(
+            "initWithTitle:action:keyEquivalent:",
+            Some("NSMenuItem"),
+            false,
+        )];
+        let o = |instruction: u32| instruction + 1;
+        let lines = vec![
+            source_line(
+                "uint64_t AppDelegate_demoMethod() {",
+                &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+            ),
+            source_line(
+                "    uint64_t v1 = objc_allocWithZone(g_100000010 /* NSMenuItem */);",
+                &[("objc_allocWithZone", TokenKind::Function, o(1))],
+            ),
+            source_line(
+                &format!("    uint64_t v6 = {stub}(v1, v2, v3, v4);"),
+                &[(stub, TokenKind::Function, o(2))],
+            ),
+            source_line("    return v6;", &[("return", TokenKind::Keyword, o(3))]),
+            source_line("}", &[("}", TokenKind::Punct, o(4))]),
+        ];
+        let texts = rewrite_lines(lines, &facts, 5);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "let v6 = NSMenuItem(title: v2, action: v3, keyEquivalent: v4)"),
+            "{stub}: {texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text.contains("v1.init")), "{stub}: {texts:?}");
+    }
+}
+
+#[test]
+fn arm64_selector_stub_notes_strip_and_arm64_arguments_stay() {
+    // The emitter's notes around the receiver and arguments are comments,
+    // not arguments: the arm64 register arguments after the receiver are the
+    // initializer's arguments, and `self` is the self register `x20`.
+    let entry = fixture_entry();
+    let mut facts = facts(&entry);
+    facts.self_register = "x20";
+    facts.send_facts = vec![send_fact(
+        "initWithTitle:action:keyEquivalent:",
+        Some("NSMenuItem"),
+        false,
+    )];
+    assert_eq!(
+        render_send(
+            "objc_msgSend_initWithTitle_action_keyEquivalent_",
+            "x20 /* inferred receiver */, x23, x20, x24",
+            &facts
+        )
+        .as_deref(),
+        Some("self.init(title: x23, action: x20, keyEquivalent: x24)")
+    );
+    // The receiver-only call (no arguments printed) keeps the placeholders
+    // for the selector's colons instead of dropping them.
+    assert_eq!(
+        render_send(
+            "objc_msgSend_initWithTitle_action_keyEquivalent",
+            "x20 /* inferred receiver */",
+            &facts
+        )
+        .as_deref(),
+        Some(
+            "self.init(title: /* arguments not recovered */, action: /* arguments not recovered */, keyEquivalent: /* arguments not recovered */)"
+        )
+    );
+}
+
+#[test]
+fn arm64_selector_stub_setter_arguments_and_sdk_mapping() {
+    let entry = fixture_entry();
+    let plain_facts = facts(&entry);
+    // Without a receiver class the selector's own colons give the bridging
+    // member call with the printed argument (both stub spellings).
+    let rewrite = |text: &str, facts: &Facts<'_>| -> String {
+        let line = source_line(text, &[]);
+        let trimmed = text.trim();
+        match rewrite_line_text(&line, trimmed, "", facts) {
+            LineOutcome::Drop => "<dropped>".to_owned(),
+            LineOutcome::Keep(text) => text,
+        }
+    };
+    assert_eq!(
+        rewrite("uint64_t v7 = objc_msgSend_setRowSpacing_(v2, d0);", &plain_facts),
+        "let v7 = v2.setRowSpacing(d0)"
+    );
+    assert_eq!(
+        rewrite("uint64_t v7 = objc_msgSend_setRowSpacing(v2, d0);", &plain_facts),
+        "let v7 = v2.setRowSpacing(d0)"
+    );
+    // With the receiver class from the send facts, the SDK table's setter
+    // property is applied (`setRowSpacing:` is `rowSpacing`).
+    let mut grid_facts = self::facts(&entry);
+    grid_facts.send_facts = vec![send_fact("setRowSpacing:", Some("NSGridView"), false)];
+    assert_eq!(
+        rewrite("objc_msgSend_setRowSpacing_(v2, d0);", &grid_facts),
+        "v2.rowSpacing = d0"
+    );
+    // The SDK method row keeps its label and argument (`addItem:` on NSMenu).
+    let mut menu_facts = self::facts(&entry);
+    menu_facts.send_facts = vec![send_fact("addItem:", Some("NSMenu"), false)];
+    assert_eq!(
+        rewrite("objc_msgSend_addItem_(v2, v3);", &menu_facts),
+        "v2.add(item: v3)"
+    );
+    // A zero-argument selector stays a member access (`locationInWindow` on
+    // NSEvent), not a call with an invented colon.
+    let mut event_facts = self::facts(&entry);
+    event_facts.send_facts = vec![send_fact("locationInWindow", Some("NSEvent"), false)];
+    assert_eq!(
+        rewrite("objc_msgSend_locationInWindow(v1);", &event_facts),
+        "v1.locationInWindow"
+    );
+}
+
+#[test]
+fn arm64_selector_stub_unknown_selector_stays_readable() {
+    let entry = fixture_entry();
+    let unknown = facts_unknown(&entry);
+    // An unknown selector with arguments keeps every argument in the
+    // bridging call; an unknown zero-argument selector is a member access.
+    assert_eq!(
+        rewrite_messages("x = objc_msgSend_unknownThing(v1, v2);", &unknown),
+        "x = v1.unknown(thing: v2);"
+    );
+    assert_eq!(
+        rewrite_messages("x = objc_msgSend_locationInWindow(v1);", &unknown),
+        "x = v1.locationInWindow;"
+    );
+    // A stub name with nothing after the prefix stays as printed.
+    assert_eq!(
+        rewrite_messages("x = objc_msgSend_(v1);", &unknown),
+        "x = objc_msgSend_(v1);"
     );
 }
 

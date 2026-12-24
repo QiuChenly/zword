@@ -34,7 +34,10 @@ fn check(format: &str, words: &[u32], former: &str, current: &str) {
     let new = run(format, words, profile::current());
     let prior = run(format, words, profile::before_ssa_provenance());
     assert_eq!(old.profile.id ^ prior.profile.id, 1 << 117);
-    assert_eq!(prior.profile.id ^ new.profile.id, 1 << 105);
+    // The Objective-C source layer (bit 89) applies to Mach-O AArch64 graphs,
+    // so `current()` carries it on those graphs and not on ELF.
+    let source = if format == "macho" { 1 << 89 } else { 0 };
+    assert_eq!(prior.profile.id ^ new.profile.id, (1 << 105) | source);
     assert_eq!(prior.decompilation.text(), new.decompilation.text());
     assert_eq!(old.profile.id & (1 << 117), 0);
     assert_eq!(profile::profile(old.profile.id), Some(old.profile));

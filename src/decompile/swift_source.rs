@@ -42,7 +42,17 @@
 //! * `__result_rdx()`-style placeholders become `result_rdx`, flag
 //!   predicates keep their operands (`overflow_add64(a, b)`), and hidden
 //!   Swift small-string immediates decode to string literals when their
-//!   bytes are printable text.
+//!   bytes are printable text;
+//! * a printed mangled Swift entity used as a value (an enum case's
+//!   constructor witness `_s<module>...FWC`, an application global
+//!   `_s<module>..._Wz`) is spelled by the runtime table and name layer
+//!   (`DispatchQoS.QoSClass.userInitiated`, `Foo.shared`); an unreadable
+//!   mangling stays as printed;
+//! * a bare statement that is only a pure expression with no effect
+//!   (`X.self`, `Type.member` such as an enum case or a class constant:
+//!   `DispatchWorkItemFlags.self`, `DispatchQoS.unspecified`) is removed,
+//!   and a self-assignment (`x = x`, `var_50.field_0 = var_50.field_0`)
+//!   writes nothing.
 //!
 //! Provenance: every rewritten line's tokens cite the union of the origins
 //! of the C line's tokens (the whole line was rewritten from that line; a
@@ -172,9 +182,6 @@ struct Entry {
     symbol: SwiftSymbol,
     /// The raw symbol spelling when the tables hand it over (`_$s...`).
     raw: String,
-    /// A standard-library generic specialization entry: Swift source, but
-    /// no application class (no `self` fields).
-    stdlib: bool,
     /// An `@objc` thunk: enters in the Objective-C ABI (`self` in `rdi` /
     /// `x0`, `_cmd` in `rsi` / `x1`), not the Swift register convention.
     objc_thunk: bool,
@@ -236,7 +243,6 @@ impl Entry {
         application_module(&symbol).then_some(Self {
             symbol,
             raw: raw.to_owned(),
-            stdlib: false,
             objc_thunk: raw.ends_with("FTo") || raw.ends_with("FToTm"),
             params_known,
         })
@@ -259,7 +265,6 @@ impl Entry {
         let path = member.clone();
         Some(Self {
             raw: raw.to_owned(),
-            stdlib: true,
             objc_thunk: false,
             params_known: false,
             symbol: SwiftSymbol {
@@ -469,7 +474,6 @@ fn readable_entry(shown: &str) -> Option<Entry> {
     let context = vec![owner.to_owned()];
     Some(Entry {
         raw: String::new(),
-        stdlib: false,
         objc_thunk: false,
         params_known: false,
         symbol: SwiftSymbol {
@@ -640,6 +644,47 @@ impl Facts<'_> {
             .iter()
             .all(|class| class.as_deref() == Some(first))
             .then_some(first)
+    }
+
+    /// The receiver class the per-call send facts state for `selector`: the
+    /// one class when every send fact of that selector names the same known
+    /// class. Used when the line-level facts were not assigned (a rewritten
+    /// expression rendered on its own, or a line whose printed calls the
+    /// matcher did not attach); a selector with mixed or unknown classes
+    /// gives `None` rather than a guess.
+    fn send_fact_class(&self, selector: &str) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for fact in &self.send_facts {
+            if fact.selector != selector {
+                continue;
+            }
+            let class = fact.class.as_deref()?;
+            if let Some(existing) = found
+                && existing != class
+            {
+                return None;
+            }
+            found = Some(class);
+        }
+        found
+    }
+
+    /// Whether the per-call send facts state `selector` goes to a class
+    /// object (a class method), when every send fact of the selector agrees.
+    fn send_fact_class_method(&self, selector: &str) -> Option<bool> {
+        let mut found: Option<bool> = None;
+        for fact in &self.send_facts {
+            if fact.selector != selector {
+                continue;
+            }
+            if let Some(existing) = found
+                && existing != fact.class_method
+            {
+                return None;
+            }
+            found = Some(fact.class_method);
+        }
+        found
     }
 }
 
@@ -1264,24 +1309,35 @@ fn rewrite_all(
         if index > header_index && line.text.contains("objc_msgSend") {
             // Fill the line's send facts from the function's sends in print
             // order: each printed `objc_msgSend(recv, "sel", ...)` of the
-            // line takes the next unused fact with that selector.
+            // line takes the next unused fact with that selector. A stub
+            // call offers every selector its identifier can spell, so the
+            // recovered selector matches whether the printer kept or dropped
+            // the trailing underscore.
             let mut sends = facts.line_sends.borrow_mut();
             sends.clear();
-            for (_, selector) in printed_message_selectors(&line.text) {
-                let at = if selector.is_empty() {
-                    facts.send_facts.iter().enumerate().position(|(i, _)| !used_facts[i])
-                } else {
+            for candidates in printed_message_selectors(&line.text) {
+                let at = if candidates.is_empty() {
                     facts
                         .send_facts
                         .iter()
                         .enumerate()
-                        .position(|(i, fact)| !used_facts[i] && fact.selector == selector)
-                        .or_else(|| {
+                        .position(|(i, _)| !used_facts[i])
+                } else {
+                    candidates
+                        .iter()
+                        .find_map(|selector| {
                             facts
                                 .send_facts
                                 .iter()
                                 .enumerate()
-                                .position(|(i, fact)| !used_facts[i] && stub_selector_matches(&fact.selector, &selector))
+                                .position(|(i, fact)| !used_facts[i] && fact.selector == *selector)
+                        })
+                        .or_else(|| {
+                            candidates.iter().find_map(|selector| {
+                                facts.send_facts.iter().enumerate().position(|(i, fact)| {
+                                    !used_facts[i] && stub_selector_matches(&fact.selector, selector)
+                                })
+                            })
                         })
                 };
                 if let Some(at) = at {
@@ -1321,11 +1377,12 @@ fn rewrite_all(
 }
 
 /// Drop `let <name> = #selector(...)` / `let <name> = Selector("...")`
-/// lines whose `<name>` no other surviving line mentions: the selector-ref
-/// load into a dead local is not a Swift statement. The dropped line's
-/// origins move onto the next surviving line (or the nearest earlier one
-/// at the end of the table), so every instruction the C line cited stays
-/// cited.
+/// lines whose `<name>` no later surviving line mentions: the selector-ref
+/// load into a dead local is not a Swift statement. Only lines after the
+/// binding count as uses (a name mentioned before its declaration belongs
+/// to another binding/scope). The dropped line's origins move onto the
+/// next surviving line (or the nearest earlier one at the end of the
+/// table), so every instruction the C line cited stays cited.
 fn drop_dead_selector_bindings(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
     // Index → binding name, for the selector-binding lines.
     let mut bindings: BTreeMap<usize, String> = BTreeMap::new();
@@ -1338,7 +1395,7 @@ fn drop_dead_selector_bindings(lines: &mut Vec<SourceLine>, origins: &mut Origin
         inline_selector_slots(lines, origins);
         return;
     }
-    // Each binding is live when another surviving line (not a dropped
+    // Each binding is live when a later surviving line (not a dropped
     // binding) mentions its name as a word; a mention inside another dead
     // binding only keeps that one alive, so the fixed point drops the
     // whole dead chain.
@@ -1349,9 +1406,11 @@ fn drop_dead_selector_bindings(lines: &mut Vec<SourceLine>, origins: &mut Origin
             if dead.contains(&index) || !is_decl_name(name) {
                 continue;
             }
-            let used = lines.iter().enumerate().any(|(other, line)| {
-                other != index && !dead.contains(&other) && contains_word(&line.text, name)
-            });
+            let used = lines
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .any(|(other, line)| !dead.contains(&other) && contains_word(&line.text, name));
             if !used {
                 next_dead.insert(index);
             }
@@ -2041,10 +2100,57 @@ fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Fac
         }
     }
     let rewritten = rewrite_expression(core, facts);
-    if is_implicit_rewritten_statement(&rewritten) || is_bare_swift_arc_statement(&rewritten) {
+    if is_implicit_rewritten_statement(&rewritten)
+        || is_bare_swift_arc_statement(&rewritten)
+        || is_pure_expression_statement(&rewritten)
+        || is_self_assignment(&rewritten)
+    {
         return LineOutcome::Drop;
     }
     LineOutcome::Keep(format!("{indent}{rewritten}"))
+}
+
+/// Whether a rewritten bare statement is a pure expression with no
+/// effect: a metatype reference (`DispatchWorkItemFlags.self`) or a
+/// static member reference whose base is a capitalized type name
+/// (`DispatchQoS.unspecified`, `CharacterSet.whitespacesAndNewlines`,
+/// `AppItem.self`). Swift warns that such a statement has no effect; the
+/// compiler emitted a static-metadata or enum-case access the generic
+/// emitter printed as a bare call. A lowercase base (`v1.description`, a
+/// function call `foo()` with parentheses) is not matched.
+fn is_pure_expression_statement(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 160 || text.contains(['(', ')', ' ', '+', '=', '&', '|']) {
+        return false;
+    }
+    let Some((base, member)) = text.rsplit_once('.') else {
+        return false;
+    };
+    if member.is_empty()
+        || !member
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !member.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+    {
+        return false;
+    }
+    let Some(base_type) = base.rsplit('.').next() else {
+        return false;
+    };
+    !base_type.is_empty() && base_type.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+/// Whether a rewritten statement is a self-assignment `L = L`: the same
+/// text on both sides of the top-level assignment (`var_50.field_0 =
+/// var_50.field_0`, `(rsp - 0x58).pointee = (rsp - 0x58).pointee`). A
+/// write of a value to itself changes nothing.
+fn is_self_assignment(text: &str) -> bool {
+    let Some((lhs, rhs)) = split_top_level_assign(text) else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    !lhs.is_empty() && lhs == rhs
 }
 
 /// A bare statement whose Swift spelling is still an implicit runtime
@@ -2595,6 +2701,10 @@ fn rewrite_expression(text: &str, facts: &Facts<'_>) -> String {
         return trimmed.to_owned();
     }
     let out = strip_emitter_notes(trimmed);
+    let out = wrap_float_lane_literals(&out);
+    // A residual exact `self + 0self` (a zero offset on the `self` base):
+    // the zero offset adds nothing.
+    let out = out.replace("self + 0self", "self");
     let out = unwrap_retainers(&out);
     // Empty collection singletons (`(uint64_t)&_swiftEmptyArrayStorage`):
     // the runtime table spells their Swift literals `[]`, `Set()`, `[:]`.
@@ -2714,6 +2824,138 @@ fn collapse_string_bridges(text: &str) -> String {
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+/// Whether `literal` is a 64-bit hex integer literal (`0x` + up to 16 hex
+/// digits, no suffix).
+fn is_hex_u64_literal(text: &str) -> bool {
+    let text = text.trim();
+    let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) else {
+        return false;
+    };
+    !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Wrap a raw 64-bit constant in `Double(bitPattern: 0x...)` when the
+/// emitted call marks the argument's floating-point lane (`/*xmm0*/ 0x3ff0...`,
+/// `/*d0*/ 0x3ff0...`): the lane comment is the emitter's evidence that
+/// the bits are a floating-point value, and `swift_expr` then prints the
+/// finite bit pattern as a decimal literal.
+///
+/// A conditional value in a floating-point lane (`cond ? 0x... : 0x...`)
+/// has both branches wrapped for the same reason.
+fn wrap_float_lane_literals(text: &str) -> String {
+    if text.len() > MAX_LINE || !text.contains("/*") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        let Some(close) = rest[start + 2..].find("*/") else {
+            break;
+        };
+        let comment = &rest[start..start + 2 + close + 2];
+        let inner = rest[start + 2..start + 2 + close].trim();
+        let lane = inner == "float" || inner == "double" || is_fp_register(inner);
+        out.push_str(&rest[..start + comment.len()]);
+        rest = &rest[start + comment.len()..];
+        if !lane {
+            continue;
+        }
+        // The lane comment applies to the argument that follows it up to
+        // the next top-level comma or closing parenthesis.
+        let mut depth = 0i32;
+        let mut end = rest.len();
+        for (index, ch) in rest.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    if depth == 0 {
+                        end = index;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => {
+                    end = index;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let operand = &rest[..end];
+        let wrapped = wrap_float_ternary(operand);
+        out.push_str(&wrapped);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `name` is a floating-point register lane the emitter labels an
+/// argument with (`xmm0`..`xmm15`, `d0`..`d31`, `s0`..`s31` — the AArch64
+/// vector lanes).
+fn is_fp_register(name: &str) -> bool {
+    let digits = |rest: &str, max: usize| {
+        !rest.is_empty()
+            && rest.len() <= max
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && rest.parse::<u32>().is_ok_and(|n| n < 32)
+    };
+    if let Some(rest) = name.strip_prefix("xmm") {
+        return digits(rest, 2);
+    }
+    if let Some(rest) = name.strip_prefix('d').or_else(|| name.strip_prefix('s')) {
+        return digits(rest, 2);
+    }
+    false
+}
+
+/// Wrap the hex branches of a conditional floating-point operand: every
+/// top-level `?`/`:` branch that is a bare `0x...` literal becomes
+/// `Double(bitPattern: 0x...)`. A non-conditional operand with a leading
+/// hex literal is wrapped whole. Anything else is returned unchanged.
+fn wrap_float_ternary(operand: &str) -> String {
+    let trimmed = operand.trim();
+    let leading = operand.len() - operand.trim_start().len();
+    let prefix = &operand[..leading];
+    let (trimmed, trailing) = trimmed.split_at(trimmed.trim_end().len());
+    if is_hex_u64_literal(trimmed) {
+        return format!("{prefix}Double(bitPattern: {trimmed}){trailing}");
+    }
+    // Find the top-level `?` and `:` of a conditional.
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut question = None;
+    let mut colon = None;
+    for (index, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'?' if depth == 0 && question.is_none() => question = Some(index),
+            b':' if depth == 0 && question.is_some() && colon.is_none() => colon = Some(index),
+            _ => {}
+        }
+    }
+    let (Some(question), Some(colon)) = (question, colon) else {
+        return operand.to_owned();
+    };
+    let head = &trimmed[..question];
+    let then_branch = trimmed[question + 1..colon].trim();
+    let else_branch = trimmed[colon + 1..].trim();
+    let (Some(then_wrapped), Some(else_wrapped)) = (
+        wrap_float_branch(then_branch),
+        wrap_float_branch(else_branch),
+    ) else {
+        return operand.to_owned();
+    };
+    format!("{prefix}{head}? {then_wrapped} : {else_wrapped}{trailing}")
+}
+
+/// A conditional branch as a floating-point literal when it is a bare
+/// 64-bit hex constant (`0x...`), else `None`.
+fn wrap_float_branch(branch: &str) -> Option<String> {
+    is_hex_u64_literal(branch).then(|| format!("Double(bitPattern: {branch})"))
 }
 
 /// Remove C pointer-type casts `(struct s_1_2 *)` and `(uint64_t *)`: the
@@ -3229,7 +3471,11 @@ fn rewrite_names_and_fields(text: &str, facts: &Facts<'_>) -> String {
     let mut index = 0usize;
     while index < bytes.len() {
         let b = bytes[index];
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+        // A letter after a digit is part of a numeric literal (`0x20`
+        // must not be read as a token starting at `x`); a token cannot
+        // start there.
+        let digit_guard = index == 0 || !bytes[index - 1].is_ascii_digit();
+        if (b.is_ascii_alphabetic() || b == b'_' || b == b'$') && digit_guard {
             let start = index;
             while index < bytes.len()
                 && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
@@ -3309,6 +3555,10 @@ fn rewrite_names_and_fields(text: &str, facts: &Facts<'_>) -> String {
                 if spelled.ends_with(".self") && out.ends_with('&') {
                     out.pop();
                 }
+                out.push_str(&spelled);
+                continue;
+            }
+            if let Some(spelled) = mangled_value_spelling(name) {
                 out.push_str(&spelled);
                 continue;
             }
@@ -3442,10 +3692,10 @@ fn is_instantiate_concrete_type_name(name: &str, facts: &Facts<'_>) -> bool {
 /// * when the first argument names a type's metadata — a printed mangled
 ///   metadata record (`&_sShySSGMd` from `_$sShySSGMd`, the demangling
 ///   cache variable for the type metadata of `Set<String>`) or a named
-///   type path (`&NSView`) — and the remaining arguments are metadata
-///   addresses (the mangled-name reference and the context address), the
-///   call takes the metatype (`Set<String>.self`, `NSView.self`) and those
-///   address arguments are dropped;
+///   type path (`&NSView`, `&KeyedEncodingContainer`) — and the remaining
+///   arguments are metadata addresses (the mangled-name reference and the
+///   context address), the call takes the metatype (`Set<String>.self`,
+///   `NSView.self`) and those address arguments are dropped;
 /// * when the argument is the module name the emitter printed for a
 ///   nominal type (`&Dispatch`, the function's own module), the call is
 ///   left as printed (arguments rewritten by the caller's pass).
@@ -3456,9 +3706,13 @@ fn mangled_name_call_arguments(args: &[String], facts: &Facts<'_>) -> Option<Vec
     let first = args.first()?;
     // The first argument as the local tables spell it: a printed mangled
     // metadata record becomes `<Type>.self` (the `&` of a reference is
-    // dropped with the metatype).
+    // dropped with the metatype; comments are emitter annotations).
     let rewritten_first = rewrite_names_and_fields(first, facts);
-    let rewritten_first = rewritten_first.trim();
+    let cleaned_first = without_comments(&rewritten_first);
+    let rewritten_first = strip_leading_reference(strip_address_cast(cleaned_first.trim()));
+    // The metadata address arguments are printed as C casts of constants
+    // (`(uint64_t)0x... /* ... */`) in the emitted C, and as `UInt64(...)`
+    // once arguments were rewritten; both forms are accepted.
     let tail_is_metadata_address = args[1..].iter().all(|arg| metadata_address_argument(arg));
     let is_metatype = |text: &str| {
         let Some(base) = text.strip_suffix(".self") else {
@@ -3483,12 +3737,26 @@ fn mangled_name_call_arguments(args: &[String], facts: &Facts<'_>) -> Option<Vec
     if tail_is_metadata_address && is_metatype(rewritten_first) {
         return Some(vec![rewritten_first.to_owned()]);
     }
-    // A named type path (`&NSView`) the local tables do not spell: its
-    // metatype. The module name the emitter prints for a nominal type
-    // (`&Dispatch`, the function's own module) is not a type and keeps the
-    // printed call.
-    let trimmed = strip_emitter_notes(first);
-    let trimmed = trimmed.trim().trim_start_matches('&').trim_start();
+    if !tail_is_metadata_address {
+        return None;
+    }
+    // A named type path (`&NSView`, `&KeyedEncodingContainer`) the local
+    // tables do not spell: its metatype. The module name the emitter
+    // prints for a nominal type (`&Dispatch`, the function's own module)
+    // is not a type and keeps the printed call.
+    let trimmed = type_path_argument(first, facts)
+        .or_else(|| type_path_argument(rewritten_first, facts))?;
+    Some(vec![format!("{trimmed}.self")])
+}
+
+/// The named type path of a reference argument (`&NSView`,
+/// `&KeyedEncodingContainer`), with emitter comments and an address cast
+/// removed, or `None` when it is not an uppercase-only type identifier
+/// (a module name is not a type).
+fn type_path_argument(arg: &str, facts: &Facts<'_>) -> Option<String> {
+    let cleaned = without_comments(&strip_emitter_notes(arg));
+    let unwrapped = strip_address_cast(cleaned.trim());
+    let trimmed = strip_leading_reference(unwrapped.trim());
     if trimmed.is_empty()
         || trimmed.len() > 160
         || !trimmed.starts_with(|c: char| c.is_ascii_uppercase())
@@ -3498,26 +3766,67 @@ fn mangled_name_call_arguments(args: &[String], facts: &Facts<'_>) -> Option<Vec
     {
         return None;
     }
-    if !tail_is_metadata_address {
-        return None;
+    Some(trimmed.to_owned())
+}
+
+/// `text` without a leading reference `&` (`&NSView` → `NSView`).
+fn strip_leading_reference(text: &str) -> &str {
+    match text.strip_prefix('&') {
+        Some(rest) => rest.trim_start(),
+        None => text,
     }
-    Some(vec![format!("{trimmed}.self")])
+}
+
+/// `text` with an address cast removed: the C emitter's `(uint64_t)x`
+/// (also `(uintptr_t)`, `(unsigned long)`, `(unsigned long long)`) or the
+/// Swift spelling `UInt64(x)`. Casts stack only in malformed input; the
+/// loop is bounded and the text stays as trimmed when no complete cast
+/// covers the prefix.
+fn strip_address_cast(text: &str) -> &str {
+    let mut text = text.trim();
+    for _ in 0..4 {
+        let before = text;
+        if let Some(rest) = text.strip_prefix("UInt64(")
+            && matching_close(rest) == Some(rest.len())
+        {
+            text = rest[..rest.len() - 1].trim();
+        } else if let Some(rest) = text.strip_prefix('(')
+            && let Some((cast, after)) = rest.split_once(')')
+            && is_address_cast_type(cast)
+        {
+            text = after.trim();
+        }
+        if text == before {
+            break;
+        }
+    }
+    text
+}
+
+/// Whether `cast` names an unsigned integer cast of an address constant.
+fn is_address_cast_type(cast: &str) -> bool {
+    let words: Vec<&str> = cast.split_whitespace().collect();
+    matches!(
+        words.as_slice(),
+        ["uint64_t"]
+            | ["uintptr_t"]
+            | ["unsigned", "long"]
+            | ["unsigned", "long", "long"]
+            | ["uint64"]
+            | ["u64"]
+    )
 }
 
 /// Whether `arg` is a metadata address argument of a mangled-name
 /// instantiation: a constant (`0x...`), its unsigned cast
-/// (`UInt64(0x...)`), or a synthetic global (`g_<hex>`), optionally with
-/// the emitter's symbol comment (`/* _s...MR */`).
+/// (`(uint64_t)0x...` as the emitter prints it, `UInt64(0x...)` in Swift
+/// form), or a synthetic global (`g_<hex>`), optionally with the
+/// emitter's symbol comment (`/* _s...MR */`, `/* Set<String>.self */`).
 fn metadata_address_argument(arg: &str) -> bool {
     let text = strip_emitter_notes(arg);
     let text = without_comments(&text);
-    let trimmed = text.trim();
-    let inner = trimmed
-        .strip_prefix("UInt64(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    let inner = inner.trim_start_matches('&').trim_start();
+    let inner = strip_address_cast(text.trim());
+    let inner = strip_leading_reference(inner);
     if let Some(hex) = inner.strip_prefix("0x").or_else(|| inner.strip_prefix("0X")) {
         return !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
@@ -4478,6 +4787,11 @@ fn resolve_global(name: &str, facts: &Facts<'_>, depth: u8) -> Option<String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
             && !selector.starts_with(|c: char| c.is_ascii_digit());
         if clean {
+            // One spelling rule for a selector reference global: a
+            // no-argument selector (`run`, no colon) is `#selector(run)`;
+            // a selector with arguments carries colons the `#selector`
+            // syntax cannot spell (`setAction:`, `orderFrontStandardAboutPanel:`),
+            // so it keeps the `Selector("...")` spelling.
             if selector.contains(':') {
                 return Some(format!("Selector(\"{selector}\")"));
             }
@@ -4658,6 +4972,90 @@ fn swift_path(symbol: &SwiftSymbol) -> String {
     } else {
         format!("{}.{}", symbol.context.join("."), symbol.name)
     }
+}
+
+/// The Swift spelling of a printed mangled entity the emitter used as a
+/// value (a call argument or a stored pointer), or `None`. The printed
+/// name may have lost the `$` of `_$s` through the C identifier rules
+/// (`_s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC`); the `_$s`
+/// spelling is reconstructed before the tables are asked.
+///
+/// * An enum case's constructor witness (`...FWC`) is the static
+///   constructor function of that case: its value is the case reference
+///   `DispatchQoS.QoSClass.userInitiated`.
+/// * An application global or static-storage variable (`..._Wz`,
+///   `..._WZ`, `..._WZTv_`) is spelled by the name layer (`Foo.shared`).
+///
+/// Anything the tables do not decode returns `None`, and the printed name
+/// stays visible.
+fn mangled_value_spelling(name: &str) -> Option<String> {
+    if !name.starts_with("_s") || name.len() < 8 || name.len() > 400 {
+        return None;
+    }
+    if !name.as_bytes()[2].is_ascii_alphanumeric() {
+        return None;
+    }
+    if !name.is_ascii() {
+        return None;
+    }
+    let raw = format!("_${}", &name[1..]);
+    if let Some(path) = enum_case_witness_path(&raw) {
+        return Some(path);
+    }
+    if name.ends_with("_Wz")
+        || name.ends_with("_WZ")
+        || name.contains("_WZTv_")
+        || name.contains("_WZTv")
+    {
+        if let Some(global) = swift_names::global(&raw) {
+            return Some(swift_global_spelling(&global));
+        }
+        if let Some(symbol) = swift_names::symbol(&raw)
+            && symbol.kind == SwiftNameKind::Global
+        {
+            let member = symbol.path.rsplit('.').next().unwrap_or(&symbol.path);
+            if !member.is_empty() && symbol.path.contains('.') {
+                let owner = symbol.path.rsplit_once('.').map(|(owner, _)| owner)?;
+                return Some(format!("{}.{member}", short_type_path(owner)));
+            }
+            return (!member.is_empty()).then(|| member.to_owned());
+        }
+    }
+    None
+}
+
+/// `enum case for M.Enum.case(Enum.Type) -> Enum` (the `WC` witness
+/// `...FWC`) → `M.Enum.case` with the standard-library and Foundation
+/// module columns dropped (`DispatchQoS.QoSClass.userInitiated`); `None`
+/// for any other demangled text or for an unreadable path.
+fn enum_case_witness_path(raw: &str) -> Option<String> {
+    let crate::demangle_swift::Demangled::Full(text) = crate::demangle_swift::demangle(raw) else {
+        return None;
+    };
+    let rest = text.strip_prefix("enum case for ")?;
+    let signature = rest.find('(')?;
+    let path = rest[..signature].trim();
+    let path = path.strip_prefix("Swift.").unwrap_or(path);
+    if path.is_empty() || path.len() > 160 || path.contains([' ', '\t', '\n']) {
+        return None;
+    }
+    let mut parts = path.split('.');
+    let module = parts.next()?;
+    let tail: Vec<&str> = parts.collect();
+    if tail.is_empty() || tail.len() > 8 {
+        return None;
+    }
+    if !tail
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return None;
+    }
+    let short_module = matches!(module, "Swift" | "Foundation" | "__C");
+    if !short_module && (module.is_empty() || !module.starts_with(|c: char| c.is_ascii_uppercase())) {
+        return None;
+    }
+    Some(tail.join("."))
 }
 
 /// The Columns of a readable Foundation call
@@ -4959,10 +5357,13 @@ fn stdlib_after_columns(rest: &str) -> Option<&str> {
 // Objective-C messages
 // ---------------------------------------------------------------------------
 
-/// `objc_msgSend(recv, "sel", a, b)` and selector stubs
-/// `objc_msgSend_sel_(recv, a)` with a receiver class the analysis knows
-/// and an SDK declaration become Swift member calls. Anything else stays
-/// as printed.
+/// `objc_msgSend(recv, "sel", a, b)` and selector stubs (`objc_msgSend_sel`,
+/// or `objc_msgSend_sel_` with the trailing underscore kept) with a
+/// receiver class the analysis knows and an SDK declaration become Swift
+/// member calls; a stub's selector is the recovered one when the analysis
+/// names it, else the identifier's underscores read as the selector's
+/// colons. Anything the tables do not settle keeps its Swift member
+/// spelling or stays as printed.
 fn rewrite_messages(text: &str, facts: &Facts<'_>) -> String {
     if !text.contains("objc_msgSend") {
         return text.to_owned();
@@ -5004,7 +5405,12 @@ fn rewrite_messages(text: &str, facts: &Facts<'_>) -> String {
 }
 
 fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> {
-    let args = split_args(args_text);
+    // Emitter notes (`/* inferred receiver */`, `/* arguments inferred */`,
+    // `/* ... argument count unknown */`) annotate the printed call, not its
+    // Swift form: strip them here too, so a send rendered outside the line
+    // pass carries the printed arguments, not the notes.
+    let cleaned_args = strip_emitter_notes(args_text);
+    let args = split_args(&cleaned_args);
     // A super send (`objc_msgSendSuper2(&super_struct, "sel", ...)`) is a
     // Swift `super.method(...)` call: the super struct is not printed.
     let super_send = matches!(name, "objc_msgSendSuper2" | "objc_msgSendSuper");
@@ -5087,9 +5493,19 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
     // function may share a selector with different receiver classes).
     let mut line_fact = None;
     for selector in &candidates {
-        let mut sends = facts.line_sends.borrow_mut();
-        if let Some(at) = sends.iter().position(|fact| fact.selector == *selector) {
-            line_fact = Some(sends.remove(at));
+        let at = {
+            let sends = facts.line_sends.borrow();
+            sends
+                .iter()
+                .position(|fact| fact.selector == *selector)
+                .or_else(|| {
+                    sends
+                        .iter()
+                        .position(|fact| stub_selector_matches(&fact.selector, selector))
+                })
+        };
+        if let Some(at) = at {
+            line_fact = Some(facts.line_sends.borrow_mut().remove(at));
             break;
         }
     }
@@ -5098,6 +5514,7 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
             .as_ref()
             .filter(|fact| fact.selector == *selector)
             .and_then(|fact| fact.class.clone())
+            .or_else(|| facts.send_fact_class(selector).map(str::to_owned))
             .or_else(|| class_receiver.clone())
             .or_else(|| facts.instance_vars.get(printed_receiver).cloned())
             .or_else(|| facts.instance_vars.get(receiver.as_str()).cloned())
@@ -5113,7 +5530,10 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
         // method on `v12 = NSMenuItem.self` is `NSMenuItem.separatorItem()`.
         let is_class_method = line_fact
             .as_ref()
-            .is_some_and(|fact| fact.selector == *selector && fact.class_method);
+            .filter(|fact| fact.selector == *selector)
+            .map(|fact| fact.class_method)
+            .or_else(|| facts.send_fact_class_method(selector))
+            .unwrap_or(false);
         let receiver = if is_class_method && facts.class_vars.contains_key(printed_receiver) {
             class.clone()
         } else {
@@ -5356,11 +5776,11 @@ fn class_reference_name(arg: &str) -> Option<String> {
     .then(|| class.to_owned())
 }
 
-/// Candidate selector strings of a selector stub printed as an/// Candidate selector strings of a selector stub printed as an
-/// identifier: `objc_msgSend_setActivationPolicy` and its trailing
-/// underscore form, the colon forms, and the selectors the receiver
-/// analysis recovered for this function whose identifier is the stub
-/// name.
+/// Candidate selector strings of `objc_msgSend_<stub>` calls, in priority
+/// order: first the selectors the receiver analysis recovered for this
+/// function whose stub identifier is `stub` (the image's selector table
+/// answered `objc_selector` for the stub's address — evidence, not a
+/// guess), then the spellings reconstructed from the identifier itself.
 fn stub_selectors(stub: &str, facts: &Facts<'_>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |value: String| {
@@ -5368,55 +5788,157 @@ fn stub_selectors(stub: &str, facts: &Facts<'_>) -> Vec<String> {
             out.push(value);
         }
     };
-    if let Some(selector) = stub_selector(stub) {
-        push(selector);
-    }
-    let base = stub.trim_end_matches('_');
-    let base_no_digits = base.trim_end_matches(|c: char| c.is_ascii_digit());
-    push(format!("{base_no_digits}:"));
-    if base_no_digits.contains('_') {
-        let restored: String = base_no_digits
-            .chars()
-            .map(|c| if c == '_' { ':' } else { c })
-            .collect();
-        push(format!("{restored}:"));
-    }
-    for selector in facts.sends.keys() {
-        let identifier: String = selector
-            .chars()
-            .map(|c| if c == ':' { '_' } else { c })
-            .collect();
-        let identifier = identifier.trim_matches('_');
-        if identifier == base_no_digits {
+    let line_selectors: Vec<String> = facts
+        .line_sends
+        .borrow()
+        .iter()
+        .map(|fact| fact.selector.clone())
+        .collect();
+    for selector in line_selectors
+        .iter()
+        .chain(facts.send_facts.iter().map(|fact| &fact.selector))
+        .chain(facts.sends.keys())
+    {
+        if stub_names_selector(stub, selector) {
             push(selector.clone());
         }
+    }
+    for selector in stub_selector_candidates(stub) {
+        push(selector);
     }
     out
 }
 
-fn stub_selector(stub: &str) -> Option<String> {
-    let trimmed = stub.trim_end_matches(|c: char| c.is_ascii_digit());
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(base) = trimmed.strip_suffix('_') {
-        if base.is_empty() {
-            return None;
+/// Candidate selectors a printed selector-stub identifier can spell.
+///
+/// The arm64 `objc_msgSend$<selector>` stub is printed as a C identifier
+/// (`callees::c_identifier`): each ':' of the selector becomes '_' (runs
+/// collapse), and a selector ending in ':' loses the final '_' because the
+/// raw symbol ends in ':' rather than '_'. A table name may keep the
+/// trailing '_' (`objc_msgSend_setDelegate_`). Both spellings reconstruct
+/// the same way: internal '_' are colons and the trailing '_', when
+/// present, is the selector's final colon:
+///
+/// * `initWithTitle_action_keyEquivalent` / `..._` →
+///   `initWithTitle:action:keyEquivalent:`;
+/// * `setRowSpacing_` → `setRowSpacing:`;
+/// * a name without '_' is a zero-argument selector (`locationInWindow`),
+///   unless it has the Objective-C setter spelling (`setTitle`), which the
+///   printer produces from `setTitle:` once the trailing '_' is dropped.
+///
+/// The full unsplit form stays a later candidate too (a selector segment
+/// may itself contain '_'); the receiver facts of [`stub_selectors`] come
+/// before any of these when they name the selector.
+fn stub_selector_candidates(stub: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |value: String| {
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
         }
-        if base.contains('_') {
-            let restored: String = base.chars().map(|c| if c == '_' { ':' } else { c }).collect();
-            return Some(format!("{restored}:"));
-        }
-        return Some(format!("{base}:"));
+    };
+    // A printed duplicate-stub suffix (`_2`): the digits after the trailing
+    // underscore are not part of the selector. Digits of a selector that
+    // ends in a number (`setLevel2`) are kept.
+    let cut = stub.trim_end_matches(|c: char| c.is_ascii_digit());
+    let stub = if cut.len() < stub.len() && cut.ends_with('_') {
+        cut
+    } else {
+        stub
+    };
+    if stub.is_empty() {
+        return out;
     }
-    Some(trimmed.to_owned())
+    let trailing = stub.ends_with('_');
+    let core = if trailing { &stub[..stub.len() - 1] } else { stub };
+    if core.is_empty() {
+        return out;
+    }
+    if core.contains('_') {
+        let segments: Vec<&str> = core
+            .split('_')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if !segments.is_empty() {
+            let mut restored = segments.join(":");
+            restored.push(':');
+            push(restored);
+        }
+        push(format!("{core}:"));
+        if !trailing {
+            push(core.to_owned());
+        }
+    } else if trailing {
+        push(format!("{core}:"));
+    } else if setter_selector_name(core) {
+        push(format!("{core}:"));
+        push(core.to_owned());
+    } else {
+        push(core.to_owned());
+        push(format!("{core}:"));
+    }
+    out
 }
 
+/// Whether `name` is the identifier of an Objective-C setter selector
+/// (`setRowSpacing` for `setRowSpacing:`, `setTitle` for `setTitle:`).
+fn setter_selector_name(name: &str) -> bool {
+    name.strip_prefix("set").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.starts_with(|c: char| c.is_ascii_uppercase())
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether a printed stub identifier `stub` is the identifier spelling of
+/// the recovered selector `selector`: its colons become underscores (runs
+/// collapse) and a trailing underscore may be present or dropped.
+fn stub_names_selector(stub: &str, selector: &str) -> bool {
+    let normalize = |text: &str| -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            if c == ':' || c == '_' {
+                if !out.ends_with('_') {
+                    out.push('_');
+                }
+            } else if c.is_ascii_alphanumeric() {
+                out.push(c);
+            } else if !out.ends_with('_') {
+                out.push('_');
+            }
+        }
+        out.trim_end_matches('_').to_owned()
+    };
+    let stub_norm = normalize(stub);
+    if stub_norm.is_empty() {
+        return false;
+    }
+    if normalize(selector) == stub_norm {
+        return true;
+    }
+    // A duplicate-stub suffix `_<digits>` after the identifier.
+    let cut = stub.trim_end_matches(|c: char| c.is_ascii_digit());
+    cut.len() < stub.len() && cut.ends_with('_') && normalize(cut) == normalize(selector)
+}
+
+/// Split a printed argument list at top-level commas. Commas inside a
+/// `/* ... */` emitter comment (`/* Dictionary<String, Int>.self */`) do
+/// not separate arguments.
 fn split_args(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
-    for (index, ch) in text.char_indices() {
+    let mut index = 0usize;
+    while index < text.len() {
+        if text[index..].starts_with("/*") {
+            match text[index + 2..].find("*/") {
+                Some(close) => {
+                    index += 2 + close + 2;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
         match ch {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
@@ -5426,6 +5948,7 @@ fn split_args(text: &str) -> Vec<String> {
             }
             _ => {}
         }
+        index += ch.len_utf8();
     }
     if !text[start..].trim().is_empty() {
         out.push(text[start..].trim().to_owned());
@@ -5434,11 +5957,12 @@ fn split_args(text: &str) -> Vec<String> {
 }
 
 /// The selectors of the `objc_msgSend(recv, "sel", ...)` /
-/// `objc_msgSend_<stub>(...)` calls printed on a line, in order: the quoted
-/// selector literal of a direct send; a stub's identifier when the stub's
-/// selector is not quoted (returns a marker `!<stub>` the matcher resolves
-/// against the recovered selector).
-fn printed_message_selectors(text: &str) -> Vec<(String, String)> {
+/// `objc_msgSend_<stub>(...)` calls printed on a line, in order. A direct
+/// send gives the quoted selector literal (an empty list when the literal is
+/// not printed, such as a selector-reference global: the matcher takes the
+/// next unused send fact); a stub gives the selectors its identifier can
+/// spell ([`stub_selector_candidates`]), most likely first.
+fn printed_message_selectors(text: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while let Some(offset) = text[cursor..].find("objc_msgSend") {
@@ -5468,14 +5992,12 @@ fn printed_message_selectors(text: &str) -> Vec<(String, String)> {
         ) {
             let args = split_args(args_text);
             let index = if name == "objc_msgSend_stret" { 2 } else { 1 };
-            let selector = args
-                .get(index)
-                .and_then(|arg| string_literal(arg))
-                .unwrap_or_default();
-            out.push((name.to_owned(), selector));
+            let selector = args.get(index).and_then(|arg| string_literal(arg));
+            out.push(selector.into_iter().collect());
         } else if let Some(stub) = name.strip_prefix("objc_msgSend_") {
-            if let Some(selector) = stub_selector(stub) {
-                out.push((name.to_owned(), selector));
+            let candidates = stub_selector_candidates(stub);
+            if !candidates.is_empty() {
+                out.push(candidates);
             }
         }
         cursor = close;
@@ -5484,12 +6006,11 @@ fn printed_message_selectors(text: &str) -> Vec<(String, String)> {
 }
 
 /// Whether a recovered selector `fact` and a printed selector candidate
-/// name the same message: equal, or the stub identifier's restored colon
-/// form.
+/// name the same message: equal, or the same stub identifier (the stub name
+/// spells the selector's colons as underscores, with or without the trailing
+/// underscore the printer drops).
 fn stub_selector_matches(fact: &str, printed: &str) -> bool {
-    fact == printed
-        || (printed.contains(':')
-            && fact.replace(':', "_") == printed.trim_end_matches(':').trim_end_matches('_'))
+    fact == printed || (fact.contains(':') && stub_names_selector(printed, fact))
 }
 
 /// The selector a printed `g_<hex>` selector-reference global names
@@ -5608,7 +6129,11 @@ fn rename_runtime_calls(text: &str) -> String {
     let mut index = 0usize;
     while index < bytes.len() {
         let b = bytes[index];
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+        // A letter after a digit is part of a numeric literal (`0x20`
+        // must not be read as a token starting at `x`); a token cannot
+        // start there.
+        let digit_guard = index == 0 || !bytes[index - 1].is_ascii_digit();
+        if (b.is_ascii_alphabetic() || b == b'_' || b == b'$') && digit_guard {
             let start = index;
             while index < bytes.len()
                 && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
