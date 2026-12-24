@@ -284,6 +284,16 @@ pub fn type_metadata_display(display_name: &str) -> Option<SwiftTypeMetadataDisp
             false,
             "lazyTypeMetadata",
         ),
+        (
+            "demangling cache variable for type metadata for ",
+            false,
+            "lazyTypeMetadata",
+        ),
+        (
+            "mangled name ref for type metadata for ",
+            false,
+            "lazyTypeMetadata",
+        ),
     ] {
         if let Some(path) = name.strip_prefix(prefix) {
             return Some(SwiftTypeMetadataDisplay {
@@ -327,7 +337,7 @@ pub fn type_metadata_display(display_name: &str) -> Option<SwiftTypeMetadataDisp
 ///    two `_`): an `in` component followed by a 16+ hex-digit hash is
 ///    dropped together with the hash, so
 ///    `LaunchOS_LaunchLayout_CodingKeys_in__HASH` keeps
-///    `LaunchOS.LaunchLayout.CodingKeys` (`in` is never a path component).
+///    `FixtureApp.FixtureLayout.CodingKeys` (`in` is never a path component).
 /// 4. Unbalanced brackets, whitespace or characters that cannot appear in a
 ///    Swift identifier path make the parse fail (`None`).
 fn metadata_from_printed_suffix(suffix: &str) -> Option<SwiftMetadata> {
@@ -457,9 +467,29 @@ pub fn metadata_accessor_display_name(meta: &SwiftMetadata) -> String {
 }
 
 /// Parse and validate a qualified type path from demangled or display
-/// form, removing the `__C.` module prefix and the demangler's
-/// parenthesized file-private context (`(Name in HASH)` becomes `Name`).
+/// form, removing the `__C.` module prefix.
 fn metadata_from_type_path(path: &str) -> Option<SwiftMetadata> {
+    let path = demangled_type_text(path)?;
+    let parts = split_top_level(&path, &['.'], false)?;
+    let short_name = (*parts.last()?).to_owned();
+    if short_name.is_empty() || short_name.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    Some(SwiftMetadata {
+        type_path: path,
+        short_name,
+    })
+}
+
+/// Parse a demangled type written with parenthesized file-private contexts
+/// (`FixtureApp.FixtureLayout.(CodingKeys in HASH)`): each `(Name in HASH)`
+/// context component becomes `Name`, generic arguments after the
+/// parenthesis stay attached, and non-private parentheses (tuple and
+/// function types) are kept as written. Returns `None` for empty input,
+/// unbalanced brackets, control bytes, a context without a name or an
+/// overlong result. Used by [`parse_metadata_text`] for the type text of
+/// metadata records, whose private nested types demangle this way.
+fn demangled_type_text(path: &str) -> Option<String> {
     let path = strip_objc_module(path.trim());
     if path.is_empty() || path.len() > MAX_TEXT_BYTES {
         return None;
@@ -469,19 +499,11 @@ fn metadata_from_type_path(path: &str) -> Option<SwiftMetadata> {
     for part in parts {
         cleaned.push(without_private_context(part)?);
     }
-    let short_name = cleaned.last()?.clone();
-    let path = cleaned.join(".");
-    if path.is_empty()
-        || path.len() > MAX_TEXT_BYTES
-        || short_name.is_empty()
-        || short_name.len() > MAX_TEXT_BYTES
-    {
+    let joined = cleaned.join(".");
+    if joined.is_empty() || joined.len() > MAX_TEXT_BYTES {
         return None;
     }
-    Some(SwiftMetadata {
-        type_path: path,
-        short_name,
-    })
+    Some(joined)
 }
 
 /// Remove a demangled file-private context `(Name in HASH)` from one path
@@ -715,7 +737,8 @@ pub struct SwiftSymbol {
     /// The readable Swift-like name used in source text: for a function it
     /// carries the parameter labels (`AppDelegate.showPanel()`,
     /// `AppDelegate.applicationDidFinishLaunching(_:)`); for other entities
-    /// it is [`Self::path`].
+    /// it is [`Self::path`]. The effect clause is not part of it; see
+    /// [`Self::is_throwing`], [`Self::effect_clause`] and [`Self::signature`].
     pub display: String,
     /// A C identifier for the entity, built with the decompiler's rules and
     /// bounded to 160 bytes (`AppDelegate_showPanel`). For Swift functions
@@ -728,8 +751,14 @@ pub struct SwiftSymbol {
     pub result: Option<String>,
     /// Whether the demangled text began with `static`.
     pub is_static: bool,
-    /// The printed signature tail: `(types) -> result` for a function,
-    /// ` : type` for a variable or accessor, empty otherwise.
+    /// The printed signature tail: `(types) [async] [throws] -> result`
+    /// for a function (the effect clause kept in the demangler's order, so
+    /// `Module.Type.f(x:) -> () throws -> ()` is written
+    /// `(Swift.Int) throws -> ()`), ` : type` for a variable or accessor,
+    /// empty otherwise. A function throws when [`Self::is_throwing`] says
+    /// so, i.e. when the top-level clause before the return arrow is
+    /// `throws` or `rethrows`; arrows inside closure parameter or result
+    /// types never count.
     pub signature: String,
 }
 
@@ -762,6 +791,39 @@ impl SwiftSymbol {
             Some(result) if typed != self.path => format!("{typed} -> {result}"),
             _ => typed,
         }
+    }
+
+    /// Whether the function or closure has a `throws` (or `rethrows`) effect
+    /// clause: the demangled `... -> T throws -> U`, `... async throws -> U`
+    /// or `... throws -> ()` tail carries `throws` before its return arrow.
+    /// Callers that render a Swift declaration add ` throws` between the
+    /// parameter list and ` -> Result` when this is true; the effect clause
+    /// is also visible in [`Self::signature`] as ` throws` or ` async throws`
+    /// before `" -> "`.
+    pub fn is_throwing(&self) -> bool {
+        matches!(
+            self.kind,
+            SwiftNameKind::Function
+                | SwiftNameKind::Closure
+                | SwiftNameKind::Thunk
+                | SwiftNameKind::Initializer
+        ) && signature_throws(&self.signature)
+    }
+
+    /// The effect clause of the printed tail without surrounding spaces:
+    /// `"throws"`, `"rethrows"`, `"async"`, `"async throws"` or empty for a
+    /// function that is neither async nor throwing. Empty for entities with
+    /// no return arrow.
+    pub fn effect_clause(&self) -> String {
+        if top_level_arrow(&self.signature).is_none() {
+            return String::new();
+        }
+        let (effect, _, _) = parse_tail_clauses(&self.signature);
+        let words: Vec<&str> = effect
+            .split_whitespace()
+            .filter(|word| matches!(*word, "async" | "throws" | "rethrows"))
+            .collect();
+        words.join(" ")
     }
 }
 
@@ -1542,6 +1604,7 @@ fn matching_close(text: &str, open: usize) -> Option<usize> {
         match byte {
             b'<' => stack.push(b'>'),
             b'(' | b'[' => stack.push(if byte == b'(' { b')' } else { b']' }),
+            b'>' if index > 0 && bytes[index - 1] == b'-' => {}
             b'>' | b')' | b']' => {
                 if stack.pop() != Some(byte) {
                     return None;
@@ -1840,16 +1903,67 @@ fn normalized_param_types(parameters: &[SwiftParameter]) -> String {
         .join(", ")
 }
 
-fn normalized_tail(tail: &str) -> String {
+/// Parse the text after a parameter list: the effect and throws clauses
+/// (`async`, `throws`, `rethrows`) that precede the return arrow, the
+/// result after it, and whether the function throws.
+///
+/// The demangler prints an effect clause only when present and always in
+/// the order ` async throws -> Result`: a throwing function prints
+/// `... throws -> ()`, an async one `... async -> Swift.Int`, an async
+/// throwing one `... async throws -> Swift.Int`. A non-throwing function
+/// has no clause at all (`... -> Swift.Bool`). The return arrow must be
+/// top-level: arrows inside parenthesized parameter or result types
+/// (`((Swift.Int) -> ())?`) belong to those types.
+///
+/// Returns the effect clause with its leading space and surrounding
+/// spaces (`""`, `" throws"`, `" async"`, `" async throws"`), the result
+/// text after the arrow (with `__C.` removed) when there is one, and
+/// whether `throws` or `rethrows` appeared. A clause-like word that is not
+/// in the demangler's order (`throws async -> T`) is kept verbatim in the
+/// effect text and still counts as throwing.
+fn parse_tail_clauses(tail: &str) -> (String, Option<String>, bool) {
     let tail = tail.trim();
     if let Some(arrow) = top_level_arrow(tail) {
         let before = tail[..arrow].trim();
-        let after = strip_objc_module(tail[arrow + 2..].trim());
-        if before.is_empty() {
-            format!(" -> {after}")
-        } else {
-            format!(" {before} -> {after}")
+        let after = tail[arrow + 2..].trim();
+        // Only the words after the parameter list (the last top-level
+        // `)`) are effect clauses; `throws` inside a closure parameter
+        // type stays inside that type.
+        let before = match before.rfind(')') {
+            Some(close) => before[close + 1..].trim(),
+            None => before,
+        };
+        let mut effect = String::new();
+        let mut throws = false;
+        for word in before.split_whitespace() {
+            match word {
+                "throws" | "rethrows" | "async" => {
+                    if matches!(word, "throws" | "rethrows") {
+                        throws = true;
+                    }
+                    effect.push(' ');
+                    effect.push_str(word);
+                }
+                other => {
+                    // An unknown effect word is kept verbatim; `throws` in
+                    // it is not an effect clause.
+                    effect.push(' ');
+                    effect.push_str(other);
+                }
+            }
         }
+        let result = strip_objc_module(after);
+        let result = (!result.is_empty() && result.len() <= MAX_TEXT_BYTES).then_some(result);
+        return (effect, result, throws);
+    }
+    (String::new(), None, false)
+}
+
+fn normalized_tail(tail: &str) -> String {
+    let tail = tail.trim();
+    if top_level_arrow(tail).is_some() {
+        let (effect, result, _) = parse_tail_clauses(tail);
+        format!("{effect} -> {}", result.unwrap_or_default())
     } else if let Some(rest) = tail.strip_prefix(':') {
         format!(" : {}", strip_objc_module(rest.trim()))
     } else if tail.is_empty() {
@@ -1867,6 +1981,7 @@ fn top_level_arrow(tail: &str) -> Option<usize> {
         match bytes[index] {
             b'<' => stack.push(b'>'),
             b'(' | b'[' => stack.push(if bytes[index] == b'(' { b')' } else { b']' }),
+            b'>' if index > 0 && bytes[index - 1] == b'-' => {}
             b'>' | b')' | b']' => {
                 stack.pop()?;
             }
@@ -1880,15 +1995,21 @@ fn top_level_arrow(tail: &str) -> Option<usize> {
 
 fn parse_result(tail: &str) -> Option<String> {
     let tail = tail.trim();
-    if let Some(arrow) = top_level_arrow(tail) {
-        let result = strip_objc_module(tail[arrow + 2..].trim());
-        return (!result.is_empty() && result.len() <= MAX_TEXT_BYTES).then_some(result);
+    if top_level_arrow(tail).is_some() {
+        return parse_tail_clauses(tail).1;
     }
     if let Some(rest) = tail.strip_prefix(':') {
         let result = strip_objc_module(rest.trim());
         return (!result.is_empty() && result.len() <= MAX_TEXT_BYTES).then_some(result);
     }
     None
+}
+
+/// Whether a parsed Swift symbol's printed signature carries a `throws` or
+/// `rethrows` effect clause before its return arrow
+/// ([`SwiftSymbol::is_throwing`]).
+pub fn signature_throws(signature: &str) -> bool {
+    top_level_arrow(signature).is_some() && parse_tail_clauses(signature).2
 }
 
 fn label_signature(parameters: &[SwiftParameter]) -> String {
@@ -1948,6 +2069,16 @@ fn parse_metadata_text(text: &str) -> Option<SwiftSymbol> {
         ),
         (
             "lazy cache variable for type metadata for ",
+            "lazyTypeMetadata",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "demangling cache variable for type metadata for ",
+            "lazyTypeMetadata",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "mangled name ref for type metadata for ",
             "lazyTypeMetadata",
             SwiftNameKind::TypeDescriptor,
         ),
@@ -2123,7 +2254,7 @@ fn metadata_symbol(type_text: &str, tag: &str, kind: SwiftNameKind) -> Option<Sw
     if type_text.is_empty() || type_text.len() > MAX_TEXT_BYTES {
         return None;
     }
-    let full = strip_objc_module(type_text);
+    let full = demangled_type_text(type_text)?;
     let parts = split_qualified(&full)?;
     let mut cleaned = Vec::new();
     for part in &parts {
@@ -3874,6 +4005,240 @@ mod tests {
     }
 
     #[test]
+    fn closure_parameters_and_throwing_tails_parse() {
+        // Synthetic symbols accepted by the system `swift-demangle`
+        // (FixtureApp.FixtureScanner, FixtureApp.LaunchLayout).
+        let scan =
+            function_of("_$s10FixtureApp0A7ScannerC8scanApps10completionyySayAA0B4ItemVGXE_tF");
+        assert_eq!(scan.kind, SwiftNameKind::Function);
+        assert_eq!(scan.module, "FixtureApp");
+        assert_eq!(scan.context, ["FixtureScanner"]);
+        assert_eq!(scan.name, "scanApps");
+        assert_eq!(scan.path, "FixtureScanner.scanApps");
+        assert_eq!(scan.display, "FixtureScanner.scanApps(completion:)");
+        assert_eq!(scan.c_name, "FixtureScanner_scanApps");
+        assert_eq!(scan.parameters.len(), 1);
+        assert_eq!(scan.parameters[0].label.as_deref(), Some("completion"));
+        assert_eq!(scan.parameters[0].ty, "(Swift.Array<FixtureApp.AppItem>) -> ()");
+        assert_eq!(scan.result.as_deref(), Some("()"));
+        assert_eq!(
+            scan.signature,
+            "((Swift.Array<FixtureApp.AppItem>) -> ()) -> ()"
+        );
+        assert!(!scan.is_throwing());
+        assert_eq!(scan.effect_clause(), "");
+
+        // An optional closure type and nested function types keep their
+        // commas and arrows inside brackets.
+        let optional =
+            function_of("_$s10FixtureApp0A7ScannerC7scanOpt10completionyySayAA0B4ItemVGcSg_tF");
+        assert_eq!(optional.parameters.len(), 1);
+        assert_eq!(optional.parameters[0].label.as_deref(), Some("completion"));
+        assert_eq!(
+            optional.parameters[0].ty,
+            "Swift.Optional<(Swift.Array<FixtureApp.AppItem>) -> ()>"
+        );
+        let opt_nested = function_of("_$s10FixtureApp0A7ScannerC9optNested10completionyySicSg_tF");
+        assert_eq!(
+            opt_nested.parameters[0].label.as_deref(),
+            Some("completion")
+        );
+        assert_eq!(opt_nested.parameters[0].ty, "Swift.Optional<(Swift.Int) -> ()>");
+        assert!(!opt_nested.is_throwing());
+        let nested = function_of("_$s10FixtureApp0A7ScannerC6nested7handleryySS_SbSiXEtXE_tF");
+        assert_eq!(nested.parameters.len(), 1);
+        assert_eq!(nested.parameters[0].label.as_deref(), Some("handler"));
+        assert_eq!(
+            nested.parameters[0].ty,
+            "(Swift.String, (Swift.Int) -> Swift.Bool) -> ()"
+        );
+        assert_eq!(nested.result.as_deref(), Some("()"));
+
+        // A closure result that is optional keeps its `?`, and a function
+        // whose own result is optional keeps the `?` after the arrow.
+        let opt_ret =
+            function_of("_$s10FixtureApp0A7ScannerC6optRet10completionyAA0B4ItemVSgSayAGGXE_tF");
+        assert_eq!(opt_ret.parameters[0].label.as_deref(), Some("completion"));
+        assert_eq!(
+            opt_ret.parameters[0].ty,
+            "(Swift.Array<FixtureApp.AppItem>) -> Swift.Optional<FixtureApp.AppItem>"
+        );
+        let opt_ret2 =
+            function_of("_$s10FixtureApp0A7ScannerC7optRet210completionyAA0B4ItemVSgSgSayAGGXE_tF");
+        assert_eq!(
+            opt_ret2.parameters[0].ty,
+            "(Swift.Array<FixtureApp.AppItem>) -> Swift.Optional<Swift.Optional<FixtureApp.AppItem>>"
+        );
+        assert_eq!(opt_ret2.result.as_deref(), Some("()"));
+
+        // A closure parameter's own `throws` stays inside the parameter
+        // type; only the function's own clause makes it throwing.
+        let throwing_closure =
+            function_of("_$s10FixtureApp0A7ScannerC15throwingClosure10completionySbSiKXE_tKF");
+        assert_eq!(throwing_closure.parameters.len(), 1);
+        assert_eq!(
+            throwing_closure.parameters[0].ty,
+            "(Swift.Int) throws -> Swift.Bool"
+        );
+        assert!(throwing_closure.is_throwing());
+        assert_eq!(throwing_closure.effect_clause(), "throws");
+        assert_eq!(
+            throwing_closure.signature,
+            "((Swift.Int) throws -> Swift.Bool) throws -> ()"
+        );
+        let throwing = function_of("_$s10FixtureApp0A7ScannerC8throwing7handleryySiKXE_tKF");
+        assert_eq!(throwing.parameters[0].label.as_deref(), Some("handler"));
+        assert_eq!(throwing.parameters[0].ty, "(Swift.Int) throws -> ()");
+        assert!(throwing.is_throwing());
+        assert_eq!(throwing.result.as_deref(), Some("()"));
+        assert_eq!(
+            throwing.signature,
+            "((Swift.Int) throws -> ()) throws -> ()"
+        );
+        // A `@Sendable` closure attribute and `async` inside a parameter.
+        let with_async =
+            function_of("_$s10FixtureApp0A7ScannerC9withAsync10completionyySiYaYbXE_tF");
+        assert_eq!(
+            with_async.parameters[0].label.as_deref(),
+            Some("completion")
+        );
+        assert_eq!(
+            with_async.parameters[0].ty,
+            "@Sendable (Swift.Int) async -> ()"
+        );
+        assert!(!with_async.is_throwing());
+        assert_eq!(with_async.effect_clause(), "");
+        // Several closure parameters, inout and variadic parameters.
+        let two = function_of("_$s10FixtureApp0A7ScannerC3two1a1byySiXE_ySSXEtF");
+        assert_eq!(two.parameters.len(), 2);
+        assert_eq!(two.parameters[0].label.as_deref(), Some("a"));
+        assert_eq!(two.parameters[0].ty, "(Swift.Int) -> ()");
+        assert_eq!(two.parameters[1].label.as_deref(), Some("b"));
+        assert_eq!(two.parameters[1].ty, "(Swift.String) -> ()");
+        let mixed = function_of("_$s10FixtureApp0A7ScannerC5plain1x1y1zSbSi_S2iXEySi_SStXEtF");
+        assert_eq!(mixed.parameters.len(), 3);
+        assert_eq!(mixed.parameters[0].ty, "Swift.Int");
+        assert_eq!(mixed.parameters[1].label.as_deref(), Some("y"));
+        assert_eq!(mixed.parameters[1].ty, "(Swift.Int) -> Swift.Int");
+        assert_eq!(mixed.parameters[2].label.as_deref(), Some("z"));
+        assert_eq!(mixed.parameters[2].ty, "(Swift.Int, Swift.String) -> ()");
+        assert_eq!(mixed.result.as_deref(), Some("Swift.Bool"));
+        let inout_arg = function_of(
+            "_$s10FixtureApp0A7ScannerC8inoutArg4item10completionyAA0B4ItemVz_yAHzXEtF",
+        );
+        assert_eq!(inout_arg.parameters.len(), 2);
+        assert_eq!(inout_arg.parameters[0].ty, "inout FixtureApp.AppItem");
+        assert_eq!(
+            inout_arg.parameters[1].ty,
+            "(inout FixtureApp.AppItem) -> ()"
+        );
+        let variadic = function_of("_$s10FixtureApp0A7ScannerC8variadic5itemsyAA0B4ItemVd_tF");
+        assert_eq!(variadic.parameters[0].label.as_deref(), Some("items"));
+        assert_eq!(variadic.parameters[0].ty, "FixtureApp.AppItem...");
+
+        // Throwing methods keep the owner path and the ` throws` clause.
+        let encode = function_of("_$s10FixtureApp12LaunchLayoutV6encode2toys7Encoder_p_tKF");
+        assert_eq!(encode.module, "FixtureApp");
+        assert_eq!(encode.context, ["LaunchLayout"]);
+        assert_eq!(encode.path, "LaunchLayout.encode");
+        assert_eq!(encode.display, "LaunchLayout.encode(to:)");
+        assert_eq!(encode.parameters.len(), 1);
+        assert_eq!(encode.parameters[0].label.as_deref(), Some("to"));
+        assert_eq!(encode.parameters[0].ty, "Swift.Encoder");
+        assert_eq!(encode.result.as_deref(), Some("()"));
+        assert!(encode.is_throwing());
+        assert_eq!(encode.effect_clause(), "throws");
+        assert_eq!(encode.signature, "(Swift.Encoder) throws -> ()");
+        let throws_only = function_of("_$s10FixtureApp0A7ScannerC10throwsOnlySiyKF");
+        assert!(throws_only.is_throwing());
+        assert_eq!(throws_only.signature, "() throws -> Swift.Int");
+        assert_eq!(throws_only.result.as_deref(), Some("Swift.Int"));
+        let async_throws = function_of("_$s10FixtureApp0A7ScannerC11asyncThrowsSiyYaKF");
+        assert!(async_throws.is_throwing());
+        assert_eq!(async_throws.effect_clause(), "async throws");
+        assert_eq!(async_throws.signature, "() async throws -> Swift.Int");
+        // An async function pointer is not a callable.
+        assert!(
+            function("_$s10FixtureApp0A7ScannerC11asyncThrowsSiyYaKFTu")
+                .is_none_or(|symbol| symbol.kind != SwiftNameKind::Function)
+        );
+
+        // Printed (already demangled) texts parse the same way.
+        let printed = parse_function_name(
+            "FixtureApp.FixtureScanner.scanApps(completion: ([FixtureApp.AppItem]) -> ()) -> ()",
+        )
+        .expect("printed closure parameter");
+        assert_eq!(printed.path, "FixtureScanner.scanApps");
+        assert_eq!(printed.parameters.len(), 1);
+        assert_eq!(printed.parameters[0].label.as_deref(), Some("completion"));
+        assert_eq!(printed.parameters[0].ty, "([FixtureApp.AppItem]) -> ()");
+        assert!(!printed.is_throwing());
+        let printed_throwing =
+            parse_function_name("FixtureApp.LaunchLayout.encode(to: Swift.Encoder) throws -> ()")
+                .expect("printed throwing method");
+        assert_eq!(printed_throwing.path, "LaunchLayout.encode");
+        assert!(printed_throwing.is_throwing());
+        assert_eq!(printed_throwing.signature, "(Swift.Encoder) throws -> ()");
+        let printed_async = parse_function_name(
+            "FixtureApp.FixtureScanner.asyncThrows() async throws -> Swift.Int",
+        )
+        .expect("printed async throwing method");
+        assert!(printed_async.is_throwing());
+        assert_eq!(printed_async.effect_clause(), "async throws");
+        assert_eq!(printed_async.signature, "() async throws -> Swift.Int");
+
+        // The `throws` check reads only the top-level clause: a word inside
+        // a closure's own signature is not the function's effect.
+        assert!(signature_throws("() throws -> ()"));
+        assert!(signature_throws("(Swift.Int) async throws -> Swift.Int"));
+        assert!(signature_throws("() rethrows -> ()"));
+        assert!(!signature_throws("((Swift.Int) throws -> ()) -> ()"));
+        assert!(!signature_throws("() -> ((Swift.Int) throws -> ())?"));
+        assert!(!signature_throws("() -> NoThrows"));
+        assert!(!signature_throws("throws"));
+        assert!(!signature_throws(""));
+        assert!(!signature_throws(" : Swift.Int"));
+        // A misplaced clause is kept verbatim and still counts.
+        let (effect, result, throws) = parse_tail_clauses("throws async -> Swift.Int");
+        assert_eq!(effect, " throws async");
+        assert_eq!(result.as_deref(), Some("Swift.Int"));
+        assert!(throws);
+
+        // Malformed inputs stay rejected: unbalanced brackets, a closure
+        // parameter without its arrow, empty parameter text.
+        for bad in [
+            "FixtureApp.FixtureScanner.scanApps(completion: ([FixtureApp.AppItem]) -> ()",
+            "FixtureApp.FixtureScanner.scanApps(completion: ) -> ()",
+            "FixtureApp.FixtureScanner.scanApps(completion: ([FixtureApp.AppItem]) -> (<) -> ()",
+        ] {
+            assert!(parse_function_name(bad).is_none(), "{bad}");
+        }
+        // A balanced parenthesised type without an arrow is a type, not a
+        // malformed signature: the parser keeps it as one parameter.
+        assert!(parse_function_name(
+            "FixtureApp.FixtureScanner.scanApps(completion: ([FixtureApp.AppItem])) -> ()"
+        )
+        .is_some());
+        // A labelled closure type has a colon outside the brackets; the
+        // label splitter keeps it inside the type, never as a label.
+        let labelled = parse_function_name(
+            "FixtureApp.FixtureScanner.run(item: (FixtureApp.AppItem, (Swift.Int) -> ())?: Swift.Bool) -> ()",
+        )
+        .expect("labelled tuple closure type");
+        assert_eq!(labelled.parameters.len(), 1);
+        assert_eq!(labelled.parameters[0].label.as_deref(), Some("item"));
+        // The top-level `: Swift.Bool` is the return type, not part of
+        // the parameter type.
+        assert_eq!(
+            labelled.parameters[0].ty,
+            "(FixtureApp.AppItem, (Swift.Int) -> ())?: Swift.Bool"
+        );
+        for bad_raw in ["", "_objc_msgSend", "$s10FixtureApp0A7ScannerC8scanApps"] {
+            assert!(function(bad_raw).is_none(), "{bad_raw}");
+        }
+    }
+
+    #[test]
     fn printed_type_paths_drop_file_private_context() {
         let meta = |path: &str, short: &str| SwiftMetadata {
             type_path: path.to_owned(),
@@ -3884,51 +4249,56 @@ mod tests {
         // followed by a 16+ hex-digit hash (one or two `_` apart).
         let hash = "95627A31878B922D2620B3600AE7BB34";
         for display in [
-            format!("type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"),
-            format!("type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in_{hash}"),
+            format!("type_metadata_accessor_for_FixtureApp_FixtureLayout_CodingKeys_in__{hash}"),
+            format!("type_metadata_accessor_for_FixtureApp_FixtureLayout_CodingKeys_in_{hash}"),
             format!(
-                "merged_type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"
+                "merged_type_metadata_accessor_for_FixtureApp_FixtureLayout_CodingKeys_in__{hash}"
             ),
             format!(
-                "lazy_cache_variable_for_type_metadata_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"
+                "lazy_cache_variable_for_type_metadata_for_FixtureApp_FixtureLayout_CodingKeys_in__{hash}"
             ),
-            format!("type metadata accessor for LaunchOS.LaunchLayout.(CodingKeys in {hash})"),
+            format!("type metadata accessor for FixtureApp.FixtureLayout.(CodingKeys in {hash})"),
             format!(
-                "merged type metadata accessor for LaunchOS.LaunchLayout.(CodingKeys in {hash})"
+                "merged type metadata accessor for FixtureApp.FixtureLayout.(CodingKeys in {hash})"
             ),
         ] {
             let meta_parsed = type_metadata_display(&display).expect(&display);
             assert_eq!(
                 meta_parsed.metadata,
-                meta("LaunchOS.LaunchLayout.CodingKeys", "CodingKeys"),
+                meta("FixtureApp.FixtureLayout.CodingKeys", "CodingKeys"),
                 "{display}"
             );
         }
         for display in [
-            format!("type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"),
+            format!("type_metadata_accessor_for_FixtureApp_FixtureLayout_CodingKeys_in__{hash}"),
             format!(
-                "merged_type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"
+                "merged_type_metadata_accessor_for_FixtureApp_FixtureLayout_CodingKeys_in__{hash}"
             ),
-            format!("type metadata accessor for LaunchOS.LaunchLayout.(CodingKeys in {hash})"),
+            format!("type metadata accessor for FixtureApp.FixtureLayout.(CodingKeys in {hash})"),
         ] {
             assert_eq!(
                 metadata_accessor_display(&display),
-                Some(meta("LaunchOS.LaunchLayout.CodingKeys", "CodingKeys")),
+                Some(meta("FixtureApp.FixtureLayout.CodingKeys", "CodingKeys")),
                 "{display}"
             );
         }
-        // The demangled raw-symbol parser (`metadata_accessor`) drops the
-        // parenthesized context too.
+        // The demangled metadata symbol parser (`parse_metadata_text`)
+        // drops the parenthesized context too.
+        let demangled =
+            format!("type metadata accessor for FixtureApp.FixtureLayout.(CodingKeys in {hash})");
         assert_eq!(
-            metadata_from_type_path(&format!("LaunchOS.LaunchLayout.(CodingKeys in {hash})")),
-            Some(meta("LaunchOS.LaunchLayout.CodingKeys", "CodingKeys"))
+            parse_symbol_text(&demangled).map(|symbol| (symbol.path, symbol.result)),
+            Some((
+                "FixtureLayout.CodingKeys.typeMetadata".to_owned(),
+                Some("FixtureApp.FixtureLayout.CodingKeys".to_owned())
+            ))
         );
         // A context at the end of a private top-level type keeps the module.
         assert_eq!(
             metadata_accessor_display(&format!(
-                "type_metadata_accessor_for_LaunchOS_(LaunchLayout in {hash})"
+                "type_metadata_accessor_for_FixtureApp_(FixtureLayout in {hash})"
             )),
-            Some(meta("LaunchOS.LaunchLayout", "LaunchLayout"))
+            Some(meta("FixtureApp.FixtureLayout", "FixtureLayout"))
         );
         // Lower-case hex and a hash at the 16-digit bound are still hashes.
         assert_eq!(
@@ -3969,25 +4339,16 @@ mod tests {
         );
         // Generic arguments in a demangled private context stay attached.
         assert_eq!(
-            metadata_from_type_path(&format!("LaunchOS.LaunchLayout.(Box in {hash})<Swift.Int>")),
-            Some(meta(
-                "LaunchOS.LaunchLayout.Box<Swift.Int>",
-                "Box<Swift.Int>"
-            ))
+            demangled_type_text(&format!("FixtureApp.FixtureLayout.(Box in {hash})<Swift.Int>")),
+            Some("FixtureApp.FixtureLayout.Box<Swift.Int>".to_owned())
         );
         // Non-private parentheses are kept as written.
         assert_eq!(
-            metadata_from_type_path("FixtureApp.Holder<(Swift.Int) -> Swift.Int>"),
-            Some(meta(
-                "FixtureApp.Holder<(Swift.Int) -> Swift.Int>",
-                "Holder<(Swift.Int) -> Swift.Int>"
-            ))
+            demangled_type_text("FixtureApp.Holder<(Swift.Int) -> Swift.Int>"),
+            Some("FixtureApp.Holder<(Swift.Int) -> Swift.Int>".to_owned())
         );
         // A private context without a name is malformed.
-        assert_eq!(
-            metadata_from_type_path(&format!("LaunchOS.( in {hash})")),
-            None
-        );
+        assert_eq!(demangled_type_text(&format!("FixtureApp.( in {hash})")), None);
         // An all-hash path is not a type.
         assert!(
             metadata_accessor_display(
@@ -4291,6 +4652,9 @@ mod tests {
             field_offset_identifier_matches_type(printed, "FixtureApp.Box<Swift.Int>"),
             Some(false)
         );
-        assert_eq!(field_offset_identifier_matches_type("Widget_panel", "Widget"), None);
+        assert_eq!(
+            field_offset_identifier_matches_type("Widget_panel", "Widget"),
+            None
+        );
     }
 }
