@@ -1171,3 +1171,137 @@ fn demangled_generic_witness_text_decodes_without_raw_mangling() {
     assert!(super::swift_runtime::witness_text_call("lazy protocol witness table accessor for type", "raw", "raw").is_none());
 }
 
+
+#[test]
+fn printed_generic_witness_type_columns_reconstruct() {
+    // `Swift_Array_Swift_Array_FixtureApp_Item` is the flattened printed
+    // columns of `Swift.Array<Swift.Array<FixtureApp.Item>>`; the generic
+    // conformance columns after `_and_conformance_` are not part of the
+    // type path.
+    let nested = call(
+        "lazy_protocol_witness_table_accessor_for_type_Swift_Array_Swift_Array_FixtureApp_Item_and_conformance_A_where_A_Swift_Encodable_Swift_Array_A_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(nested.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(nested.receiver_kind, ReceiverKind::Static);
+    assert!(nested.is_static);
+    assert_eq!(nested.module, "Swift");
+    assert_eq!(
+        nested.owner.as_deref(),
+        Some("Array<Array<FixtureApp.Item>>")
+    );
+    assert_eq!(nested.path, "Array<Array<FixtureApp.Item>>.witnessTable");
+    assert_eq!(nested.call_display, nested.path);
+    assert_eq!(nested.member, "witnessTable");
+    assert!(
+        nested.evidence.contains("type `Array<Array<FixtureApp.Item>>`"),
+        "{}",
+        nested.evidence
+    );
+
+    let merged = call(
+        "merged_lazy_protocol_witness_table_accessor_for_type_Swift_Set_Swift_String_and_conformance_where_A_Swift_Decodable_Swift_Set_A_Swift_Decodable_in_Swift",
+    );
+    assert_eq!(merged.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(merged.module, "Swift");
+    assert_eq!(merged.owner.as_deref(), Some("Set<String>"));
+    assert_eq!(merged.path, "Set<String>.witnessTable");
+    assert!(merged.evidence.contains("merged lazy"));
+    assert!(
+        merged.evidence.contains("type `Set<String>`"),
+        "{}",
+        merged.evidence
+    );
+
+    // Generic conformance descriptors: the signature columns before the
+    // type (`where` and its requirement triples) are skipped, and the
+    // protocol's module column is dropped.
+    let dictionary = call(
+        "protocol_conformance_descriptor_for_where_A_Swift_Encodable_B_Swift_Encodable_Swift_Dictionary_A_B_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(dictionary.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(dictionary.receiver_kind, ReceiverKind::Static);
+    assert_eq!(dictionary.member, "conformance");
+    assert_eq!(dictionary.module, "Swift");
+    assert_eq!(dictionary.owner.as_deref(), Some("Swift.Dictionary<A, B>"));
+    assert_eq!(dictionary.path, "Dictionary<A, B>.Encodable.conformance");
+    assert!(
+        dictionary
+            .evidence
+            .contains("generic type `Dictionary<A, B>`"),
+        "{}",
+        dictionary.evidence
+    );
+
+    let array = call(
+        "protocol_conformance_descriptor_for_A_where_A_Swift_Encodable_Swift_Array_A_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(array.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(array.member, "conformance");
+    assert_eq!(array.module, "Swift");
+    assert_eq!(array.owner.as_deref(), Some("Swift.Array<A>"));
+    assert_eq!(array.path, "Array<A>.Encodable.conformance");
+}
+
+#[test]
+fn descriptive_stdlib_generic_owners_reconstruct() {
+    // Printed descriptive identifiers of generic stdlib types carry their
+    // columns flattened (`Swift.Dispatch.DispatchWorkItemFlags` is the
+    // argument of `Array`); the owner is rebuilt with its type arguments.
+    let flags = call("Swift_Array_Dispatch_DispatchWorkItemFlags_witnessTable");
+    assert_eq!(flags.module, "Swift");
+    assert_eq!(flags.owner.as_deref(), Some("Array<DispatchWorkItemFlags>"));
+    assert_eq!(flags.member, "witnessTable");
+    assert_eq!(flags.path, "Array<DispatchWorkItemFlags>.witnessTable");
+
+    let optional = call("Swift_Optional_Swift_String_map_Swift_String");
+    assert_eq!(optional.module, "Swift");
+    assert_eq!(optional.owner.as_deref(), Some("Optional<String>"));
+    assert_eq!(optional.path, "Optional<String>.map");
+    // A bare generic type path has no member column and stays unclaimed.
+    assert!(swift_call_name("Swift_Optional_Swift_String").is_none());
+
+    let nested_dictionary = call("Swift_Dictionary_Swift_String_Swift_Array_Swift_Int_count");
+    assert_eq!(
+        nested_dictionary.owner.as_deref(),
+        Some("Dictionary<String, Array<Int>>")
+    );
+    assert_eq!(
+        nested_dictionary.path,
+        "Dictionary<String, Array<Int>>.count"
+    );
+
+    let set = call("Swift_Set_Swift_String_contains_Swift_String");
+    assert_eq!(set.owner.as_deref(), Some("Set<String>"));
+    assert_eq!(set.path, "Set<String>.contains");
+
+    let nested_array = call("Swift_Array_Swift_Array_FixtureApp_Item_append");
+    assert_eq!(
+        nested_array.owner.as_deref(),
+        Some("Array<Array<FixtureApp.Item>>")
+    );
+    assert_eq!(
+        nested_array.path,
+        "Array<Array<FixtureApp.Item>>.append"
+    );
+
+    // A nested stdlib type that is not a fixed-arity container keeps the
+    // plain printed column join.
+    let variant = call("Swift_Dictionary__Variant_removeValue_forKey");
+    assert_eq!(variant.owner.as_deref(), Some("Dictionary._Variant"));
+    assert_eq!(variant.path, "Dictionary._Variant.removeValue");
+}
+
+#[test]
+fn printed_objc_class_extension_columns_stay_unclaimed() {
+    // `(extension in Dispatch):__C.OS_dispatch_queue.async(group:qos:)`
+    // flattens to `..._Dispatch___C_OS_dispatch_queue_async_group_qos`; the
+    // underscores inside `OS_dispatch_queue` are indistinguishable from the
+    // column separator, so the printed spelling is left to the raw-symbol
+    // path (the mangling carries the class length).
+    for name in [
+        "_extension_in_Dispatch___C_OS_dispatch_queue_async_group_qos",
+        "static_extension_in_Dispatch___C_OS_dispatch_queue_global_qos",
+    ] {
+        assert!(swift_call_name(name).is_none(), "{name}");
+    }
+}

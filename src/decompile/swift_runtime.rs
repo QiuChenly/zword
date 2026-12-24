@@ -2622,11 +2622,15 @@ fn descriptive_call_name(name: &str) -> Option<SwiftCallName> {
             }
             extension_module = Some(module.to_owned());
             rest = tail;
-            // `(extension in M):__C.Class` becomes `..._M___C_Class`: after
-            // the boundary underscore, the Clang type module is `__C`. The
+            // `(extension in M):__C.Class` becomes `..._M___C_Class`. The
             // printed columns of a Clang class name may contain underscores
-            // that cannot be told apart from column separators, so leave
-            // those names to the raw-symbol path.
+            // that `c_identifier` cannot tell apart from column separators:
+            // `__C_OS_dispatch_queue_async` could be the class
+            // `OS_dispatch_queue` with member `async` or the class `OS`
+            // with member `dispatch_queue_async`. The class length is only
+            // in the raw mangling (`So17OS_dispatch_queueC`), so printed
+            // extension names on Clang classes are left to the raw-symbol
+            // path rather than guessed here.
             if rest.starts_with("__C_") {
                 return None;
             }
