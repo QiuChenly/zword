@@ -1188,55 +1188,52 @@ fn rewrite_tokens(tokens: &[Token]) -> Vec<Token> {
     out
 }
 
-/// The end index of the postfix expression that starts at `start` (an
-/// identifier): chains of `(...)` calls, `.name` member accesses and
-/// `[...]` subscripts.
-fn postfix_end(tokens: &[Token], start: usize) -> usize {
-    let mut end = start + 1;
-    loop {
-        match tokens
-            .get(end)
-            .map(|token| (token.kind, token.text.as_str()))
-        {
-            Some((TokenKind::Punct, "(")) => match closing_paren(tokens, end) {
-                Some(close) => end = close,
-                None => break,
-            },
-            Some((TokenKind::Punct, "[")) => {
-                let mut depth = 0i32;
-                let mut index = end;
-                let mut found = None;
-                while let Some(token) = tokens.get(index) {
-                    match token.text.as_str() {
-                        "[" => depth += 1,
-                        "]" => {
-                            depth -= 1;
-                            if depth == 0 {
-                                found = Some(index + 1);
-                                break;
-                            }
+/// One postfix step at `end`: a call `(...)`, a member `.name` / `->name`
+/// or a subscript `[...]`. Returns the index just past it, or `None` when
+/// the token at `end` does not continue a postfix expression.
+fn postfix_step(tokens: &[Token], end: usize) -> Option<usize> {
+    match tokens
+        .get(end)
+        .map(|token| (token.kind, token.text.as_str()))
+    {
+        Some((TokenKind::Punct, "(")) => closing_paren(tokens, end),
+        Some((TokenKind::Punct, "[")) => {
+            let mut depth = 0i32;
+            let mut index = end;
+            while let Some(token) = tokens.get(index) {
+                match token.text.as_str() {
+                    "[" => depth += 1,
+                    "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(index + 1);
                         }
-                        _ => {}
                     }
-                    index += 1;
+                    _ => {}
                 }
-                match found {
-                    Some(close) => end = close,
-                    None => break,
-                }
+                index += 1;
             }
-            Some((TokenKind::Punct, "." | "->")) => {
-                if matches!(
-                    tokens.get(end + 1).map(|token| token.kind),
-                    Some(TokenKind::Ident)
-                ) {
-                    end += 2;
-                } else {
-                    break;
-                }
-            }
-            _ => break,
+            None
         }
+        Some((TokenKind::Punct, "." | "->")) => {
+            if matches!(
+                tokens.get(end + 1).map(|token| token.kind),
+                Some(TokenKind::Ident)
+            ) {
+                Some(end + 2)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The end of the postfix chain continuing at `end` (the token after an
+/// identifier or a parenthesised group).
+fn postfix_after(tokens: &[Token], mut end: usize) -> usize {
+    while let Some(next) = postfix_step(tokens, end) {
+        end = next;
         if end > MAX_TOKENS {
             break;
         }
@@ -1244,19 +1241,33 @@ fn postfix_end(tokens: &[Token], start: usize) -> usize {
     end
 }
 
-/// Rewrite `(T) X` → `T(X)` for a scalar integer/float/typedef `T`. The
-/// operand is the following token: an identifier, number, string/char
-/// literal, a unary prefix `-`/`~`/`!` with its operand, or a parenthesised
-/// group `(expr)`. Returns the tokens consumed from the cast's `(`.
+/// The end index of the postfix expression that starts at `start` (an
+/// identifier): chains of `(...)` calls, `.name` member accesses and
+/// `[...]` subscripts.
+fn postfix_end(tokens: &[Token], start: usize) -> usize {
+    postfix_after(tokens, start + 1)
+}
+
+/// Rewrite `(T) X` → `T(X)` for a scalar integer/float/typedef `T`, unless
+/// the `(` directly follows an operand (`f (int)x` is not a cast).
 fn rewrite_cast(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)> {
-    let (consumed, ty) = cast_at(tokens, open)?;
-    let swift = scalar_type(&ty)?;
     // A cast never follows an operand directly (`f (int)x` is not a cast).
     if let Some(previous) = open.checked_sub(1).and_then(|i| tokens.get(i))
         && ends_operand(previous)
     {
         return None;
     }
+    rewrite_cast_at(tokens, open)
+}
+
+/// [`rewrite_cast`] at a position where an operand is expected: the operand
+/// is an identifier or number, a string/char literal, a unary prefix
+/// `-`/`~`/`!` with its operand, a parenthesised group `(expr)` (with any
+/// trailing postfix chain) or another scalar cast `(T)X`. Returns the
+/// tokens consumed from the cast's `(`.
+fn rewrite_cast_at(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)> {
+    let (consumed, ty) = cast_at(tokens, open)?;
+    let swift = scalar_type(&ty)?;
     let operand_index = open + consumed;
     let operand_token = tokens.get(operand_index)?;
     let space_before = tokens[open].space_before;
@@ -1289,12 +1300,41 @@ fn rewrite_cast(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)> {
             operand_index + 1
         }
         TokenKind::Punct if operand_token.text == "(" => {
-            let close = closing_paren(tokens, operand_index)?;
-            extend_inner(
-                &mut out,
-                rewrite_tokens(&tokens[operand_index + 1..close - 1]),
-            );
-            close
+            // `(T)(U)x`: the operand of the outer cast is a cast itself.
+            if let Some((nested_consumed, nested)) = rewrite_cast_at(tokens, operand_index) {
+                extend_inner(&mut out, nested);
+                operand_index + nested_consumed
+            } else {
+                let close = closing_paren(tokens, operand_index)?;
+                let inner_tokens = &tokens[operand_index + 1..close - 1];
+                let end = postfix_after(tokens, close);
+                if end > close {
+                    // `(T)(expr).field`: the member access applies to the
+                    // group, so a compound group keeps its parentheses
+                    // inside `T(...)`.
+                    if inner_tokens.len() == 1 && inner_tokens[0].kind == TokenKind::Ident {
+                        let mut inner = inner_tokens[0].clone();
+                        inner.space_before = false;
+                        out.push(inner);
+                    } else {
+                        out.push(Token {
+                            kind: TokenKind::Punct,
+                            text: "(".to_owned(),
+                            space_before: false,
+                        });
+                        extend_inner(&mut out, rewrite_tokens(inner_tokens));
+                        out.push(Token {
+                            kind: TokenKind::Punct,
+                            text: ")".to_owned(),
+                            space_before: false,
+                        });
+                    }
+                    extend_inner(&mut out, rewrite_tokens(&tokens[close..end]));
+                } else {
+                    extend_inner(&mut out, rewrite_tokens(inner_tokens));
+                }
+                end
+            }
         }
         TokenKind::Punct if operand_token.text == "*" => {
             // `Int64(*(uint64_t*)(p))`: a raw dereference-cast operand —
@@ -1311,19 +1351,73 @@ fn rewrite_cast(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)> {
             out.push(prefix);
             let value = tokens.get(operand_index + 1)?;
             match value.kind {
-                TokenKind::Ident | TokenKind::Number => {
+                TokenKind::Ident => {
+                    // A postfix operand: `(T)-foo()`, `(T)~a.b`.
+                    let end = postfix_end(tokens, operand_index + 1);
+                    let mut operand = rewrite_tokens(&tokens[operand_index + 1..end]);
+                    if let Some(first) = operand.first_mut() {
+                        first.space_before = false;
+                    }
+                    out.extend(operand);
+                    end
+                }
+                TokenKind::Number => {
                     let mut value = value.clone();
                     value.space_before = false;
                     out.push(value);
                     operand_index + 2
                 }
                 TokenKind::Punct if value.text == "(" => {
-                    let close = closing_paren(tokens, operand_index + 1)?;
-                    extend_inner(
-                        &mut out,
-                        rewrite_tokens(&tokens[operand_index + 2..close - 1]),
-                    );
-                    close
+                    if let Some((nested_consumed, nested)) =
+                        rewrite_cast_at(tokens, operand_index + 1)
+                    {
+                        extend_inner(&mut out, nested);
+                        operand_index + 1 + nested_consumed
+                    } else {
+                        let close = closing_paren(tokens, operand_index + 1)?;
+                        let inner_tokens = &tokens[operand_index + 2..close - 1];
+                        let end = postfix_after(tokens, close);
+                        if inner_tokens.len() == 1 && inner_tokens[0].kind == TokenKind::Ident {
+                            let mut inner = inner_tokens[0].clone();
+                            inner.space_before = false;
+                            if end > close {
+                                // `-(x).field`: the member access binds
+                                // tighter than the prefix; keep the group.
+                                out.push(Token {
+                                    kind: TokenKind::Punct,
+                                    text: "(".to_owned(),
+                                    space_before: false,
+                                });
+                                out.push(inner);
+                                out.push(Token {
+                                    kind: TokenKind::Punct,
+                                    text: ")".to_owned(),
+                                    space_before: false,
+                                });
+                                extend_inner(&mut out, rewrite_tokens(&tokens[close..end]));
+                            } else {
+                                out.push(inner);
+                            }
+                        } else {
+                            // `-(a + b)`: the prefix applies to the whole
+                            // group, so its parentheses are kept.
+                            out.push(Token {
+                                kind: TokenKind::Punct,
+                                text: "(".to_owned(),
+                                space_before: false,
+                            });
+                            extend_inner(&mut out, rewrite_tokens(inner_tokens));
+                            out.push(Token {
+                                kind: TokenKind::Punct,
+                                text: ")".to_owned(),
+                                space_before: false,
+                            });
+                            if end > close {
+                                extend_inner(&mut out, rewrite_tokens(&tokens[close..end]));
+                            }
+                        }
+                        end
+                    }
                 }
                 _ => return None,
             }
@@ -1387,30 +1481,46 @@ fn rewrite_deref_cast_after(
     let space_before = tokens[star].space_before;
     let mut out: Vec<Token> = Vec::new();
     let next_index = if operand.text == "(" {
-        let close = closing_paren(tokens, operand_index)?;
-        let inner_tokens = &tokens[operand_index + 1..close - 1];
-        if inner_tokens.len() == 1 && inner_tokens[0].kind == TokenKind::Ident {
-            out.push(Token {
-                kind: TokenKind::Ident,
-                text: inner_tokens[0].text.clone(),
-                space_before,
-            });
+        // `*(T*)(U)x`: the operand is a cast itself.
+        if let Some((nested_consumed, mut nested)) = rewrite_cast_at(tokens, operand_index) {
+            if let Some(first) = nested.first_mut() {
+                first.space_before = space_before;
+            }
+            out.extend(nested);
+            operand_index + nested_consumed
         } else {
-            out.push(Token {
-                kind: TokenKind::Punct,
-                text: "(".to_owned(),
-                space_before,
-            });
-            extend_inner(&mut out, rewrite_tokens(inner_tokens));
-            out.push(Token {
-                kind: TokenKind::Punct,
-                text: ")".to_owned(),
-                space_before: false,
-            });
+            let close = closing_paren(tokens, operand_index)?;
+            let inner_tokens = &tokens[operand_index + 1..close - 1];
+            let end = postfix_after(tokens, close);
+            if inner_tokens.len() == 1 && inner_tokens[0].kind == TokenKind::Ident {
+                out.push(Token {
+                    kind: TokenKind::Ident,
+                    text: inner_tokens[0].text.clone(),
+                    space_before,
+                });
+            } else {
+                out.push(Token {
+                    kind: TokenKind::Punct,
+                    text: "(".to_owned(),
+                    space_before,
+                });
+                extend_inner(&mut out, rewrite_tokens(inner_tokens));
+                out.push(Token {
+                    kind: TokenKind::Punct,
+                    text: ")".to_owned(),
+                    space_before: false,
+                });
+            }
+            if end > close {
+                // `*(T*)(expr).field`: the member access applies to the
+                // group, before the dereference.
+                extend_inner(&mut out, rewrite_tokens(&tokens[close..end]));
+            }
+            end
         }
-        close
     } else if operand.text == "&" {
-        // `*(uint64_t*)&symbol` — the address of a symbol or variable.
+        // `*(uint64_t*)&symbol` — the address of a symbol or variable (or a
+        // member/subscript chain on one).
         let value = tokens.get(operand_index + 1)?;
         if !matches!(value.kind, TokenKind::Ident) {
             return None;
@@ -1425,16 +1535,29 @@ fn rewrite_deref_cast_after(
             text: "&".to_owned(),
             space_before: false,
         });
-        let mut value = value.clone();
-        value.space_before = false;
-        out.push(value);
+        let end = postfix_end(tokens, operand_index + 1);
+        let mut chain = rewrite_tokens(&tokens[operand_index + 1..end]);
+        if let Some(first) = chain.first_mut() {
+            first.space_before = false;
+        }
+        out.extend(chain);
         out.push(Token {
             kind: TokenKind::Punct,
             text: ")".to_owned(),
             space_before: false,
         });
-        operand_index + 2
-    } else if matches!(operand.kind, TokenKind::Ident | TokenKind::Number) {
+        end
+    } else if operand.kind == TokenKind::Ident {
+        // A postfix chain: `v1`, `foo()`, `a.b`, `arr[i]`; the dereference
+        // applies to the whole chain.
+        let end = postfix_end(tokens, operand_index);
+        let mut base = rewrite_tokens(&tokens[operand_index..end]);
+        if let Some(first) = base.first_mut() {
+            first.space_before = space_before;
+        }
+        out.extend(base);
+        end
+    } else if operand.kind == TokenKind::Number {
         let mut base = operand.clone();
         base.space_before = space_before;
         out.push(base);
@@ -1706,7 +1829,6 @@ pub fn swift_call_labeled(
     out.push(')');
     out
 }
-
 
 /// The Swift argument labels of `selector` padded to `arg_count`: an
 /// argument the selector does not name is `None` (so a truncated call does

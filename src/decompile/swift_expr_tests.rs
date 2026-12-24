@@ -719,7 +719,10 @@ fn selector_literals_pass_through_expressions() {
         swift_expr("Selector(\"has space:\")"),
         "Selector(\"has space:\")"
     );
-    assert_eq!(swift_expr("#selector(openSettings)"), "#selector(openSettings)");
+    assert_eq!(
+        swift_expr("#selector(openSettings)"),
+        "#selector(openSettings)"
+    );
 }
 
 #[test]
@@ -776,4 +779,147 @@ fn selector_calls_use_base_name_and_labels() {
         "app.set(delegate: )".replace("delegate: ", "")
     );
     assert_eq!(swift_selector_call(Some("app"), "", &args(&[])), "app.()");
+}
+
+#[test]
+fn cast_operands_consume_postfix_chains_and_nested_casts() {
+    // A unary prefix applies to the whole postfix operand, not its head.
+    assert_eq!(swift_expr("(int64_t)-foo()"), "Int64(-foo())");
+    assert_eq!(swift_expr("(uint64_t)~v1.field"), "UInt64(~v1.field)");
+    assert_eq!(swift_expr("(int64_t)!flag()"), "Int64(!flag())");
+    // A prefix over a parenthesised group keeps the group's parentheses so
+    // it still applies to the whole sum.
+    assert_eq!(swift_expr("(int64_t)-(a + b)"), "Int64(-(a + b))");
+    assert_eq!(swift_expr("(uint64_t)~(a | b)"), "UInt64(~(a | b))");
+    assert_eq!(swift_expr("(int64_t)-(x)"), "Int64(-x)");
+    assert_eq!(
+        swift_expr("(int64_t)-(a + b).field"),
+        "Int64(-(a + b).field)"
+    );
+    // A member access after a parenthesised group binds to the group.
+    assert_eq!(swift_expr("(int64_t)(a + b).field"), "Int64((a + b).field)");
+    assert_eq!(swift_expr("(int64_t)(x).field"), "Int64(x.field)");
+    assert_eq!(swift_expr("(int64_t)(x)()"), "Int64(x())");
+    // Nested scalar casts are rewritten inside out, not left behind.
+    assert_eq!(swift_expr("(int64_t)(uint64_t)x"), "Int64(UInt64(x))");
+    assert_eq!(
+        swift_expr("(int64_t)(uint64_t)(x + 1)"),
+        "Int64(UInt64(x + 1))"
+    );
+    assert_eq!(swift_expr("(int64_t)-(uint64_t)x"), "Int64(-UInt64(x))");
+    assert_eq!(
+        swift_expr("(int64_t)*(uint64_t*)(uint64_t)x"),
+        "Int64(UInt64(x).pointee)"
+    );
+    // A rewritten operand keeps the spacing that preceded the cast.
+    assert_eq!(
+        swift_expr("foo(a, *(uint64_t*)(uint64_t)x)"),
+        "foo(a, UInt64(x).pointee)"
+    );
+    // Non-cast groups and binary operators are unchanged.
+    assert_eq!(swift_expr("(uint64_t)(v1 + 8)"), "UInt64(v1 + 8)");
+    assert_eq!(swift_expr("(uint64_t)x * y"), "UInt64(x) * y");
+    assert_eq!(swift_expr("(uint64_t)x < y"), "UInt64(x) < y");
+}
+
+#[test]
+fn deref_cast_operands_consume_postfix_chains() {
+    // `*(T*)a.b` dereferences the member chain `a.b`, not `a`.
+    assert_eq!(
+        swift_expr("*(uint64_t*)self.settings"),
+        "self.settings.pointee"
+    );
+    assert_eq!(swift_expr("*(uint64_t*)v1->field"), "v1->field.pointee");
+    assert_eq!(swift_expr("*(uint64_t*)arr[i]"), "arr[i].pointee");
+    assert_eq!(swift_expr("*(uint64_t*)foo()"), "foo().pointee");
+    assert_eq!(
+        swift_expr("*(uint64_t*)foo((int64_t)x)"),
+        "foo(Int64(x)).pointee"
+    );
+    assert_eq!(swift_expr("*(uint64_t*)a.b + 1"), "a.b.pointee + 1");
+    // An address-of operand keeps its chain inside the address form.
+    assert_eq!(swift_expr("*(uint64_t*)&obj.field"), "(&obj.field).pointee");
+    assert_eq!(swift_expr("*(uint64_t*)&v1[0]"), "(&v1[0]).pointee");
+    // A member access after a parenthesised operand comes before `.pointee`.
+    assert_eq!(
+        swift_expr("*(uint64_t*)(a + b).field"),
+        "(a + b).field.pointee"
+    );
+    assert_eq!(swift_expr("*(uint64_t*)(x).field"), "x.field.pointee");
+    // Multiplication and non-deref uses stay as they are.
+    assert_eq!(swift_expr("x * (uint64_t*)p"), "x * (uint64_t*)p");
+    assert_eq!(swift_expr("*(uint64_t*)v1"), "v1.pointee");
+}
+
+#[test]
+fn pointee_bases_and_chains_stay_stable() {
+    // A computed base keeps its parentheses; it is not lifted.
+    assert_eq!(swift_expr("(rsp - 0x68).pointee"), "(rsp - 0x68).pointee");
+    assert_eq!(
+        swift_expr("(rsp - 0x68).pointee + 1"),
+        "(rsp - 0x68).pointee + 1"
+    );
+    // A double dereference keeps the inner parenthesised base and is not
+    // collapsed to a bare chain.
+    assert_eq!(
+        swift_expr("*(uint64_t*)(*(uint64_t*)(v1))"),
+        "(v1.pointee).pointee"
+    );
+    assert_eq!(
+        swift_expr("*(uint64_t*)(*(uint64_t*)(rsp - 0x68))"),
+        "((rsp - 0x68).pointee).pointee"
+    );
+    // Already-Swift chains pass through verbatim.
+    assert_eq!(swift_expr("v1.pointee.pointee"), "v1.pointee.pointee");
+    assert_eq!(
+        swift_expr("(self.settings).pointee"),
+        "(self.settings).pointee"
+    );
+    assert_eq!(swift_expr("self.settings.pointee"), "self.settings.pointee");
+    assert_eq!(
+        swift_expr("self.settings.pointee.pointee"),
+        "self.settings.pointee.pointee"
+    );
+}
+
+#[test]
+fn generic_type_paths_pass_through_untouched() {
+    for text in [
+        "Array<Array<FixtureApp.Entry>>.witnessTable()",
+        "Array<FixtureApp.Entry>.witnessTable()",
+        "Dictionary<String, Array<FixtureApp.Entry>>.witnessTable()",
+        "Swift.Array<Swift.Array<FixtureKit.Item>>.witnessTable()",
+        "Array<(FixtureApp.Entry)>.witnessTable()",
+        "FixtureApp.Holder<FixtureApp.Thing>.witnessTable()",
+        "Array<Array<FixtureApp.Entry>>(x)",
+        "Array<Array<FixtureApp.Entry>>.init()",
+    ] {
+        assert_eq!(swift_expr(text), text, "input {text}");
+    }
+}
+
+#[test]
+fn selector_literals_stay_unchanged_in_any_position() {
+    for text in [
+        "let sel = Selector(\"setDelegate:\")",
+        "return #selector(setDelegate:)",
+        "obj.performSelector(#selector(FixtureApp.run), with: nil)",
+        "foo(Selector(\"initWithFrame:\"), #selector(fixtureRun))",
+        "[Selector(\"a:b:\"), #selector(c:)]",
+        "cond ? #selector(a:) : Selector(\"b:c:\")",
+        "Selector(\"setDelegate:\") == sel",
+        "sel == #selector(run)",
+        "Selector(\"a:\").hash",
+        "#selector(foo:bar:)",
+    ] {
+        assert_eq!(swift_expr(text), text, "input {text}");
+    }
+    assert_eq!(
+        swift_decl("return #selector(setDelegate:);"),
+        "return #selector(setDelegate:)"
+    );
+    assert_eq!(
+        swift_decl("SEL sel = Selector(\"setDelegate:\");"),
+        "let sel: Selector = Selector(\"setDelegate:\")"
+    );
 }
