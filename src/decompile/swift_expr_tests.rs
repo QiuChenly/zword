@@ -923,3 +923,143 @@ fn selector_literals_stay_unchanged_in_any_position() {
         "let sel: Selector = Selector(\"setDelegate:\")"
     );
 }
+
+#[test]
+fn closure_and_function_metadata_types_convert() {
+    assert_eq!(
+        swift_type_from_metadata("([FixtureApp.AppItem]) -> ()").as_deref(),
+        Some("([FixtureApp.AppItem]) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int) async throws -> Swift.Bool").as_deref(),
+        Some("(Int) async throws -> Bool")
+    );
+    assert_eq!(
+        swift_type_from_metadata("((Swift.Int) -> ())?").as_deref(),
+        Some("((Int) -> ())?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("@Sendable (Swift.Int) -> ()").as_deref(),
+        Some("@Sendable (Int) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("FixtureApp.AppItem?").as_deref(),
+        Some("FixtureApp.AppItem?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Int?").as_deref(),
+        Some("Int?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Int??").as_deref(),
+        Some("Int??")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<FixtureApp.AppItem>").as_deref(),
+        Some("FixtureApp.AppItem?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<(Swift.Int) -> ()>").as_deref(),
+        Some("((Int) -> ())?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<Swift.Optional<(Swift.Int) -> ()>>").as_deref(),
+        Some("((Int) -> ())??")
+    );
+    assert_eq!(
+        swift_type_from_metadata("() -> ()").as_deref(),
+        Some("() -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int, Swift.String) -> Swift.Bool").as_deref(),
+        Some("(Int, String) -> Bool")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(label: Swift.Int, other: Swift.Bool) -> ()").as_deref(),
+        Some("(label: Int, other: Bool) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int) throws(Swift.Error) -> ()").as_deref(),
+        Some("(Int) throws(Error) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int) async -> Swift.Int").as_deref(),
+        Some("(Int) async -> Int")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int) -> Swift.Bool?").as_deref(),
+        Some("(Int) -> Bool?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("@Sendable ((Swift.Int) -> ())?").as_deref(),
+        Some("@Sendable ((Int) -> ())?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(@escaping (Swift.Int) -> ()) -> ()").as_deref(),
+        Some("(@escaping (Int) -> ()) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(inout Swift.Int) -> ()").as_deref(),
+        Some("(inout Int) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("((Swift.Int) -> ()) -> ()").as_deref(),
+        Some("((Int) -> ()) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("@convention(block) () -> ()").as_deref(),
+        Some("@convention(block) () -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("@Swift.MainActor (Swift.Int) -> ()").as_deref(),
+        Some("@Swift.MainActor (Int) -> ()")
+    );
+    assert_eq!(
+        swift_type_from_metadata("[[Swift.Int]]").as_deref(),
+        Some("[[Int]]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("[Swift.String: [FixtureApp.AppItem]]").as_deref(),
+        Some("[String: [FixtureApp.AppItem]]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("[(Swift.Int) -> ()]").as_deref(),
+        Some("[(Int) -> ()]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int) -> (Swift.Bool, Swift.String)").as_deref(),
+        Some("(Int) -> (Bool, String)")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<() -> ()>").as_deref(),
+        Some("(() -> ())?")
+    );
+}
+
+#[test]
+fn malformed_closure_metadata_types_are_none() {
+    assert_eq!(swift_type_from_metadata("() ->"), None);
+    assert_eq!(swift_type_from_metadata("-> ()"), None);
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int) async foo -> ()"),
+        None
+    );
+    assert_eq!(swift_type_from_metadata("@Sendable"), None);
+    assert_eq!(swift_type_from_metadata("@ (Swift.Int) -> ()"), None);
+    assert_eq!(swift_type_from_metadata("(Swift.Int -> ()"), None);
+    assert_eq!(swift_type_from_metadata("(Swift.Int, ) -> ()"), None);
+    assert_eq!(swift_type_from_metadata("[]"), None);
+    assert_eq!(
+        swift_type_from_metadata("[Swift.String: Swift.Int: Swift.Bool]"),
+        None
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Array<(Swift.Int) -> ()"),
+        None
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int) throws(Swift.Error -> ()"),
+        None
+    );
+    assert_eq!(swift_type_from_metadata("?"), None);
+}

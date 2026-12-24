@@ -364,7 +364,13 @@ fn split_top_level(text: &str, separator: char) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
-    for (index, ch) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        // `->` is an arrow, not a closing angle bracket.
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '>') {
+            chars.next();
+            continue;
+        }
         match ch {
             '(' | '<' | '[' => depth += 1,
             ')' | '>' | ']' => {
@@ -691,6 +697,18 @@ fn swift_const_pointer(text: &str) -> Option<String> {
 /// * a bare name is kept (`AppDelegate`, `Int`);
 /// * tuple types keep labels (`(left: Swift.Int, right: Swift.Int)` →
 ///   `(left: Int, right: Int)`, `()` → `()`);
+/// * a function/closure type converts its parameters, effect clause and
+///   result and keeps the arrow (`(Swift.Int) async throws -> Swift.Bool` →
+///   `(Int) async throws -> Bool`, `([FixtureApp.AppItem]) -> ()` →
+///   `([FixtureApp.AppItem]) -> ()`, `((Swift.Int) -> ())?` →
+///   `((Int) -> ())?`); `inout` parameters and leading attributes
+///   (`@Sendable`, `@escaping`, `@convention(block)`, `@Module.Actor`) are
+///   kept as written;
+/// * optional suffixes `T?` / `T!` and collection shorthand `[T]` /
+///   `[K: V]` convert like the `Swift.Optional` / `Swift.Array` /
+///   `Swift.Dictionary` generic forms (a function type wrapped by an
+///   optional is parenthesised: `Swift.Optional<(Swift.Int) -> ()>` →
+///   `((Int) -> ())?`);
 /// * a protocol composition `A & B` → `any A & B`;
 /// * metatypes keep `.Type` / `.Protocol`.
 ///
@@ -716,6 +734,62 @@ fn metadata_type(text: &str, depth: usize) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
         return None;
+    }
+    // Leading attributes on a type (`@Sendable`, `@escaping`,
+    // `@autoclosure`, `@convention(block)`, `@Module.Actor`): kept as
+    // written, with any trailing parenthesised argument.
+    if text.starts_with('@') {
+        let mut rest = text;
+        let mut attributes: Vec<&str> = Vec::new();
+        while rest.starts_with('@') {
+            if attributes.len() >= 4 {
+                return None;
+            }
+            let (attribute, after) = take_leading_attribute(rest)?;
+            attributes.push(attribute);
+            rest = after.trim_start();
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let converted = metadata_type(rest, depth + 1)?;
+        return Some(format!("{} {converted}", attributes.join(" ")));
+    }
+    // Function/closure type `(params) [async] [throws[(E)]] -> result`.
+    if let Some((left, right)) = split_top_level_arrow(text) {
+        let left = left.trim();
+        let right = right.trim();
+        if left.is_empty() || right.is_empty() {
+            return None;
+        }
+        let (params_inner, effects_text) = take_paren_group(left)?;
+        let params = if params_inner.trim().is_empty() {
+            "()".to_owned()
+        } else {
+            let items = split_top_level(params_inner, ',')?;
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(format_parameter(item, depth)?);
+            }
+            format!("({})", parts.join(", "))
+        };
+        let effects = metadata_effects(effects_text.trim(), depth)?;
+        let result = metadata_type(right, depth + 1)?;
+        let clause = if effects.is_empty() {
+            String::new()
+        } else {
+            format!(" {effects}")
+        };
+        return Some(format!("{params}{clause} -> {result}"));
+    }
+    // Optional / implicitly unwrapped optional suffix: `T?`, `T!`.
+    if let Some(suffix) = text.chars().last().filter(|ch| matches!(ch, '?' | '!')) {
+        let base = text[..text.len() - suffix.len_utf8()].trim_end();
+        if base.is_empty() {
+            return None;
+        }
+        let converted = metadata_type(base, depth + 1)?;
+        return Some(optional_suffix(&converted, suffix));
     }
     // Tuple type: `(a, b)`, `(label: a, b)`, `()`.
     if text.starts_with('(') {
@@ -747,6 +821,26 @@ fn metadata_type(text: &str, depth: usize) -> Option<String> {
             }
         }
         return Some(format!("({})", parts.join(", ")));
+    }
+    // Collection shorthand: `[T]` or `[K: V]`.
+    if text.starts_with('[') {
+        if !text.ends_with(']') {
+            return None;
+        }
+        let inner = text[1..text.len() - 1].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        let parts = split_top_level(inner, ':')?;
+        return match parts.as_slice() {
+            [only] => Some(format!("[{}]", metadata_type(only.trim(), depth + 1)?)),
+            [key, value] => Some(format!(
+                "[{}: {}]",
+                metadata_type(key.trim(), depth + 1)?,
+                metadata_type(value.trim(), depth + 1)?
+            )),
+            _ => None,
+        };
     }
     // A metatype suffix stays.
     if let Some(base) = text.strip_suffix(".Type") {
@@ -783,8 +877,8 @@ fn metadata_type(text: &str, depth: usize) -> Option<String> {
         let (module, name) = split_module_name(base)?;
         if module == Some("Swift") {
             return match (name, converted.as_slice()) {
-                ("Optional", [only]) => Some(format!("{only}?")),
-                ("ImplicitlyUnwrappedOptional", [only]) => Some(format!("{only}!")),
+                ("Optional", [only]) => Some(optional_suffix(only, '?')),
+                ("ImplicitlyUnwrappedOptional", [only]) => Some(optional_suffix(only, '!')),
                 ("Array", [only]) => Some(format!("[{only}]")),
                 ("ArraySlice", [only]) => Some(format!("ArraySlice<{only}>")),
                 ("ContiguousArray", [only]) => Some(format!("ContiguousArray<{only}>")),
@@ -839,6 +933,209 @@ fn metadata_type(text: &str, depth: usize) -> Option<String> {
     }
 }
 
+/// Append an optional marker to a converted type, parenthesising a function
+/// type so `(Int) -> ()` becomes `((Int) -> ())?` and not `(Int) -> ()?`.
+fn optional_suffix(converted: &str, suffix: char) -> String {
+    if split_top_level_arrow(converted).is_some() {
+        format!("({converted}){suffix}")
+    } else {
+        format!("{converted}{suffix}")
+    }
+}
+
+/// Read one leading type attribute `@Name[.Name...][(args)]` from `text`
+/// (which starts with `@`): returns the attribute text verbatim and the
+/// rest of the text. `None` for a malformed or unterminated attribute.
+fn take_leading_attribute(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'@') {
+        return None;
+    }
+    let mut end = 1usize;
+    loop {
+        let start = end;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        if end < bytes.len() && bytes[end] == b'.' {
+            end += 1;
+            continue;
+        }
+        break;
+    }
+    // An attribute argument list `(...)`: balanced, non-empty, identifier
+    // text only (`@convention(block)`).
+    if bytes.get(end) == Some(&b'(') {
+        let mut depth = 0i32;
+        let mut index = end;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        index += 1;
+                        break;
+                    }
+                }
+                b if b.is_ascii_control() => return None,
+                _ => {}
+            }
+            index += 1;
+        }
+        if depth != 0 || index > bytes.len() {
+            return None;
+        }
+        let inner = &text[end + 1..index - 1];
+        if inner.trim().is_empty()
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b' '))
+        {
+            return None;
+        }
+        end = index;
+    }
+    Some((&text[..end], &text[end..]))
+}
+
+/// Split `text` at its first top-level `->` (outside `()`, `<>`, `[]`).
+/// `None` when there is no top-level arrow or the brackets are unbalanced.
+fn split_top_level_arrow(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'-' && bytes.get(index + 1) == Some(&b'>') {
+            if depth == 0 {
+                return Some((&text[..index], &text[index + 2..]));
+            }
+            // An arrow inside brackets is not a closing angle bracket.
+            index += 2;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b'<' | b'[' => depth += 1,
+            b')' | b'>' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Split a parenthesised group at the start of `text`: `(inner, rest)`.
+fn take_paren_group(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[1..index], &text[index + 1..]));
+                }
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Convert one function-type parameter: `label: Type`, `inout Type` or
+/// `Type`.
+fn format_parameter(item: &str, depth: usize) -> Option<String> {
+    let item = item.trim();
+    if item.is_empty() {
+        return None;
+    }
+    match split_label(item) {
+        Some((label, rest)) => {
+            if !is_identifier(label) {
+                return None;
+            }
+            Some(format!(
+                "{label}: {}",
+                metadata_parameter(rest.trim(), depth)?
+            ))
+        }
+        None => metadata_parameter(item, depth),
+    }
+}
+
+/// Convert a parameter's type, keeping an `inout` marker in front of it.
+fn metadata_parameter(text: &str, depth: usize) -> Option<String> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("inout")
+        && rest.starts_with(|ch: char| ch.is_whitespace())
+    {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(format!("inout {}", metadata_type(rest, depth + 1)?));
+    }
+    metadata_type(text, depth + 1)
+}
+
+/// Convert a function type's effect clause before the arrow: empty,
+/// `async`, `throws`, `throws(Error)` or `rethrows` (in the order written,
+/// joined by single spaces). `None` for any other word.
+fn metadata_effects(text: &str, depth: usize) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        if out.len() >= 3 {
+            return None;
+        }
+        let word_end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(rest.len());
+        if word_end == 0 {
+            return None;
+        }
+        let word = &rest[..word_end];
+        let after = rest[word_end..].trim_start();
+        match word {
+            "async" => {
+                out.push("async".to_owned());
+                rest = after;
+            }
+            "rethrows" => {
+                out.push("rethrows".to_owned());
+                rest = after;
+            }
+            "throws" => {
+                if after.starts_with('(') {
+                    let (inner, remainder) = take_paren_group(after)?;
+                    let converted = metadata_type(inner.trim(), depth + 1)?;
+                    out.push(format!("throws({converted})"));
+                    rest = remainder.trim_start();
+                } else {
+                    out.push("throws".to_owned());
+                    rest = after;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out.join(" "))
+}
+
 /// Split `Module.Name` at the last dot: `(Some(module), name)` or
 /// `(None, bare)`; `None` for empty parts or a dotted tail that is not an
 /// identifier.
@@ -862,7 +1159,13 @@ fn split_module_name(text: &str) -> Option<(Option<&str>, &str)> {
 /// Split a tuple element `label: Type` at its first top-level `:`.
 fn split_label(item: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
-    for (index, ch) in item.char_indices() {
+    let mut chars = item.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        // `->` is an arrow, not a closing angle bracket.
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '>') {
+            chars.next();
+            continue;
+        }
         match ch {
             '(' | '<' | '[' => depth += 1,
             ')' | '>' | ']' => depth -= 1,
