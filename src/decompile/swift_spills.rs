@@ -1,11 +1,13 @@
 //! Stack-slot spill aliases for the Swift source renderer.
 //!
 //! The emitter spills a value into a stack slot (`*(uint64_t*)(rsp - 0x68) =
-//! v25`) and later reloads it (`objc_msgSend(*(uint64_t*)(rsp - 0x68),
-//! "labelColor")`). Swift source has no such unnamed slot: the reload is a
-//! use of the spilled value. Slots may be written several times, so each
-//! read is resolved to the nearest preceding store of the same slot in the
-//! same brace depth. That store's value may be spelled by a plain local
+//! v25` on x86_64, `*(uint64_t*)(sp - 0x70) = v9` on AArch64) and later
+//! reloads it (`objc_msgSend(*(uint64_t*)(rsp - 0x68), "labelColor")`).
+//! Swift source has no such unnamed slot: the reload is a use of the spilled
+//! value. Slots may be written several times, so each read is resolved to
+//! the nearest preceding store of the same slot in the same brace depth.
+//! The slot key keeps the stack-pointer base (`rsp-0x68` and `sp-0x68` are
+//! distinct slots). That store's value may be spelled by a plain local
 //! (`vN`) only when the local is never assigned again as a plain statement
 //! and the store is unconditional. A slot with exactly one unconditional
 //! store at an outer or equal scope aliases every later read at that depth
@@ -14,11 +16,14 @@
 //! `do`, `goto`, `return`, `break`, `continue`, labels, or any brace)
 //! between the store and the read.
 //!
-//! Only the text the emitter printed is used: the store line, the slot
-//! width (`uint64_t`), and the stored name. Anything else (a computed
-//! value, a slot read before any store, a branch between store and read,
-//! a reassigned local) stays as printed. Rewrites preserve the covered
-//! tokens' origins so provenance stays complete.
+//! Two-word values spilled into adjacent slots (`rsp - 0x90` and `rsp - 0x88`)
+//! are independent slots: each aliases its own single-write store, so a
+//! later read naming both slots resolves both. Only the text the emitter
+//! printed is used: the store line, the slot width (`uint64_t`), and the
+//! stored name. Anything else (a computed value, a slot read before any
+//! store, a branch between store and read, a reassigned local) stays as
+//! printed. Rewrites preserve the covered tokens' origins so provenance
+//! stays complete.
 
 use super::origin::{Basis, OriginId};
 use super::tokens::{Token, TokenKind};
@@ -382,8 +387,8 @@ fn preceded_by_bare_control(lines: &[SourceLine], index: usize) -> bool {
     matches!(first_word(head), "if" | "else" | "while" | "for" | "do" | "switch")
 }
 
-/// `*(uint64_t*)(rsp - 0x68)` on a store's left side → the slot text
-/// `rsp - 0x68`.
+/// `*(uint64_t*)(rsp - 0x68)` or `*(uint64_t*)(sp - 0x70)` on a store's
+/// left side → the slot text `rsp - 0x68` / `sp - 0x70`.
 fn parse_slot_store(lhs: &str) -> Option<String> {
     let after = lhs
         .strip_prefix("*(uint64_t*)")
@@ -391,10 +396,17 @@ fn parse_slot_store(lhs: &str) -> Option<String> {
     let inner = after.strip_prefix('(')?.strip_suffix(')')?;
     let inner = inner.trim();
     let (base, offset) = inner.rsplit_once("- ")?;
-    if base.trim() != "rsp" || !is_hex_offset(offset.trim()) {
+    if !is_stack_base(base.trim()) || !is_hex_offset(offset.trim()) {
         return None;
     }
     Some(inner.to_owned())
+}
+
+/// Stack pointer register names printed in slot addresses. x86_64 uses
+/// `rsp`; AArch64 uses `sp`. The base stays part of the normalized slot key,
+/// so `rsp-0x70` and `sp-0x70` never collide.
+fn is_stack_base(text: &str) -> bool {
+    matches!(text, "rsp" | "sp")
 }
 
 fn is_hex_offset(text: &str) -> bool {
@@ -423,8 +435,9 @@ fn is_plain_local(text: &str) -> bool {
     }
     const RESERVED: &[&str] = &[
         "rsp", "rbp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
-        "r12", "r13", "r14", "r15", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8",
-        "x9", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "self",
+        "r12", "r13", "r14", "r15", "sp", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+        "x8", "x9", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28",
+        "x29", "x30", "self",
     ];
     !RESERVED.contains(&text)
 }

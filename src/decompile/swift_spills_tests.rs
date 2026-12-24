@@ -281,3 +281,119 @@ fn reads_of_other_slots_and_store_left_sides_stay() {
     assert_eq!(rewrite_spill_reads(&mut single), 1);
     assert_eq!(single[1].text, "uint64_t *v6 = (uint64_t *)(v5 + 0x10);");
 }
+
+#[test]
+fn arm64_sp_slots_alias_like_rsp_slots() {
+    // AArch64 spills use `sp - 0xNN`; a single unconditional store aliases
+    // its later reads.
+    let mut lines = vec![
+        line("*(uint64_t*)(sp - 0x70) = v9;", 1),
+        line("uint64_t v10 = objc_msgSend(*(uint64_t*)(sp - 0x70), \"description\");", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut lines), 1);
+    assert_eq!(lines[0].text, "*(uint64_t*)(sp - 0x70) = v9;");
+    assert_eq!(
+        lines[1].text,
+        "uint64_t v10 = objc_msgSend(v9, \"description\");"
+    );
+
+    // `*(uint64_t *)` spacing is accepted on both store and read.
+    let mut spaced = vec![
+        line("*(uint64_t *)(sp - 0x70) = v9;", 1),
+        line("uint64_t v10 = *(uint64_t *)(sp - 0x70);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut spaced), 1);
+    assert_eq!(spaced[1].text, "uint64_t v10 = v9;");
+
+    // Multi-write sp slots resolve to the nearest preceding store, and a
+    // loop-local sp store does not leak past its brace.
+    let mut twice = vec![
+        line("*(uint64_t*)(sp - 0x70) = v1;", 1),
+        line("*(uint64_t*)(sp - 0x70) = v2;", 2),
+        line("uint64_t v3 = *(uint64_t*)(sp - 0x70);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut twice), 1);
+    assert_eq!(twice[2].text, "uint64_t v3 = v2;");
+
+    let mut looped = vec![
+        line("while (v1 != 0) {", 1),
+        line("    *(uint64_t*)(sp - 0x70) = v2;", 2),
+        line("}", 3),
+        line("uint64_t v3 = *(uint64_t*)(sp - 0x70);", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut looped), 0);
+    assert_eq!(looped[3].text, "uint64_t v3 = *(uint64_t*)(sp - 0x70);");
+}
+
+#[test]
+fn rsp_and_sp_slots_with_the_same_offset_do_not_collide() {
+    // The same offset on `rsp` and `sp` are different slots.
+    let mut mixed = vec![
+        line("*(uint64_t*)(rsp - 0x70) = v1;", 1),
+        line("*(uint64_t*)(sp - 0x70) = v2;", 2),
+        line("uint64_t v3 = *(uint64_t*)(rsp - 0x70);", 3),
+        line("uint64_t v4 = *(uint64_t*)(sp - 0x70);", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut mixed), 2);
+    assert_eq!(mixed[2].text, "uint64_t v3 = v1;");
+    assert_eq!(mixed[3].text, "uint64_t v4 = v2;");
+
+    // An sp store never aliases an rsp read when only one base is written.
+    let mut rsp_only = vec![
+        line("*(uint64_t*)(rsp - 0x70) = v1;", 1),
+        line("uint64_t v3 = *(uint64_t*)(sp - 0x70);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut rsp_only), 0);
+    assert_eq!(rsp_only[1].text, "uint64_t v3 = *(uint64_t*)(sp - 0x70);");
+
+    // Non-stack bases with the same offset are never slots.
+    let mut other_base = vec![
+        line("*(uint64_t*)(rbp - 0x70) = v1;", 1),
+        line("uint64_t v3 = *(uint64_t*)(rbp - 0x70);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut other_base), 0);
+}
+
+#[test]
+fn two_word_slot_pairs_alias_independently() {
+    // A two-word value spilled into adjacent slots: each slot aliases its
+    // own store, and a read naming both resolves both.
+    let mut pair = vec![
+        line("*(uint64_t*)(rsp - 0x90) = v34;", 1),
+        line("*(uint64_t*)(rsp - 0x88) = v35;", 2),
+        line(
+            "uint64_t v40 = String._bridgeToObjectiveC(*(uint64_t*)(rsp - 0x90), *(uint64_t*)(rsp - 0x88));",
+            3,
+        ),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut pair), 1);
+    assert_eq!(pair[0].text, "*(uint64_t*)(rsp - 0x90) = v34;");
+    assert_eq!(pair[1].text, "*(uint64_t*)(rsp - 0x88) = v35;");
+    assert_eq!(
+        pair[2].text,
+        "uint64_t v40 = String._bridgeToObjectiveC(v34, v35);"
+    );
+
+    // The second word reassigned later leaves the pair unaliased as a whole
+    // only for that slot: the first word still resolves.
+    let mut half_reassigned = vec![
+        line("*(uint64_t*)(rsp - 0x90) = v34;", 1),
+        line("*(uint64_t*)(rsp - 0x88) = v35;", 2),
+        line("uint64_t v40 = f(*(uint64_t*)(rsp - 0x90), *(uint64_t*)(rsp - 0x88));", 3),
+        line("v35 = v36;", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut half_reassigned), 1);
+    assert_eq!(
+        half_reassigned[2].text,
+        "uint64_t v40 = f(v34, *(uint64_t*)(rsp - 0x88));"
+    );
+
+    // A two-word pair on arm64 `sp` slots behaves the same.
+    let mut arm = vec![
+        line("*(uint64_t*)(sp - 0x90) = v34;", 1),
+        line("*(uint64_t *)(sp - 0x88) = v35;", 2),
+        line("uint64_t v40 = f(*(uint64_t*)(sp - 0x90), *(uint64_t *)(sp - 0x88));", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut arm), 1);
+    assert_eq!(arm[2].text, "uint64_t v40 = f(v34, v35);");
+}
