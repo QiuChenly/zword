@@ -3,89 +3,134 @@
 //! The emitter spills a value into a stack slot (`*(uint64_t*)(rsp - 0x68) =
 //! v25`) and later reloads it (`objc_msgSend(*(uint64_t*)(rsp - 0x68),
 //! "labelColor")`). Swift source has no such unnamed slot: the reload is a
-//! use of the spilled value. When a slot is written exactly once in the
-//! function with a plain local (`vN`), and that local is never assigned
-//! again, every later read of the same slot on a later line can be spelled
-//! by that local.
+//! use of the spilled value. Slots may be written several times, so each
+//! read is resolved to the nearest preceding store of the same slot in the
+//! same brace depth. That store's value may be spelled by a plain local
+//! (`vN`) only when the local is never assigned again as a plain statement
+//! and the store is unconditional. A slot with exactly one unconditional
+//! store at an outer or equal scope aliases every later read at that depth
+//! (the write dominates); a slot written more than once requires no
+//! control-flow boundary line (`if`, `else`, `while`, `for`, `switch`,
+//! `do`, `goto`, `return`, `break`, `continue`, labels, or any brace)
+//! between the store and the read.
 //!
 //! Only the text the emitter printed is used: the store line, the slot
 //! width (`uint64_t`), and the stored name. Anything else (a computed
-//! value, a slot written more than once, a read before the store, a
-//! reassigned local) stays as printed. Rewrites preserve the covered
+//! value, a slot read before any store, a branch between store and read,
+//! a reassigned local) stays as printed. Rewrites preserve the covered
 //! tokens' origins so provenance stays complete.
 
 use super::origin::{Basis, OriginId};
 use super::tokens::{Token, TokenKind};
 use super::SourceLine;
 
-/// Rewrite single-write stack-slot reloads to the stored local. Returns the
+/// Rewrite dominating stack-slot reloads to the stored local. Returns the
 /// number of lines changed.
 pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
-    // Slot key: the inner text of the parenthesised address with spaces
-    // removed (`rsp-0x68`). Collected from plain store lines.
-    let mut writes: Vec<SlotWrite> = Vec::new();
-    let mut unusable: Vec<String> = Vec::new();
+    let mut meta: Vec<LineMeta> = Vec::with_capacity(lines.len());
+    let mut stores: Vec<SlotStore> = Vec::new();
+    let mut depth = 0i32;
     for (index, line) in lines.iter().enumerate() {
-        let text = line.text.trim();
-        let body = text.trim_end_matches(';').trim_end();
-        let Some((lhs, rhs)) = body.split_once(" = ") else {
-            continue;
-        };
-        let lhs = lhs.trim();
-        let Some(slot) = parse_slot_store(lhs) else {
-            continue;
-        };
-        let key = normalize_slot(&slot);
-        let rhs = rhs.trim();
-        if !is_plain_local(rhs) {
-            if !unusable.contains(&key) {
-                unusable.push(key);
-            }
-            continue;
-        }
-        if let Some(existing) = writes.iter_mut().find(|write| write.key == key) {
-            existing.multiple = true;
-        } else {
-            let _ = slot;
-            writes.push(SlotWrite {
-                key,
-                value: rhs.to_owned(),
+        let text = line.text.as_str();
+        let trimmed = text.trim();
+        let before = depth;
+        let (opens, closes) = brace_delta(text);
+        let boundary = is_control_boundary(trimmed);
+        let hard_boundary = is_hard_boundary(trimmed);
+        let mut rhs_start = None;
+        if let Some(parts) = parse_store_line(text) {
+            rhs_start = Some(parts.rhs_start);
+            stores.push(SlotStore {
+                key: parts.key,
+                value: parts.value,
                 line: index,
-                multiple: false,
+                depth: before,
+                conditional: preceded_by_bare_control(lines, index),
+                reassigned: false,
             });
         }
+        depth = (depth + opens - closes).max(0);
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        meta.push(LineMeta {
+            depth: before,
+            boundary,
+            hard_boundary,
+            rhs_start,
+            compact,
+        });
     }
-    writes.retain(|write| !write.multiple && !unusable.contains(&write.key));
-    if writes.is_empty() {
+    if stores.is_empty() {
         return 0;
     }
-    // A local assigned again after its declaration is not a stable name.
-    let reassigned: Vec<&str> = lines
-        .iter()
-        .filter_map(|line| {
-            let text = line.text.trim();
-            let (name, _) = text.split_once(" = ")?;
-            let name = name.trim();
-            is_plain_local(name).then_some(name)
-        })
-        .collect();
-    writes.retain(|write| {
-        !reassigned
-            .iter()
-            .any(|name| *name == write.value.as_str() && lines_is_assignment_after(lines, write, name))
-    });
-    if writes.is_empty() {
-        return 0;
+    // A local assigned again as a plain statement after its store no longer
+    // holds the spilled value.
+    for store in &mut stores {
+        if let Some(value) = store.value.as_deref() {
+            store.reassigned = lines
+                .iter()
+                .skip(store.line + 1)
+                .any(|line| is_plain_assignment_to(line.text.trim(), value));
+        }
     }
+    let mut keys: Vec<&str> = stores.iter().map(|store| store.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
     let mut changed = 0usize;
     for (index, line) in lines.iter_mut().enumerate() {
+        let info = &meta[index];
+        // Reads on a store line are only on its right side; reads on a
+        // control-flow line are only allowed inside a header condition.
+        let (min_start, max_end) = if let Some(rhs_start) = info.rhs_start {
+            (rhs_start, line.text.len())
+        } else if info.boundary {
+            (0, boundary_read_limit(&line.text))
+        } else {
+            (0, line.text.len())
+        };
+        if max_end == 0 || min_start >= max_end {
+            continue;
+        }
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        for write in &writes {
-            if write.line >= index {
+        for key in &keys {
+            // The nearest preceding store of the slot at the same brace
+            // depth decides the value; never fall back to an older store.
+            let mut nearest: Option<&SlotStore> = None;
+            for store in &stores {
+                if store.key.as_str() != *key || store.line >= index || store.depth != info.depth {
+                    continue;
+                }
+                if nearest.is_none_or(|best| store.line > best.line) {
+                    nearest = Some(store);
+                }
+            }
+            let Some(store) = nearest else { continue; };
+            let Some(value) = store.value.as_deref() else { continue; };
+            if store.conditional || store.reassigned {
                 continue;
             }
-            collect_reads(&line.text, &write.key, &write.value, &mut replacements);
+            let crossed = ((store.line + 1)..index)
+                .any(|line_index| meta[line_index].boundary || meta[line_index].depth != info.depth);
+            // A slot written exactly once and unconditionally holds that
+            // value for a later read at the same depth across structured
+            // blocks: no jump/label/return can bypass the write, and no
+            // intervening line names the slot (a one-line conditional
+            // store would). A multi-write slot needs a straight-line path.
+            let single_unconditional = stores
+                .iter()
+                .filter(|other| other.key == *key)
+                .count()
+                == 1
+                && !store.conditional
+                && store.depth == info.depth
+                && !((store.line + 1)..index).any(|line_index| {
+                    meta[line_index].hard_boundary || meta[line_index].compact.contains(*key)
+                });
+            if crossed && !single_unconditional {
+                continue;
+            }
+            collect_reads(&line.text, *key, value, &mut replacements);
         }
+        replacements.retain(|(start, end, _)| *start >= min_start && *end <= max_end);
         if replacements.is_empty() {
             continue;
         }
@@ -99,24 +144,242 @@ pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
     changed
 }
 
-struct SlotWrite {
-    key: String,
-    value: String,
-    line: usize,
-    multiple: bool,
+struct LineMeta {
+    depth: i32,
+    boundary: bool,
+    /// A jump, return, break/continue or jump label: control can bypass
+    /// the linear order, so no earlier store is known to dominate a read.
+    hard_boundary: bool,
+    rhs_start: Option<usize>,
+    /// The line with whitespace removed, for slot address mentions.
+    compact: String,
 }
 
-/// Whether some line after `write.line` assigns `name` as a plain
-/// statement (`name = ...`). Declarations (`uint64_t name = ...`) are not
-/// plain assignments.
-fn lines_is_assignment_after(lines: &[SourceLine], write: &SlotWrite, name: &str) -> bool {
-    lines.iter().skip(write.line + 1).any(|line| {
-        let text = line.text.trim();
-        let Some(rest) = text.strip_prefix(name) else {
-            return false;
-        };
-        rest.trim_start().starts_with("= ") || rest.trim_start().starts_with('=')
+struct SlotStore {
+    key: String,
+    /// `None` when the stored right side is not a plain local.
+    value: Option<String>,
+    line: usize,
+    depth: i32,
+    /// True when the store is the brace-less body of a preceding control line.
+    conditional: bool,
+    /// True when the stored local is assigned again as a plain statement.
+    reassigned: bool,
+}
+
+struct StoreParts {
+    key: String,
+    value: Option<String>,
+    rhs_start: usize,
+}
+
+/// `*(uint64_t*)(rsp - 0x68) = rhs;` → slot key, stored value and the byte
+/// offset where `rhs` starts.
+fn parse_store_line(text: &str) -> Option<StoreParts> {
+    let lead = text.len() - text.trim_start().len();
+    let trimmed = text[lead..].trim_end();
+    let body = trimmed.trim_end_matches(';').trim_end();
+    let (lhs, rhs) = body.split_once(" = ")?;
+    let slot = parse_slot_store(lhs.trim())?;
+    let rhs = rhs.trim();
+    let value = is_plain_local(rhs).then(|| rhs.to_owned());
+    Some(StoreParts {
+        key: normalize_slot(&slot),
+        value,
+        rhs_start: lead + lhs.len() + 3,
     })
+}
+
+/// A jump, return, break/continue or jump label line.
+fn is_hard_boundary(trimmed: &str) -> bool {
+    let core = trimmed.trim_end_matches(';').trim_end();
+    is_goto_label(trimmed)
+        || core == "return"
+        || core.starts_with("return ")
+        || core.starts_with("goto ")
+        || core == "break"
+        || core == "continue"
+}
+
+/// Whether `text` is a plain assignment (or increment) to `name`.
+fn is_plain_assignment_to(text: &str, name: &str) -> bool {
+    let Some(rest) = text.strip_prefix(name) else {
+        return false;
+    };
+    if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    let rest = rest.trim_start();
+    if rest.starts_with("==") {
+        return false;
+    }
+    [
+        "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--",
+    ]
+    .iter()
+    .any(|operator| rest.starts_with(operator))
+}
+
+/// Count `{` and `}` outside string and character literals, stopping at a
+/// line comment.
+fn brace_delta(text: &str) -> (i32, i32) {
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut double = false;
+    let mut single = false;
+    let mut escaped = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                double = false;
+            }
+            continue;
+        }
+        if single {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => double = true,
+            '\'' => single = true,
+            '/' if chars.peek() == Some(&'/') => break,
+            '{' => opens += 1,
+            '}' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
+}
+
+/// Whether a line ends a straight-line path or starts a branch or block.
+fn is_control_boundary(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let (opens, closes) = brace_delta(text);
+    if opens + closes > 0 {
+        return true;
+    }
+    if is_goto_label(text) {
+        return true;
+    }
+    let word = first_word(text);
+    if word.starts_with("L_") {
+        return true;
+    }
+    matches!(
+        word,
+        "if" | "else"
+            | "while"
+            | "for"
+            | "switch"
+            | "do"
+            | "goto"
+            | "return"
+            | "break"
+            | "continue"
+            | "case"
+            | "default"
+            | "try"
+            | "catch"
+            | "throw"
+            | "defer"
+            | "repeat"
+    )
+}
+
+fn first_word(text: &str) -> &str {
+    let end = text
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn is_goto_label(text: &str) -> bool {
+    let Some(colon) = text.find(':') else {
+        return false;
+    };
+    let label = &text[..colon];
+    !label.is_empty()
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && text[colon + 1..].trim().is_empty()
+}
+
+/// On a control-flow line, reads may be rewritten only inside a header
+/// condition (`if (...)`, `while (...)`) or on a `return`; anything in a
+/// one-line body is conditional and stays as printed.
+fn boundary_read_limit(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut position = 0usize;
+    while position < text.len() && bytes[position].is_ascii_whitespace() {
+        position += 1;
+    }
+    if bytes.get(position) == Some(&b'}') {
+        position += 1;
+        while position < text.len() && bytes[position].is_ascii_whitespace() {
+            position += 1;
+        }
+    }
+    if text[position..].starts_with("else") {
+        let rest = &text[position + 4..];
+        if rest.is_empty() || rest.starts_with(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        {
+            position += 4;
+            while position < text.len() && bytes[position].is_ascii_whitespace() {
+                position += 1;
+            }
+        }
+    }
+    let word = first_word(&text[position..]);
+    match word {
+        "if" | "while" | "for" | "switch" => {
+            let Some(open_rel) = text[position..].find('(') else {
+                return 0;
+            };
+            let open = position + open_rel;
+            match super_matching_close(&text[open..]) {
+                Some(close_rel) => open + close_rel,
+                None => 0,
+            }
+        }
+        "return" => text.len(),
+        _ => 0,
+    }
+}
+
+/// Whether the nearest preceding non-empty line is a brace-less control
+/// header (`if (c)`, `else`, `while (c)`, `for (...)`, `do`), which makes
+/// the store its conditional body.
+fn preceded_by_bare_control(lines: &[SourceLine], index: usize) -> bool {
+    let Some(previous) = lines[..index]
+        .iter()
+        .rev()
+        .find(|line| !line.text.trim().is_empty())
+    else {
+        return false;
+    };
+    let text = previous.text.trim();
+    if !is_control_boundary(text) {
+        return false;
+    }
+    if text.ends_with('{') || text.ends_with('}') || text.ends_with(';') {
+        return false;
+    }
+    let head = text.trim_start_matches('}').trim_start();
+    matches!(first_word(head), "if" | "else" | "while" | "for" | "do" | "switch")
 }
 
 /// `*(uint64_t*)(rsp - 0x68)` on a store's left side → the slot text
