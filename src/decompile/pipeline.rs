@@ -3030,7 +3030,8 @@ fn typed_text(
             let mut decompilation = result.decompilation;
             let source_level = purpose == Purpose::Output
                 && profile.renders_objc_source()
-                && super::objc_source::render(function, &table, callees, &mut decompilation);
+                && (super::objc_source::render(function, &table, callees, &mut decompilation)
+                    || super::swift_source::render(function, &table, callees, &mut decompilation));
             if profile.renders_objc_messages() && !source_level {
                 super::objc_messages::annotate(
                     profile,

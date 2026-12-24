@@ -129,7 +129,15 @@ mod objc_messages_tests;
 pub mod objc_source;
 #[cfg(test)]
 mod objc_source_tests;
+pub mod swift_expr;
+#[cfg(test)]
+mod swift_expr_tests;
+pub mod swift_self_fields;
 pub(crate) mod swift_names_layer;
+pub mod swift_runtime;
+#[cfg(test)]
+mod swift_runtime_tests;
+pub mod swift_source;
 pub mod origin;
 pub mod pac;
 pub mod pair_results;

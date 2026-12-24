@@ -48,7 +48,7 @@ struct Image {
     metadata: &'static [(u64, &'static str)],
     /// Import pointer slots bound to SDK globals: `(slot, import name,
     /// declared pointer type)`.
-    imports: &'static [(u64, &'static str)],
+    imports: &'static [(u64, &'static str, &'static str)],
 }
 
 impl Default for Image {
@@ -155,7 +155,7 @@ impl CalleeSource for Image {
         self.imports
             .iter()
             .find(|row| row.0 == slot)
-            .map(|row| row.1.to_owned())
+            .map(|row| row.2.to_owned())
     }
 }
 
@@ -314,7 +314,7 @@ fn self_is_unknown_outside_a_method_and_after_it_is_replaced() {
         Effect::Return { stack_pop_bytes: 0 },
     ]);
     let output = emit(ir, "aarch64", &image, annotating());
-    let found = sends(&output, &unbound);
+    let found = sends(&output, &image);
     assert_eq!(found[0].receiver, Receiver::Unknown);
     assert!(
         text(&output).contains("/* objc: [? doThing:with:] receiver class unknown */"),

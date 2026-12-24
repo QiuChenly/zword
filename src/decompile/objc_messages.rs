@@ -824,6 +824,12 @@ impl<'a> ReceiverResolver<'a> {
         // An import pointer slot bound to an SDK global object variable
         // (`NSApp` is `NSApplication *`): the load reads that global.
         if let Some(class) = self.callees.import_pointer_class(address) {
+            let class = class
+                .trim()
+                .strip_suffix('*')
+                .unwrap_or(class.trim())
+                .trim()
+                .to_owned();
             let global = self
                 .callees
                 .constant_literals()

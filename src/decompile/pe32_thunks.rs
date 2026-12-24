@@ -265,6 +265,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.data_address_named(name)
     }
 
+    fn swift_raw_name(&self, which: super::calls::TableName) -> Option<String> {
+        self.inner.swift_raw_name(which)
+    }
+
     fn swift_name(&self, which: super::calls::TableName, shown: &str) -> Option<String> {
         self.inner.swift_name(which, shown)
     }

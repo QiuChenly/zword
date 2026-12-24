@@ -3570,6 +3570,15 @@ impl CalleeNames {
     /// The function or slot entry a naming query (`swift_name`,
     /// `swift_record_name`) answers for: a table entry with its own raw
     /// symbol whose printed name (or C identifier form) is `shown`.
+    fn swift_raw_name(&self, which: calls::TableName) -> Option<String> {
+        let entry = match which {
+            calls::TableName::Function(address) => self.functions.get(&address)?,
+            calls::TableName::Slot(slot) => self.slots.get(&slot)?,
+            calls::TableName::Data(_) | calls::TableName::DataSlot(_) => return None,
+        };
+        (entry.source.defines() && !entry.raw().is_empty()).then(|| entry.raw().to_owned())
+    }
+
     fn swift_table_entry(&self, which: calls::TableName, shown: &str) -> Option<&Entry> {
         let entry = match which {
             calls::TableName::Function(address) => self.functions.get(&address)?,
@@ -4002,6 +4011,10 @@ impl CalleeSource for CalleeNames {
         let declared = super::objc_api::global(&pointer.name)?;
         super::objc_api::is_known_type(declared.returns.strip_suffix(" *")?.trim())
             .then(|| declared.returns.to_string())
+    }
+
+    fn swift_raw_name(&self, which: calls::TableName) -> Option<String> {
+        self.swift_raw_name(which)
     }
 
     fn swift_type_metadata(&self, function: u64) -> Option<String> {

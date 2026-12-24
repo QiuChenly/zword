@@ -1,0 +1,614 @@
+//! Tests of the Swift expression, declaration and type helpers in
+//! `decompile::swift_expr`.
+//!
+//! The `objc_api` lookups the selector tests use run against the built-in
+//! `types/objc-api.tsv` table; every name and type here is the language's
+//! own (`NSApplication`, `uint64_t`, `Int64`) or a self-made fixture name.
+
+use super::swift_expr::{
+    MAX_TEXT, SwiftSelectorForm, camel_words, objc_selector_swift, swift_binary_op, swift_call,
+    swift_call_labeled, swift_decl, swift_decl_local, swift_expr, swift_labels, swift_type,
+    swift_type_from_metadata,
+};
+
+#[test]
+fn primitive_types_have_swift_spellings() {
+    assert_eq!(swift_type("uint64_t"), "UInt64");
+    assert_eq!(swift_type("int64_t"), "Int64");
+    assert_eq!(swift_type("uint32_t"), "UInt32");
+    assert_eq!(swift_type("int32_t"), "Int32");
+    assert_eq!(swift_type("uint8_t"), "UInt8");
+    assert_eq!(swift_type("int8_t"), "Int8");
+    assert_eq!(swift_type("uint16_t"), "UInt16");
+    assert_eq!(swift_type("int16_t"), "Int16");
+    assert_eq!(swift_type("uint128_t"), "UInt128");
+    assert_eq!(swift_type("int128_t"), "Int128");
+    assert_eq!(swift_type("void"), "Void");
+    assert_eq!(swift_type("size_t"), "Int");
+    assert_eq!(swift_type("ssize_t"), "Int");
+    assert_eq!(swift_type("ptrdiff_t"), "Int");
+    assert_eq!(swift_type("uintptr_t"), "UInt");
+    assert_eq!(swift_type("NSInteger"), "Int");
+    assert_eq!(swift_type("NSUInteger"), "UInt");
+    assert_eq!(swift_type("BOOL"), "Bool");
+    assert_eq!(swift_type("CGFloat"), "CGFloat");
+    assert_eq!(swift_type("SEL"), "Selector");
+    assert_eq!(swift_type("instancetype"), "Self");
+    assert_eq!(swift_type("float"), "Float");
+    assert_eq!(swift_type("double"), "Double");
+    assert_eq!(swift_type("unsigned int"), "UInt32");
+    assert_eq!(swift_type("unsigned long"), "UInt");
+    assert_eq!(swift_type("long"), "Int");
+    assert_eq!(swift_type("long long"), "Int64");
+    assert_eq!(swift_type("unsigned long long"), "UInt64");
+    assert_eq!(swift_type("const uint64_t"), "UInt64");
+    assert_eq!(swift_type("NSRect"), "CGRect");
+    assert_eq!(swift_type("NSPoint"), "CGPoint");
+    assert_eq!(swift_type("NSSize"), "CGSize");
+}
+
+#[test]
+fn pointer_types_are_swift_pointers_or_classes() {
+    assert_eq!(swift_type("uint64_t *"), "UnsafeMutablePointer<UInt64>");
+    assert_eq!(swift_type("uint8_t *"), "UnsafeMutablePointer<UInt8>");
+    assert_eq!(swift_type("void *"), "UnsafeMutableRawPointer");
+    assert_eq!(swift_type("const void *"), "UnsafeRawPointer");
+    assert_eq!(swift_type("const uint64_t *"), "UnsafePointer<UInt64>");
+    assert_eq!(swift_type("char *"), "UnsafeMutablePointer<CChar>");
+    assert_eq!(swift_type("unsigned char *"), "UnsafeMutablePointer<UInt8>");
+    assert_eq!(swift_type("NSApplication *"), "NSApplication");
+    assert_eq!(swift_type("id"), "Any");
+    assert_eq!(
+        swift_type("id<NSApplicationDelegate>"),
+        "any NSApplicationDelegate"
+    );
+    assert_eq!(
+        swift_type("id <CAAnimationDelegate>"),
+        "any CAAnimationDelegate"
+    );
+    assert_eq!(swift_type("id<A, B>"), "any A & B");
+    assert_eq!(swift_type("id<NSObject>"), "AnyObject");
+    assert_eq!(swift_type("Class"), "AnyClass");
+    assert_eq!(swift_type("NSString *"), "String");
+    assert_eq!(swift_type("NSData *"), "Data");
+    assert_eq!(swift_type("NSURL *"), "URL");
+    assert_eq!(swift_type("NSDate *"), "Date");
+    assert_eq!(swift_type("NSNotification *"), "Notification");
+    assert_eq!(swift_type("NSError *"), "NSError");
+    assert_eq!(swift_type("NSArray<NSString *> *"), "[String]");
+    assert_eq!(
+        swift_type("NSDictionary<NSString *, id<CAAction>> *"),
+        "[String: any CAAction]"
+    );
+    assert_eq!(swift_type("NSSet<NSString *> *"), "Set<String>");
+    assert_eq!(swift_type("struct s_cc0_1 *"), "UnsafeMutableRawPointer");
+    assert_eq!(swift_type("struct s_cc0_1"), "UnsafeMutableRawPointer");
+    assert_eq!(
+        swift_type("uint64_t * *"),
+        "UnsafeMutablePointer<UnsafeMutablePointer<UInt64>>"
+    );
+}
+
+#[test]
+fn block_and_function_pointer_types() {
+    assert_eq!(
+        swift_type("void (^)(NSApplication *)"),
+        "@convention(block) (NSApplication) -> Void"
+    );
+    assert_eq!(
+        swift_type("void (^)(void)"),
+        "@convention(block) () -> Void"
+    );
+    assert_eq!(
+        swift_type("void (^)(NSAnimationContext *)"),
+        "@convention(block) (NSAnimationContext) -> Void"
+    );
+    assert_eq!(
+        swift_type("int (*)(int, char *)"),
+        "@convention(c) (Int32, UnsafeMutablePointer<CChar>) -> Int32"
+    );
+    assert_eq!(
+        swift_type("uint64_t (*)(void)"),
+        "@convention(c) () -> UInt64"
+    );
+}
+
+#[test]
+fn deeply_nested_c_types_terminate() {
+    let mut text = "uint64_t".to_owned();
+    for _ in 0..200 {
+        text = format!("{text} *");
+    }
+    let converted = swift_type(&text);
+    assert!(!converted.is_empty());
+    let mut generic = "NSArray".to_owned();
+    for _ in 0..200 {
+        generic = format!("NSArray<{generic}>");
+    }
+    // Too deep to convert: the text is returned unchanged.
+    assert_eq!(swift_type(&generic), generic);
+}
+
+#[test]
+fn unknown_types_pass_through_without_invention() {
+    assert_eq!(swift_type(""), "");
+    assert_eq!(swift_type("   "), "");
+    assert_eq!(swift_type("some_user_type"), "some_user_type");
+    assert_eq!(swift_type("MyClass"), "MyClass");
+    assert_eq!(swift_type("  uint64_t  "), "UInt64");
+    let long = "x".repeat(MAX_TEXT + 1);
+    assert_eq!(swift_type(&long), long);
+}
+
+#[test]
+fn metadata_paths_convert_to_swift_spellings() {
+    assert_eq!(
+        swift_type_from_metadata("LaunchOS.AppDelegate").as_deref(),
+        Some("LaunchOS.AppDelegate")
+    );
+    assert_eq!(
+        swift_type_from_metadata("FixtureApp.FixtureDelegate").as_deref(),
+        Some("FixtureApp.FixtureDelegate")
+    );
+    assert_eq!(
+        swift_type_from_metadata("__C.NSApplication").as_deref(),
+        Some("NSApplication")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.String").as_deref(),
+        Some("String")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Int").as_deref(),
+        Some("Int")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Bool").as_deref(),
+        Some("Bool")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Substring").as_deref(),
+        Some("Substring")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<Swift.Int>").as_deref(),
+        Some("Int?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<__C.NSApplication>").as_deref(),
+        Some("NSApplication?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<Swift.Optional<Swift.String>>").as_deref(),
+        Some("String??")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Array<Swift.String>").as_deref(),
+        Some("[String]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Array<__C.NSObject>").as_deref(),
+        Some("[NSObject]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Dictionary<Swift.String, Swift.Int>").as_deref(),
+        Some("[String: Int]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Dictionary<Swift.String, Swift.Array<Swift.String>>")
+            .as_deref(),
+        Some("[String: [String]]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Set<Swift.String>").as_deref(),
+        Some("Set<String>")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.UnsafeMutablePointer<Swift.UInt8>").as_deref(),
+        Some("UnsafeMutablePointer<UInt8>")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.UnsafeMutableRawPointer").as_deref(),
+        Some("UnsafeMutableRawPointer")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Foundation.Notification").as_deref(),
+        Some("Notification")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Foundation.URL").as_deref(),
+        Some("URL")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Foundation.Data").as_deref(),
+        Some("Data")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Array<Foundation.URL>").as_deref(),
+        Some("[URL]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Optional<Foundation.Notification>").as_deref(),
+        Some("Notification?")
+    );
+    assert_eq!(
+        swift_type_from_metadata("Swift.Array<Swift.Optional<Swift.String>>").as_deref(),
+        Some("[String?]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(left: Swift.Int, right: Swift.Int)").as_deref(),
+        Some("(left: Int, right: Int)")
+    );
+    assert_eq!(
+        swift_type_from_metadata("(Swift.Int, Swift.String)").as_deref(),
+        Some("(Int, String)")
+    );
+    assert_eq!(swift_type_from_metadata("()").as_deref(), Some("()"));
+    assert_eq!(
+        swift_type_from_metadata("Swift.Array<(Swift.Int, Swift.String)>").as_deref(),
+        Some("[(Int, String)]")
+    );
+    assert_eq!(
+        swift_type_from_metadata("__C.NSApplication.Type").as_deref(),
+        Some("NSApplication.Type")
+    );
+    assert_eq!(
+        swift_type_from_metadata("NSObject & __C.NSCopying").as_deref(),
+        Some("any NSObject & NSCopying")
+    );
+    assert_eq!(
+        swift_type_from_metadata("__C.NSCopying & __C.NSCoding").as_deref(),
+        Some("any NSCopying & NSCoding")
+    );
+}
+
+#[test]
+fn malformed_metadata_paths_are_none() {
+    assert_eq!(swift_type_from_metadata(""), None);
+    assert_eq!(swift_type_from_metadata("   "), None);
+    assert_eq!(swift_type_from_metadata("Swift.Array<Swift.String"), None);
+    assert_eq!(swift_type_from_metadata("Swift.Optional"), None);
+    assert_eq!(swift_type_from_metadata("Swift.Optional<A, B>"), None);
+    assert_eq!(swift_type_from_metadata("Swift.Array<"), None);
+    assert_eq!(swift_type_from_metadata("foo bar"), None);
+    assert_eq!(swift_type_from_metadata("1Bad.Type"), None);
+    let long = format!("Swift.{}", "A".repeat(MAX_TEXT + 1));
+    assert_eq!(swift_type_from_metadata(&long), None);
+}
+
+#[test]
+fn nested_metadata_depth_is_bounded() {
+    let mut text = "Swift.Int".to_owned();
+    for _ in 0..40 {
+        text = format!("Swift.Optional<{text}>");
+    }
+    assert_eq!(swift_type_from_metadata(&text), None);
+}
+
+#[test]
+fn raw_deref_cast_becomes_pointee() {
+    assert_eq!(
+        swift_expr("*(uint64_t*)(r13 + 0x20)"),
+        "(r13 + 0x20).pointee"
+    );
+    assert_eq!(swift_expr("*(uint64_t*)(v1)"), "v1.pointee");
+    assert_eq!(swift_expr("*(uint64_t*)v1"), "v1.pointee");
+    assert_eq!(swift_expr("*(int64_t *)(a + b)"), "(a + b).pointee");
+    assert_eq!(swift_expr("*(const uint8_t*)(p)"), "p.pointee");
+    assert_eq!(
+        swift_expr("*(uint32_t*)(self + 8) + 1"),
+        "(self + 8).pointee + 1"
+    );
+    assert_eq!(
+        swift_expr("*(uint64_t*)&someSymbol"),
+        "(&someSymbol).pointee"
+    );
+}
+
+#[test]
+fn scalar_casts_become_initializer_calls() {
+    assert_eq!(swift_expr("(int64_t)rdi"), "Int64(rdi)");
+    assert_eq!(swift_expr("(uint64_t)x"), "UInt64(x)");
+    assert_eq!(
+        swift_expr("(int64_t)*(uint64_t*)(r13 + 0x20)"),
+        "Int64((r13 + 0x20).pointee)"
+    );
+    assert_eq!(swift_expr("(uint8_t)0xff"), "UInt8(0xff)");
+    assert_eq!(swift_expr("(uint32_t)foo()"), "UInt32(foo())");
+    assert_eq!(swift_expr("((int64_t)rdi < 0)"), "(Int64(rdi) < 0)");
+    assert_eq!(swift_expr("(int64_t)-1"), "Int64(-1)");
+}
+
+#[test]
+fn unknown_casts_and_other_tokens_are_untouched() {
+    assert_eq!(swift_expr("(struct s_cc0_1 *)p"), "(struct s_cc0_1 *)p");
+    assert_eq!(swift_expr("(MyThing*)p"), "(MyThing*)p");
+    assert_eq!(swift_expr("(void)x"), "(void)x");
+    assert_eq!(swift_expr("x + y"), "x + y");
+    assert_eq!(swift_expr("foo(a, b)"), "foo(a, b)");
+    assert_eq!(swift_expr("x ? y : z"), "x ? y : z");
+    assert_eq!(swift_expr("(a + b) * c"), "(a + b) * c");
+    assert_eq!(swift_expr("(*fn)(a)"), "(*fn)(a)");
+}
+
+#[test]
+fn strings_and_comments_are_not_corrupted() {
+    assert_eq!(
+        swift_expr("foo(\"*(uint64_t*)x\")"),
+        "foo(\"*(uint64_t*)x\")"
+    );
+    assert_eq!(swift_expr("\"(int64_t)y\""), "\"(int64_t)y\"");
+    assert_eq!(swift_expr("x /* (int)keep */ + 1"), "x /* (int)keep */ + 1");
+    assert_eq!(
+        swift_expr("x // (int64_t) comment"),
+        "x // (int64_t) comment"
+    );
+    assert_eq!(swift_expr("'\"'"), "'\"'");
+}
+
+#[test]
+fn arguments_inferred_noise_is_removed() {
+    assert_eq!(
+        swift_expr("swift_beginAccess(r13 + 0x20, rsp - 0x28, 0, 0) /* arguments inferred */"),
+        "swift_beginAccess(r13 + 0x20, rsp - 0x28, 0, 0)"
+    );
+    assert_eq!(
+        swift_expr("swift_release(v1) /* arguments inferred */"),
+        "swift_release(v1)"
+    );
+    assert_eq!(
+        swift_expr("objc_msgSend(v, \"init\") /* arguments inferred */"),
+        "objc_msgSend(v, \"init\")"
+    );
+    assert_eq!(
+        swift_expr("swift_retain(v1) /* arguments inferred */;"),
+        "swift_retain(v1);"
+    );
+}
+
+#[test]
+fn overlong_expressions_are_returned_unchanged() {
+    let long = format!("{}{}", "(int64_t)", "x".repeat(MAX_TEXT));
+    assert_eq!(swift_expr(&long), long);
+}
+
+#[test]
+fn unbalanced_and_odd_input_is_not_panicking() {
+    for text in [
+        "(",
+        ")",
+        "((",
+        "*(uint64_t*)",
+        "*(uint64_t*)(",
+        "(int64_t)",
+        "/* unterminated",
+        "\"unterminated",
+        "'",
+        "((((((",
+        "()()()",
+        "(int64_t)(int64_t)(int64_t)x",
+        "",
+        "  ",
+        "a()()()",
+        "x[0][1]",
+        "(struct s_0_1 *)",
+        "\u{0}\u{1}",
+    ] {
+        let _ = swift_expr(text);
+        let _ = swift_decl(text);
+    }
+    assert_eq!(swift_expr("(int64_t)"), "(int64_t)");
+    assert_eq!(swift_expr("*(uint64_t*)"), "*(uint64_t*)");
+    assert_eq!(swift_decl("(int64_t)"), "(int64_t)");
+}
+
+#[test]
+fn postfix_expressions_are_cast_as_a_whole() {
+    assert_eq!(swift_expr("(int64_t)foo(1, 2)"), "Int64(foo(1, 2))");
+    assert_eq!(swift_expr("(uint64_t)a.b"), "UInt64(a.b)");
+    assert_eq!(swift_expr("(uint64_t)a->b"), "UInt64(a->b)");
+    assert_eq!(swift_expr("(uint64_t)arr[i]"), "UInt64(arr[i])");
+    assert_eq!(swift_expr("(uint64_t)f(x).y"), "UInt64(f(x).y)");
+}
+
+#[test]
+fn plain_parentheses_and_multiplication_are_not_casts() {
+    assert_eq!(swift_expr("f(x)"), "f(x)");
+    assert_eq!(swift_expr("(a + b) * c"), "(a + b) * c");
+    assert_eq!(swift_expr("x * (uint64_t*)p"), "x * (uint64_t*)p");
+    assert_eq!(swift_expr("(uint64_t)x * y"), "UInt64(x) * y");
+}
+
+#[test]
+fn binary_operations_keep_swift_symbols() {
+    for op in [
+        "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "&&",
+        "||",
+    ] {
+        assert_eq!(swift_binary_op(op), op);
+    }
+    assert_eq!(swift_binary_op("??"), "??");
+    assert_eq!(swift_binary_op(""), "");
+}
+
+#[test]
+fn declarations_become_let_with_type() {
+    assert_eq!(
+        swift_decl("uint64_t v1 = *(uint64_t*)(r13 + 0x20);"),
+        "let v1: UInt64 = (r13 + 0x20).pointee"
+    );
+    assert_eq!(
+        swift_decl("    uint64_t v1 = swift_getObjectType(r13);"),
+        "    let v1: UInt64 = swift_getObjectType(r13)"
+    );
+    assert_eq!(
+        swift_decl("int64_t x = (int64_t)rdi;"),
+        "let x: Int64 = Int64(rdi)"
+    );
+    assert_eq!(swift_decl("uint64_t v1 = foo();"), "let v1: UInt64 = foo()");
+    assert_eq!(
+        swift_decl_local("uint64_t v1 = foo();", true),
+        "var v1: UInt64 = foo()"
+    );
+    assert_eq!(swift_decl("uint64_t v1;"), "var v1: UInt64");
+    assert_eq!(
+        swift_decl("struct s_cc0_1 var_10;"),
+        "var var_10: UnsafeMutableRawPointer"
+    );
+    assert_eq!(swift_decl("return 0;"), "return 0");
+    assert_eq!(swift_decl("return v1;"), "return v1");
+    assert_eq!(swift_decl("*(uint64_t*)v1 = rdi;"), "v1.pointee = rdi");
+    assert_eq!(swift_decl("foo(a, b);"), "foo(a, b)");
+    assert_eq!(
+        swift_decl("uint64_t v1 = *(uint64_t*)&direct_field_offset_for_X;"),
+        "let v1: UInt64 = (&direct_field_offset_for_X).pointee"
+    );
+}
+
+#[test]
+fn declarations_preserve_indent_and_non_declarations() {
+    assert_eq!(swift_decl(""), "");
+    assert_eq!(swift_decl("   "), "   ");
+    assert_eq!(swift_decl("    if (x) {"), "    if (x) {");
+    assert_eq!(swift_decl("    // comment"), "    // comment");
+    assert_eq!(swift_decl("struct s_cc0_1 {"), "struct s_cc0_1 {");
+    assert_eq!(swift_decl("extern uint64_t g_1;"), "extern uint64_t g_1;");
+    assert_eq!(
+        swift_decl("typedef unsigned long x;"),
+        "typedef unsigned long x;"
+    );
+    assert_eq!(swift_decl("enum E { A = 1 };"), "enum E { A = 1 };");
+    assert_eq!(swift_decl("};"), "};");
+}
+
+#[test]
+fn calls_format_with_and_without_receiver() {
+    assert_eq!(swift_call(None, "run", &[]), "run()");
+    assert_eq!(swift_call(Some("app"), "run", &[]), "app.run()");
+    assert_eq!(
+        swift_call(
+            Some("delegate"),
+            "applicationDidFinishLaunching",
+            &["args".to_owned()]
+        ),
+        "delegate.applicationDidFinishLaunching(args)"
+    );
+    assert_eq!(
+        swift_call(None, "max", &["a".to_owned(), "b".to_owned()]),
+        "max(a, b)"
+    );
+    assert_eq!(swift_call(Some(""), "f", &[]), "f()");
+    assert_eq!(
+        swift_call_labeled(
+            Some("app"),
+            "application",
+            &["args".to_owned()],
+            &[Some("_")]
+        ),
+        "app.application(args)"
+    );
+    assert_eq!(
+        swift_call_labeled(
+            Some("app"),
+            "move",
+            &["x".to_owned(), "y".to_owned()],
+            &[Some("to"), None]
+        ),
+        "app.move(to: x, y)"
+    );
+}
+
+#[test]
+fn selector_mapping_uses_sdk_properties_and_methods() {
+    assert_eq!(
+        objc_selector_swift("NSApplication", "delegate"),
+        Some(SwiftSelectorForm::Getter {
+            property: "delegate",
+            returns: "id<NSApplicationDelegate>"
+        })
+    );
+    assert_eq!(
+        objc_selector_swift("NSApplication", "setDelegate:"),
+        Some(SwiftSelectorForm::Setter {
+            property: "delegate",
+            returns: "void"
+        })
+    );
+    assert_eq!(
+        objc_selector_swift("NSApplication", "isActive"),
+        Some(SwiftSelectorForm::Getter {
+            property: "active",
+            returns: "BOOL"
+        })
+    );
+    assert_eq!(
+        objc_selector_swift("NSApplication", "run"),
+        Some(SwiftSelectorForm::Method {
+            name: "run".to_owned(),
+            labels: Vec::new(),
+            returns: "void"
+        })
+    );
+    assert_eq!(
+        objc_selector_swift("CALayer", "initWithLayer:"),
+        Some(SwiftSelectorForm::Method {
+            name: "init".to_owned(),
+            labels: vec!["layer".to_owned()],
+            returns: "instancetype"
+        })
+    );
+    assert_eq!(
+        objc_selector_swift("CALayer", "insertSublayer:atIndex:"),
+        Some(SwiftSelectorForm::Method {
+            name: "insert".to_owned(),
+            labels: vec!["sublayer".to_owned(), "atIndex".to_owned()],
+            returns: "void"
+        })
+    );
+    assert_eq!(
+        objc_selector_swift("CALayer", "addAnimation:forKey:"),
+        Some(SwiftSelectorForm::Method {
+            name: "add".to_owned(),
+            labels: vec!["animation".to_owned(), "forKey".to_owned()],
+            returns: "void"
+        })
+    );
+    assert_eq!(objc_selector_swift("NSApplication", "noSuchSelector"), None);
+    assert_eq!(objc_selector_swift("NoSuchClass", "delegate"), None);
+    assert_eq!(objc_selector_swift("", "delegate"), None);
+    assert_eq!(objc_selector_swift("NSApplication", ""), None);
+}
+
+#[test]
+fn swift_labels_follow_the_bridging_rule() {
+    assert_eq!(swift_labels("run"), Vec::<String>::new());
+    assert_eq!(swift_labels("setDelegate:"), vec!["delegate"]);
+    assert_eq!(swift_labels("initWithFrame:"), vec!["frame"]);
+    assert_eq!(
+        swift_labels("initWithContentsOf:encoding:"),
+        vec!["contentsOf", "encoding"]
+    );
+    assert_eq!(
+        swift_labels("indexPathForRow:inSection:"),
+        vec!["pathForRow", "inSection"]
+    );
+    assert_eq!(swift_labels("application:openFile:"), vec!["_", "openFile"]);
+    assert_eq!(swift_labels(""), Vec::<String>::new());
+    assert_eq!(camel_words("URLString"), vec!["URL", "String"]);
+    assert_eq!(camel_words("initWithFrame"), vec!["init", "With", "Frame"]);
+}
+
+#[test]
+fn casts_and_dereferences_after_keywords_are_rewritten() {
+    assert_eq!(swift_expr("return (int64_t)x"), "return Int64(x)");
+    assert_eq!(swift_expr("return *(uint64_t*)v1"), "return v1.pointee");
+    assert_eq!(swift_expr("case (uint32_t)k:"), "case UInt32(k):");
+    assert_eq!(
+        swift_expr(
+            "return (int64_t)*(uint64_t*)(r13 + 0x20) < (int64_t)rdi ? *(uint64_t*)(r13 + 0x20) : rdi"
+        ),
+        "return Int64((r13 + 0x20).pointee) < Int64(rdi) ? (r13 + 0x20).pointee : rdi"
+    );
+    // `sizeof` with a parenthesised type has no operand: not a cast.
+    assert_eq!(swift_expr("sizeof (uint64_t)"), "sizeof (uint64_t)");
+}

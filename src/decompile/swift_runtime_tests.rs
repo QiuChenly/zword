@@ -1,0 +1,1050 @@
+//! Tests of `decompile::swift_runtime`.
+//!
+//! Every Swift stdlib/Foundation mangling here is a public language symbol
+//! (String, Dictionary, Array, JSONEncoder, Data, ...) or a self-made
+//! `FixtureApp` type; no application-specific symbol, path or address is
+//! used. Expected demanglings were cross-checked with the system
+//! `swift-demangle`; the crate's own expectations are what the tests
+//! assert.
+
+use super::swift_runtime::{
+    EmptyCollectionKind, ReceiverKind, RuntimeRole, SwiftCallKind, implicit_runtime_reason,
+    is_implicit_swift_runtime, rewrite_empty_collection_operands, runtime_evidence, runtime_role,
+    swift_call_name, swift_empty_collection,
+};
+
+fn call(name: &str) -> super::swift_runtime::SwiftCallName {
+    swift_call_name(name).unwrap_or_else(|| panic!("expected a Swift call name for {name}"))
+}
+
+#[test]
+fn exact_runtime_symbols_are_classified_by_role() {
+    let cases: &[(&str, RuntimeRole, bool, bool)] = &[
+        (
+            "swift_bridgeObjectRetain",
+            RuntimeRole::ImplicitRetain,
+            true,
+            true,
+        ),
+        (
+            "swift_bridgeObjectRelease",
+            RuntimeRole::ImplicitRelease,
+            true,
+            false,
+        ),
+        (
+            "swift_bridgeObjectRetain_n",
+            RuntimeRole::ImplicitRetain,
+            true,
+            true,
+        ),
+        (
+            "swift_bridgeObjectRelease_n",
+            RuntimeRole::ImplicitRelease,
+            true,
+            false,
+        ),
+        ("swift_retain", RuntimeRole::ImplicitRetain, true, true),
+        ("swift_release", RuntimeRole::ImplicitRelease, true, false),
+        ("swift_retain_n", RuntimeRole::ImplicitRetain, true, true),
+        ("swift_release_n", RuntimeRole::ImplicitRelease, true, false),
+        ("swift_beginAccess", RuntimeRole::AccessGuard, true, true),
+        ("swift_endAccess", RuntimeRole::AccessGuard, true, false),
+        (
+            "swift_isUniquelyReferenced_nonNull_native",
+            RuntimeRole::UniqueCheck,
+            true,
+            true,
+        ),
+        ("swift_allocObject", RuntimeRole::Allocation, true, true),
+        ("swift_deallocObject", RuntimeRole::Deinit, true, false),
+        (
+            "swift_unknownObjectWeakInit",
+            RuntimeRole::Allocation,
+            true,
+            true,
+        ),
+        (
+            "swift_unknownObjectWeakDestroy",
+            RuntimeRole::Deinit,
+            true,
+            false,
+        ),
+        (
+            "swift_unknownObjectWeakLoadStrong",
+            RuntimeRole::Other,
+            true,
+            true,
+        ),
+        ("swift_weakInit", RuntimeRole::Allocation, true, true),
+        ("swift_weakDestroy", RuntimeRole::Deinit, true, false),
+        ("swift_weakLoadStrong", RuntimeRole::Other, true, true),
+        (
+            "swift_initStaticObject",
+            RuntimeRole::Allocation,
+            true,
+            true,
+        ),
+        ("swift_once", RuntimeRole::Other, true, false),
+        ("swift_getObjectType", RuntimeRole::Other, true, true),
+        (
+            "swift_getInitializedObjCClass",
+            RuntimeRole::Other,
+            true,
+            true,
+        ),
+        ("__trap", RuntimeRole::Trap, false, false),
+        ("swift_unexpectedError", RuntimeRole::Trap, false, false),
+        ("swift_errorInMain", RuntimeRole::Other, true, false),
+        ("swift_willThrow", RuntimeRole::Other, true, false),
+        ("swift_allocError", RuntimeRole::Allocation, true, true),
+        (
+            "__swift_instantiateConcreteTypeFromMangledName",
+            RuntimeRole::Other,
+            true,
+            true,
+        ),
+        ("swift_allocBox", RuntimeRole::Allocation, true, true),
+        ("swift_projectBox", RuntimeRole::Other, true, true),
+        ("swift_checkMetadataState", RuntimeRole::Other, true, true),
+        ("swift_dynamicCast", RuntimeRole::Other, true, true),
+        (
+            "__swift_destroy_boxed_opaque_existential_0",
+            RuntimeRole::Deinit,
+            true,
+            false,
+        ),
+        (
+            "__swift_destroy_boxed_opaque_existential_1",
+            RuntimeRole::Deinit,
+            true,
+            false,
+        ),
+        (
+            "__swift_project_boxed_opaque_existential_0",
+            RuntimeRole::Other,
+            true,
+            true,
+        ),
+        (
+            "__swift_project_boxed_opaque_existential_1",
+            RuntimeRole::Other,
+            true,
+            true,
+        ),
+        ("objc_retain", RuntimeRole::ImplicitRetain, true, true),
+        ("objc_release", RuntimeRole::ImplicitRelease, true, false),
+        ("objc_autoreleasePoolPush", RuntimeRole::Other, false, true),
+        ("objc_autoreleasePoolPop", RuntimeRole::Other, false, false),
+    ];
+    for (symbol, role, implicit, result) in cases {
+        let evidence = runtime_evidence(symbol)
+            .unwrap_or_else(|| panic!("missing runtime classification for {symbol}"));
+        assert_eq!(evidence.symbol, *symbol, "{symbol}");
+        assert_eq!(evidence.role, *role, "{symbol}");
+        assert_eq!(evidence.implicit, *implicit, "{symbol}");
+        assert_eq!(evidence.result_visible, *result, "{symbol}");
+        assert!(!evidence.reason.is_empty(), "{symbol}");
+        assert!(!evidence.evidence.is_empty(), "{symbol}");
+        assert_eq!(runtime_role(symbol), Some(*role), "{symbol}");
+        assert_eq!(is_implicit_swift_runtime(symbol), *implicit, "{symbol}");
+        assert!(implicit_runtime_reason(symbol).is_some(), "{symbol}");
+    }
+}
+
+#[test]
+fn macho_table_spellings_and_call_operands_normalize_to_the_same_symbol() {
+    let plain = runtime_evidence("swift_retain").unwrap();
+    for written in [
+        "_swift_retain",
+        "swift_retain(v2)",
+        "&swift_retain;",
+        "swift_retain@1",
+    ] {
+        let evidence = runtime_evidence(written)
+            .unwrap_or_else(|| panic!("expected runtime evidence for {written}"));
+        assert_eq!(evidence.symbol, "swift_retain", "{written}");
+        assert_eq!(evidence.role, plain.role, "{written}");
+        assert_eq!(evidence.evidence, plain.evidence, "{written}");
+    }
+    assert_eq!(
+        runtime_evidence("___trap").map(|evidence| evidence.symbol),
+        Some("__trap")
+    );
+    assert_eq!(
+        runtime_evidence("___swift_instantiateConcreteTypeFromMangledName")
+            .map(|evidence| evidence.symbol),
+        Some("__swift_instantiateConcreteTypeFromMangledName")
+    );
+    assert_eq!(
+        runtime_evidence("_swift_stdlib_reportUnimplementedInitializer")
+            .map(|evidence| evidence.symbol),
+        Some("_swift_stdlib_reportUnimplementedInitializer")
+    );
+    assert_eq!(
+        runtime_evidence("__swift_stdlib_reportUnimplementedInitializer")
+            .map(|evidence| evidence.symbol),
+        Some("_swift_stdlib_reportUnimplementedInitializer")
+    );
+    assert_eq!(
+        runtime_evidence("___swift_destroy_boxed_opaque_existential_0")
+            .map(|evidence| evidence.symbol),
+        Some("__swift_destroy_boxed_opaque_existential_0")
+    );
+    assert_eq!(
+        runtime_evidence("___swift_project_boxed_opaque_existential_1")
+            .map(|evidence| evidence.symbol),
+        Some("__swift_project_boxed_opaque_existential_1")
+    );
+}
+
+#[test]
+fn empty_collection_singletons_are_classified() {
+    for (written, kind) in [
+        ("_swiftEmptyArrayStorage", EmptyCollectionKind::Array),
+        ("__swiftEmptyArrayStorage", EmptyCollectionKind::Array),
+        ("swiftEmptyArrayStorage", EmptyCollectionKind::Array),
+        ("_swiftEmptySetSingleton", EmptyCollectionKind::Set),
+        ("__swiftEmptySetSingleton", EmptyCollectionKind::Set),
+        (
+            "_swiftEmptyDictionarySingleton",
+            EmptyCollectionKind::Dictionary,
+        ),
+        ("&_swiftEmptyArrayStorage", EmptyCollectionKind::Array),
+        (
+            "(uint64_t)&_swiftEmptyArrayStorage",
+            EmptyCollectionKind::Array,
+        ),
+        (
+            "((uint64_t)&_swiftEmptySetSingleton)",
+            EmptyCollectionKind::Set,
+        ),
+        (
+            "(uint64_t)&_swiftEmptyDictionarySingleton",
+            EmptyCollectionKind::Dictionary,
+        ),
+        ("(&_swiftEmptyArrayStorage)", EmptyCollectionKind::Array),
+    ] {
+        assert_eq!(swift_empty_collection(written), Some(kind), "{written}");
+        let evidence =
+            runtime_evidence(written).unwrap_or_else(|| panic!("missing singleton {written}"));
+        assert_eq!(evidence.role, RuntimeRole::Other, "{written}");
+        assert!(evidence.implicit, "{written}");
+        assert_eq!(evidence.symbol, kind.symbol(), "{written}");
+        // A data singleton is not a callable name.
+        assert!(swift_call_name(written).is_none(), "{written}");
+    }
+    for (kind, literal) in [
+        (EmptyCollectionKind::Array, "[]"),
+        (EmptyCollectionKind::Set, "Set()"),
+        (EmptyCollectionKind::Dictionary, "[:]"),
+    ] {
+        assert_eq!(kind.literal(), literal);
+    }
+    assert!(swift_empty_collection("_swiftEmptySomething").is_none());
+    assert_eq!(
+        rewrite_empty_collection_operands("dictionaryLiteral(&_swiftEmptyArrayStorage)"),
+        "dictionaryLiteral([])"
+    );
+    assert_eq!(
+        rewrite_empty_collection_operands("v15 = (uint64_t)&_swiftEmptySetSingleton;"),
+        "v15 = Set();"
+    );
+    assert_eq!(
+        rewrite_empty_collection_operands("v11 = (uint64_t)&_swiftEmptyArrayStorage;"),
+        "v11 = [];"
+    );
+    assert_eq!(
+        rewrite_empty_collection_operands("let x = ((uint64_t)&_swiftEmptyDictionarySingleton)"),
+        "let x = ([:])"
+    );
+    assert_eq!(
+        rewrite_empty_collection_operands("\"&_swiftEmptyArrayStorage\""),
+        "\"&_swiftEmptyArrayStorage\""
+    );
+    assert_eq!(
+        rewrite_empty_collection_operands(
+            "foo_swiftEmptyArrayStorage + &_swiftEmptyArrayStorage + 8"
+        ),
+        "foo_swiftEmptyArrayStorage + &_swiftEmptyArrayStorage + 8"
+    );
+    assert_eq!(
+        rewrite_empty_collection_operands("if v15 == (&_swiftEmptyArrayStorage) { }"),
+        "if v15 == ([]) { }"
+    );
+}
+
+#[test]
+fn unknown_names_are_not_classified_as_runtime() {
+    for name in [
+        "swift_foo",
+        "swift_retained",
+        "swift_retain_extra",
+        "my_swift_retain",
+        "swift_bridgeObject",
+        "objc_msgSend",
+        "objc_allocWithZone",
+        "_swift_unknown",
+        "",
+        "   ",
+    ] {
+        assert!(runtime_role(name).is_none(), "{name}");
+        assert!(!is_implicit_swift_runtime(name), "{name}");
+        assert!(runtime_evidence(name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn runtime_call_names_are_readable_intrinsics() {
+    let alloc = call("swift_allocObject");
+    assert_eq!(alloc.receiver_kind, ReceiverKind::SwiftRuntime);
+    assert_eq!(alloc.path, "Swift.allocObject");
+    assert_eq!(alloc.call_display, "Swift.allocObject");
+    assert_eq!(alloc.kind, SwiftCallKind::RuntimeIntrinsic);
+    assert!(alloc.evidence.contains("swift_allocObject"));
+
+    let weak = call("swift_unknownObjectWeakInit");
+    assert_eq!(weak.path, "Swift.unknownObjectWeakInit");
+
+    let instantiate = call("__swift_instantiateConcreteTypeFromMangledName");
+    assert_eq!(
+        instantiate.path,
+        "Swift.instantiateConcreteTypeFromMangledName"
+    );
+
+    let report = call("_swift_stdlib_reportUnimplementedInitializer");
+    assert_eq!(report.receiver_kind, ReceiverKind::SwiftRuntime);
+    assert_eq!(report.path, "Swift.stdlib_reportUnimplementedInitializer");
+
+    let trap = call("__trap");
+    assert_eq!(trap.receiver_kind, ReceiverKind::SwiftRuntime);
+    assert_eq!(trap.call_display, "fatalError()");
+    assert_eq!(trap.path, "Swift.fatalError");
+}
+
+#[test]
+fn raw_stdlib_methods_decode_with_labels_and_receiver() {
+    let has_prefix = call("_$sSS9hasPrefixySbSSF");
+    assert_eq!(has_prefix.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(has_prefix.module, "Swift");
+    assert_eq!(has_prefix.owner.as_deref(), Some("String"));
+    assert_eq!(has_prefix.member, "hasPrefix");
+    assert_eq!(has_prefix.path, "String.hasPrefix");
+    assert_eq!(has_prefix.call_display, "String.hasPrefix(_:)");
+    assert_eq!(has_prefix.labels, vec!["_"]);
+    assert_eq!(has_prefix.kind, SwiftCallKind::Method);
+    assert!(!has_prefix.is_static);
+    assert!(
+        has_prefix
+            .evidence
+            .contains("Swift.String.hasPrefix(Swift.String) -> Swift.Bool")
+    );
+
+    let count = call("_$sSS5countSivg");
+    assert_eq!(count.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(count.path, "String.count");
+    assert_eq!(count.call_display, "String.count");
+    assert!(count.labels.is_empty());
+    assert_eq!(count.kind, SwiftCallKind::PropertyGetter);
+    assert_eq!(count.owner.as_deref(), Some("String"));
+
+    let lowercase = call("_$sSS10lowercasedSSyF");
+    assert_eq!(lowercase.path, "String.lowercased");
+    assert_eq!(lowercase.call_display, "String.lowercased()");
+    assert!(lowercase.labels.is_empty());
+
+    let append = call("_$sSS6appendyySSF");
+    assert_eq!(append.call_display, "String.append(_:)");
+    assert_eq!(append.labels, vec!["_"]);
+}
+
+#[test]
+fn dispatch_extension_method_with_closure_parameter_decodes() {
+    // `parse_function_name` in the name layer declines this parameter list
+    // (`execute: @convention(block) () -> ()`); the module's lighter parser
+    // extracts the path and labels from the demangled text the same way.
+    let raw = "_$sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline3qos5flags7executeyAC0D4TimeV_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF";
+    for written in [
+        raw,
+        "_sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline3qos5flags7executeyAC0D4TimeV_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF",
+    ] {
+        let async_after = call(written);
+        assert_eq!(async_after.receiver_kind, ReceiverKind::Instance);
+        assert_eq!(async_after.module, "__C");
+        assert_eq!(async_after.extension_module.as_deref(), Some("Dispatch"));
+        assert_eq!(async_after.owner.as_deref(), Some("OS_dispatch_queue"));
+        assert_eq!(async_after.path, "OS_dispatch_queue.asyncAfter");
+        assert_eq!(
+            async_after.call_display,
+            "OS_dispatch_queue.asyncAfter(deadline:qos:flags:execute:)"
+        );
+        assert_eq!(
+            async_after.labels,
+            vec!["deadline", "qos", "flags", "execute"]
+        );
+        assert_eq!(async_after.kind, SwiftCallKind::Method);
+    }
+
+    let main = call("_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ");
+    assert_eq!(main.kind, SwiftCallKind::PropertyGetter);
+    assert_eq!(main.receiver_kind, ReceiverKind::Static);
+    assert!(main.is_static);
+    assert_eq!(main.path, "OS_dispatch_queue.main");
+    assert_eq!(main.call_display, "OS_dispatch_queue.main");
+    assert!(main.labels.is_empty());
+    assert_eq!(main.extension_module.as_deref(), Some("Dispatch"));
+}
+
+#[test]
+fn static_operator_dispatch_thunk_keeps_operator_name_and_labels() {
+    let equal = call("_$sSQ2eeoiySbx_xtFZTj");
+    assert_eq!(equal.kind, SwiftCallKind::Thunk);
+    assert!(equal.is_thunk);
+    assert_eq!(equal.receiver_kind, ReceiverKind::Static);
+    assert!(equal.is_static);
+    assert_eq!(equal.owner.as_deref(), Some("Equatable"));
+    assert_eq!(equal.path, "Equatable.== infix");
+    assert_eq!(equal.call_display, "Equatable.== infix(_:_:)");
+    assert_eq!(equal.labels, vec!["_", "_"]);
+}
+
+#[test]
+fn raw_initializers_and_static_methods() {
+    let dictionary = call("_$sSD17dictionaryLiteralSDyxq_Gx_q_td_tcfC");
+    assert_eq!(dictionary.receiver_kind, ReceiverKind::Static);
+    assert_eq!(dictionary.kind, SwiftCallKind::Initializer);
+    assert!(dictionary.is_static);
+    assert_eq!(dictionary.owner.as_deref(), Some("Dictionary"));
+    assert_eq!(dictionary.member, "init");
+    assert_eq!(dictionary.path, "Dictionary.init");
+    assert_eq!(
+        dictionary.call_display,
+        "Dictionary.init(dictionaryLiteral:)"
+    );
+    assert_eq!(dictionary.labels, vec!["dictionaryLiteral"]);
+
+    let from_substring = call("_$sSS14_fromSubstringySSSshFZ");
+    assert_eq!(from_substring.receiver_kind, ReceiverKind::Static);
+    assert!(from_substring.is_static);
+    assert_eq!(from_substring.path, "String._fromSubstring");
+    assert_eq!(from_substring.call_display, "String._fromSubstring(_:)");
+    assert_eq!(from_substring.labels, vec!["_"]);
+
+    let resize = call("_$ss11_SetStorageC6resize8original8capacity4moveAByxGs05__RawaB0C_SiSbtFZ");
+    assert_eq!(resize.receiver_kind, ReceiverKind::Static);
+    assert_eq!(resize.owner.as_deref(), Some("_SetStorage"));
+    assert_eq!(resize.path, "_SetStorage.resize");
+    assert_eq!(
+        resize.call_display,
+        "_SetStorage.resize(original:capacity:move:)"
+    );
+    assert_eq!(resize.labels, vec!["original", "capacity", "move"]);
+}
+
+#[test]
+fn extensions_record_their_module() {
+    let bridge = call("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+    assert_eq!(bridge.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(bridge.module, "Swift");
+    assert_eq!(bridge.extension_module.as_deref(), Some("Foundation"));
+    assert_eq!(bridge.path, "String._bridgeToObjectiveC");
+    assert_eq!(bridge.call_display, "String._bridgeToObjectiveC()");
+    assert!(bridge.labels.is_empty());
+    assert!(bridge.evidence.contains("(extension in Foundation)"));
+
+    let double = call("_$sSd10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF");
+    assert_eq!(double.owner.as_deref(), Some("Double"));
+    assert_eq!(double.call_display, "Double._bridgeToObjectiveC()");
+    assert_eq!(double.extension_module.as_deref(), Some("Foundation"));
+
+    let drop_first = call("_$sSlsE9dropFirsty11SubSequenceQzSiF");
+    assert_eq!(drop_first.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(drop_first.module, "Swift");
+    assert_eq!(drop_first.extension_module.as_deref(), Some("Swift"));
+    assert_eq!(drop_first.owner.as_deref(), Some("Collection"));
+    assert_eq!(drop_first.path, "Collection.dropFirst");
+    assert_eq!(drop_first.call_display, "Collection.dropFirst(_:)");
+    assert_eq!(drop_first.labels, vec!["_"]);
+
+    let static_bridge =
+        call("_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ");
+    assert_eq!(static_bridge.receiver_kind, ReceiverKind::Static);
+    assert!(static_bridge.is_static);
+    assert_eq!(
+        static_bridge.path,
+        "String._unconditionallyBridgeFromObjectiveC"
+    );
+    assert_eq!(
+        static_bridge.call_display,
+        "String._unconditionallyBridgeFromObjectiveC(_:)"
+    );
+    assert_eq!(
+        static_bridge.extension_module.as_deref(),
+        Some("Foundation")
+    );
+}
+
+#[test]
+fn foundation_methods_and_dispatch_thunks() {
+    let write = call("_$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF");
+    assert_eq!(write.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(write.module, "Foundation");
+    assert_eq!(write.owner.as_deref(), Some("Data"));
+    assert_eq!(write.path, "Data.write");
+    assert_eq!(write.call_display, "Data.write(to:options:)");
+    assert_eq!(write.labels, vec!["to", "options"]);
+
+    let encode = call("_$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj");
+    assert_eq!(encode.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(encode.kind, SwiftCallKind::Thunk);
+    assert!(encode.is_thunk);
+    assert_eq!(encode.path, "JSONEncoder.encode");
+    assert_eq!(encode.call_display, "JSONEncoder.encode(_:)");
+    assert_eq!(encode.labels, vec!["_"]);
+
+    let decode = call("_$s10Foundation11JSONDecoderC6decode_4fromxxm_AA4DataVtKSeRzlFTj");
+    assert_eq!(decode.kind, SwiftCallKind::Thunk);
+    assert_eq!(decode.path, "JSONDecoder.decode");
+    assert_eq!(decode.call_display, "JSONDecoder.decode(_:from:)");
+    assert_eq!(decode.labels, vec!["_", "from"]);
+}
+
+#[test]
+fn specialization_suffixes_use_the_complete_base_entity() {
+    // Printed spelling of a raw symbol (`$` collapsed to `_`) with a `Tg5`
+    // generic-specialization suffix.
+    let drop_first = call("_sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4ng_n");
+    assert_eq!(drop_first.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(drop_first.path, "Collection.dropFirst");
+    assert_eq!(drop_first.call_display, "Collection.dropFirst(_:)");
+    assert_eq!(drop_first.extension_module.as_deref(), Some("Swift"));
+    assert!(drop_first.is_thunk);
+    assert!(
+        drop_first.evidence.contains("Tg5"),
+        "{}",
+        drop_first.evidence
+    );
+
+    let set_value =
+        call("_$ss17_NativeDictionaryV8setValue_6forKey8isUniqueyq_n_xSbtFSS_SaySSGTg5");
+    assert_eq!(set_value.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(set_value.owner.as_deref(), Some("_NativeDictionary"));
+    assert_eq!(set_value.member, "setValue");
+    assert_eq!(set_value.path, "_NativeDictionary.setValue");
+    assert_eq!(
+        set_value.call_display,
+        "_NativeDictionary.setValue(_:forKey:isUnique:)"
+    );
+    assert_eq!(set_value.labels, vec!["_", "forKey", "isUnique"]);
+
+    let consume = call(
+        "_$ss12_ArrayBufferV20_consumeAndCreateNew14bufferIsUnique15minimumCapacity13growForAppendAByxGSb_SiSbtFSS_Tg5",
+    );
+    assert_eq!(consume.owner.as_deref(), Some("_ArrayBuffer"));
+    assert_eq!(consume.member, "_consumeAndCreateNew");
+    assert_eq!(
+        consume.call_display,
+        "_ArrayBuffer._consumeAndCreateNew(bufferIsUnique:minimumCapacity:growForAppend:)"
+    );
+    assert_eq!(
+        consume.labels,
+        vec!["bufferIsUnique", "minimumCapacity", "growForAppend"]
+    );
+
+    let find = call(
+        "_$ss22__RawDictionaryStorageC4findys10_HashTableV6BucketV6bucket_Sb5foundtxSHRzlFSS_Tg5",
+    );
+    assert_eq!(find.owner.as_deref(), Some("__RawDictionaryStorage"));
+    assert_eq!(find.path, "__RawDictionaryStorage.find");
+    assert_eq!(find.call_display, "__RawDictionaryStorage.find(_:)");
+    assert_eq!(find.labels, vec!["_"]);
+
+    let remove = call("_$sSD8_VariantV11removeValue6forKeyq_Sgx_tFSS_SSTg5");
+    assert_eq!(remove.owner.as_deref(), Some("Dictionary._Variant"));
+    assert_eq!(remove.path, "Dictionary._Variant.removeValue");
+    assert_eq!(
+        remove.call_display,
+        "Dictionary._Variant.removeValue(forKey:)"
+    );
+    assert_eq!(remove.labels, vec!["forKey"]);
+
+    let literal = call("_$sSD17dictionaryLiteralSDyxq_Gx_q_td_tcfCSS_SaySSGTt0g5Tf4g_n");
+    assert_eq!(literal.receiver_kind, ReceiverKind::Static);
+    assert_eq!(literal.kind, SwiftCallKind::Initializer);
+    assert_eq!(literal.path, "Dictionary.init");
+    assert_eq!(literal.call_display, "Dictionary.init(dictionaryLiteral:)");
+    assert_eq!(literal.labels, vec!["dictionaryLiteral"]);
+
+    let pre = call(
+        "_$ss22_ContiguousArrayBufferV19_uninitializedCount15minimumCapacityAByxGSi_SitcfCSS_Tt1g5",
+    );
+    assert_eq!(pre.receiver_kind, ReceiverKind::Static);
+    assert_eq!(pre.kind, SwiftCallKind::Initializer);
+    assert_eq!(pre.path, "_ContiguousArrayBuffer.init");
+    assert_eq!(
+        pre.call_display,
+        "_ContiguousArrayBuffer.init(_uninitializedCount:minimumCapacity:)"
+    );
+    assert_eq!(pre.labels, vec!["_uninitializedCount", "minimumCapacity"]);
+
+    let make_unique = call("_$sSa034_makeUniqueAndReserveCapacityIfNotB0yyFyXl_Ts5");
+    assert_eq!(make_unique.owner.as_deref(), Some("Array"));
+    assert_eq!(
+        make_unique.path,
+        "Array._makeUniqueAndReserveCapacityIfNotUnique"
+    );
+    assert_eq!(
+        make_unique.call_display,
+        "Array._makeUniqueAndReserveCapacityIfNotUnique()"
+    );
+    assert!(make_unique.labels.is_empty());
+
+    let replace = call(
+        "_sSa15replaceSubrange_4withySnySiG_qd__nt7ElementQyd__RszSlRd__lFSS_s15EmptyCollectionVySSGTg5Tf4ndn_n",
+    );
+    assert_eq!(replace.owner.as_deref(), Some("Array"));
+    assert_eq!(replace.path, "Array.replaceSubrange");
+    assert_eq!(replace.call_display, "Array.replaceSubrange(_:with:)");
+    assert_eq!(replace.labels, vec!["_", "with"]);
+
+    let copy_sequence = call(
+        "_$sSTsE21_copySequenceContents12initializing8IteratorQz_SitSry7ElementQzG_tFShySSG_Tg5",
+    );
+    assert_eq!(copy_sequence.owner.as_deref(), Some("Sequence"));
+    assert_eq!(copy_sequence.path, "Sequence._copySequenceContents");
+    assert_eq!(
+        copy_sequence.call_display,
+        "Sequence._copySequenceContents(initializing:)"
+    );
+    assert_eq!(copy_sequence.labels, vec!["initializing"]);
+}
+
+#[test]
+fn truncated_printed_symbol_keeps_the_complete_entity_prefix() {
+    // The decompiler bounds a printed identifier at 160 bytes. Build a
+    // truncated printed spelling of a real specialization of
+    // `Collection.dropFirst` by padding the generic-argument tail; the
+    // base entity before the suffix is complete and must decode.
+    let mut truncated = String::from("_sSlsE9dropFirsty11SubSequenceQzSiF");
+    while truncated.len() < 160 {
+        truncated.push_str("SaySSG");
+    }
+    truncated.truncate(160);
+    assert_eq!(truncated.len(), 160);
+    let call = call(&truncated);
+    assert_eq!(call.path, "Collection.dropFirst");
+    assert_eq!(call.call_display, "Collection.dropFirst(_:)");
+    assert_eq!(call.labels, vec!["_"]);
+    assert!(call.evidence.contains("truncated"), "{}", call.evidence);
+}
+
+#[test]
+fn outlined_value_witness_symbols_decode_the_type_before_wo() {
+    let consume = call("_$sSh8IteratorV8_VariantOySS__GWOe");
+    assert_eq!(consume.kind, SwiftCallKind::ValueWitness);
+    assert_eq!(consume.receiver_kind, ReceiverKind::StdlibFunction);
+    assert_eq!(consume.module, "Swift");
+    assert_eq!(consume.path, "Variant_consume");
+    assert_eq!(
+        consume.owner.as_deref(),
+        Some("Set<String>.Iterator._Variant")
+    );
+    assert_eq!(consume.member, "consume");
+    assert_eq!(
+        consume.call_display,
+        "outlined consume of Set<String>.Iterator._Variant"
+    );
+    assert!(consume.labels.is_empty());
+    assert!(consume.evidence.contains("WOe"));
+
+    let copy = call("_$s10FixtureApp4ItemVWOc");
+    assert_eq!(copy.kind, SwiftCallKind::ValueWitness);
+    assert_eq!(copy.module, "FixtureApp");
+    assert_eq!(copy.path, "Item_copy");
+    assert_eq!(copy.owner.as_deref(), Some("FixtureApp.Item"));
+    assert_eq!(copy.member, "initWithCopy");
+    assert_eq!(
+        copy.call_display,
+        "outlined init with copy of FixtureApp.Item"
+    );
+
+    let destroy = call("_$s10FixtureApp4ItemVWOhTm");
+    assert_eq!(destroy.kind, SwiftCallKind::ValueWitness);
+    assert_eq!(destroy.path, "Item_destroy");
+    assert_eq!(
+        destroy.call_display,
+        "outlined destroy of FixtureApp.Item (merged)"
+    );
+    assert!(
+        destroy
+            .demangled
+            .as_deref()
+            .is_some_and(|text| text.contains("merged"))
+    );
+
+    let tag = call("_$s10FixtureApp4ItemVWOg");
+    assert_eq!(tag.path, "Item_enumGetTag");
+    assert_eq!(tag.member, "enumGetTag");
+    assert_eq!(tag.call_display, "outlined enum get tag of FixtureApp.Item");
+}
+
+#[test]
+fn printed_descriptive_stdlib_names_decode() {
+    let has_prefix = call("Swift_String_hasPrefix_Swift_String_Swift_Bool");
+    assert_eq!(has_prefix.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(has_prefix.module, "Swift");
+    assert_eq!(has_prefix.owner.as_deref(), Some("String"));
+    assert_eq!(has_prefix.path, "String.hasPrefix");
+    assert_eq!(has_prefix.call_display, "String.hasPrefix(_:)");
+    assert_eq!(has_prefix.labels, vec!["_"]);
+    assert_eq!(has_prefix.kind, SwiftCallKind::Method);
+    assert!(
+        has_prefix
+            .evidence
+            .contains("printed descriptive identifier")
+    );
+
+    let count = call("Swift_String_count_getter_Swift_Int");
+    assert_eq!(count.kind, SwiftCallKind::PropertyGetter);
+    assert_eq!(count.path, "String.count");
+    assert_eq!(count.call_display, "String.count");
+    assert!(count.labels.is_empty());
+    assert_eq!(count.receiver_kind, ReceiverKind::Instance);
+
+    let compare = call(
+        "Swift__stringCompareWithSmolCheck__Swift__StringGuts__Swift__StringGuts_expecting_Swift__StringComparisonResult_Swift_Bool",
+    );
+    assert_eq!(compare.receiver_kind, ReceiverKind::StdlibFunction);
+    assert_eq!(compare.owner, None);
+    assert_eq!(compare.member, "_stringCompareWithSmolCheck");
+    assert_eq!(
+        compare.call_display,
+        "_stringCompareWithSmolCheck(_:_:expecting:)"
+    );
+    assert_eq!(compare.labels, vec!["_", "_", "expecting"]);
+
+    let bridge_any = call("Swift__bridgeAnythingToObjectiveC_A_A_Swift_AnyObject");
+    assert_eq!(bridge_any.receiver_kind, ReceiverKind::StdlibFunction);
+    assert_eq!(bridge_any.member, "_bridgeAnythingToObjectiveC");
+    assert_eq!(bridge_any.call_display, "_bridgeAnythingToObjectiveC(_:)");
+    assert_eq!(bridge_any.labels, vec!["_"]);
+
+    let from_substring =
+        call("static_Swift_String__fromSubstring___shared_Swift_Substring_Swift_String");
+    assert_eq!(from_substring.receiver_kind, ReceiverKind::Static);
+    assert!(from_substring.is_static);
+    assert_eq!(from_substring.path, "String._fromSubstring");
+    assert_eq!(from_substring.call_display, "String._fromSubstring(_:)");
+    assert_eq!(from_substring.labels, vec!["_"]);
+
+    let bridge = call("_extension_in_Foundation_Swift_String__bridgeToObjectiveC___C_NSString");
+    assert_eq!(bridge.module, "Swift");
+    assert_eq!(bridge.extension_module.as_deref(), Some("Foundation"));
+    assert_eq!(bridge.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(bridge.path, "String._bridgeToObjectiveC");
+    assert_eq!(bridge.call_display, "String._bridgeToObjectiveC()");
+    assert!(bridge.labels.is_empty());
+
+    let unconditional = call(
+        "static_extension_in_Foundation_Swift_String__unconditionallyBridgeFromObjectiveC_Swift_Optional___C_NSString_Swift_String",
+    );
+    assert_eq!(unconditional.receiver_kind, ReceiverKind::Static);
+    assert!(unconditional.is_static);
+    assert_eq!(
+        unconditional.extension_module.as_deref(),
+        Some("Foundation")
+    );
+    assert_eq!(
+        unconditional.path,
+        "String._unconditionallyBridgeFromObjectiveC"
+    );
+    assert_eq!(
+        unconditional.call_display,
+        "String._unconditionallyBridgeFromObjectiveC(_:)"
+    );
+    assert_eq!(unconditional.labels, vec!["_"]);
+
+    let write =
+        call("Foundation_Data_write_to_Foundation_URL_options___C_NSDataWritingOptions_throws");
+    assert_eq!(write.module, "Foundation");
+    assert_eq!(write.owner.as_deref(), Some("Data"));
+    assert_eq!(write.path, "Data.write");
+    assert_eq!(write.call_display, "Data.write(to:options:)");
+    assert_eq!(write.labels, vec!["to", "options"]);
+    assert_eq!(write.receiver_kind, ReceiverKind::Instance);
+
+    let dict_init = call("Swift_Dictionary_init_dictionaryLiteral_Swift_String");
+    assert_eq!(dict_init.kind, SwiftCallKind::Initializer);
+    assert_eq!(dict_init.receiver_kind, ReceiverKind::Static);
+    assert_eq!(dict_init.path, "Dictionary.init");
+    assert_eq!(
+        dict_init.call_display,
+        "Dictionary.init(dictionaryLiteral:)"
+    );
+
+    let allocating = call("Swift_Dictionary___allocating_init_dictionaryLiteral_Swift_String");
+    assert_eq!(allocating.kind, SwiftCallKind::Initializer);
+    assert_eq!(allocating.path, "Dictionary.init");
+
+    let double_bridge =
+        call("_extension_in_Foundation_Swift_Double__bridgeToObjectiveC___C_NSNumber");
+    assert_eq!(double_bridge.owner.as_deref(), Some("Double"));
+    assert_eq!(double_bridge.call_display, "Double._bridgeToObjectiveC()");
+    assert_eq!(
+        double_bridge.extension_module.as_deref(),
+        Some("Foundation")
+    );
+}
+
+#[test]
+fn printed_descriptive_thunks_and_metadata_decode() {
+    let encode = call(
+        "dispatch_thunk_of_Foundation_JSONEncoder_encode_A_where_A_Swift_Encodable_A_throws_Foundation_Data",
+    );
+    assert_eq!(encode.kind, SwiftCallKind::Thunk);
+    assert!(encode.is_thunk);
+    assert_eq!(encode.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(encode.module, "Foundation");
+    assert_eq!(encode.owner.as_deref(), Some("JSONEncoder"));
+    assert_eq!(encode.path, "JSONEncoder.encode");
+    assert_eq!(encode.call_display, "JSONEncoder.encode(_:)");
+    assert_eq!(encode.labels, vec!["_"]);
+
+    let decode = call(
+        "dispatch_thunk_of_Foundation_JSONDecoder_decode_A_where_A_Swift_Decodable__A_Type_from_Foundation_Data_throws_A",
+    );
+    assert_eq!(decode.kind, SwiftCallKind::Thunk);
+    assert_eq!(decode.path, "JSONDecoder.decode");
+    assert_eq!(decode.call_display, "JSONDecoder.decode(_:from:)");
+    assert_eq!(decode.labels, vec!["_", "from"]);
+
+    let accessor = call("type_metadata_accessor_for_FixtureApp_AppDelegate");
+    assert_eq!(accessor.kind, SwiftCallKind::TypeMetadataAccessor);
+    assert_eq!(accessor.receiver_kind, ReceiverKind::Static);
+    assert!(accessor.is_static);
+    assert_eq!(accessor.module, "FixtureApp");
+    assert_eq!(accessor.owner.as_deref(), Some("FixtureApp.AppDelegate"));
+    assert_eq!(accessor.path, "FixtureApp.AppDelegate.self");
+    assert_eq!(accessor.call_display, "FixtureApp.AppDelegate.self");
+
+    let metadata = call("type_metadata_for_FixtureApp_LaunchLayout");
+    assert_eq!(metadata.kind, SwiftCallKind::TypeMetadata);
+    assert_eq!(metadata.receiver_kind, ReceiverKind::Static);
+    assert_eq!(metadata.path, "FixtureApp.LaunchLayout.self");
+
+    let witness = call(
+        "lazy_protocol_witness_table_accessor_for_type_FixtureApp_LaunchLayout_and_conformance_FixtureApp_LaunchLayout_Swift_Encodable_in_FixtureApp",
+    );
+    assert_eq!(witness.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(witness.receiver_kind, ReceiverKind::Static);
+    assert_eq!(witness.owner.as_deref(), Some("FixtureApp.LaunchLayout"));
+    assert_eq!(witness.path, "FixtureApp.LaunchLayout.witnessTable");
+    assert_eq!(witness.module, "FixtureApp");
+    assert!(
+        witness.evidence.contains("Swift.Encodable"),
+        "{}",
+        witness.evidence
+    );
+}
+
+#[test]
+fn raw_metadata_and_descriptors_do_not_look_like_calls() {
+    let accessor = call("_$s10FixtureApp4ItemVMa");
+    assert_eq!(accessor.kind, SwiftCallKind::TypeMetadataAccessor);
+    assert_eq!(accessor.path, "FixtureApp.Item.self");
+    assert_eq!(accessor.owner.as_deref(), Some("FixtureApp.Item"));
+
+    let metadata = call("_$s10FixtureApp4ItemVN");
+    assert_eq!(metadata.kind, SwiftCallKind::TypeMetadata);
+    assert_eq!(metadata.path, "FixtureApp.Item.self");
+
+    // A bare type symbol is not a callable entity and must not become
+    // `FixtureApp.Item()`.
+    assert!(swift_call_name("_$s10FixtureApp4ItemV").is_none());
+    assert!(swift_call_name("FixtureApp.Item").is_none());
+}
+
+#[test]
+fn application_descriptive_callables_decode_from_columns() {
+    let register = call(
+        "FixtureApp_HotKeyManager_register_keyCode_Swift_UInt32_modifiers_Swift_UInt32_action",
+    );
+    assert_eq!(register.module, "FixtureApp");
+    assert_eq!(register.owner.as_deref(), Some("HotKeyManager"));
+    assert_eq!(register.member, "register");
+    assert_eq!(register.path, "HotKeyManager.register");
+    assert_eq!(register.call_display, "HotKeyManager.register");
+    assert!(register.labels.is_empty());
+    assert_eq!(register.receiver_kind, ReceiverKind::Instance);
+    assert_eq!(register.kind, SwiftCallKind::Method);
+    assert!(!register.is_static);
+    assert!(register.evidence.contains("printed descriptive identifier"));
+    assert!(register.evidence.contains("module `FixtureApp`"));
+    assert!(register.evidence.contains("not recoverable"));
+
+    let scan = call("FixtureApp_AppScanner_scanApps_completion_Swift_Array_FixtureApp_AppItem");
+    assert_eq!(scan.module, "FixtureApp");
+    assert_eq!(scan.owner.as_deref(), Some("AppScanner"));
+    assert_eq!(scan.path, "AppScanner.scanApps");
+
+    let build = call(
+        "FixtureApp_AppDelegate_buildGridItems_in__8F894069762BC6FBD1D30195D5A57553_from_Swift_Array_FixtureApp_AppItem",
+    );
+    assert_eq!(build.module, "FixtureApp");
+    assert_eq!(build.owner.as_deref(), Some("AppDelegate"));
+    assert_eq!(build.member, "buildGridItems");
+    assert_eq!(build.path, "AppDelegate.buildGridItems");
+
+    let show = call("FixtureApp_AppDelegate_showPanel");
+    assert_eq!(show.module, "FixtureApp");
+    assert_eq!(show.owner.as_deref(), Some("AppDelegate"));
+    assert_eq!(show.path, "AppDelegate.showPanel");
+    assert_eq!(show.kind, SwiftCallKind::Method);
+
+    let specialized = call("FixtureApp_AppDelegate_showPanel_specialized");
+    assert_eq!(specialized.path, "AppDelegate.showPanel");
+    assert_eq!(specialized.kind, SwiftCallKind::Thunk);
+    assert!(specialized.is_thunk);
+    assert!(specialized.evidence.contains("suffix `specialized`"));
+
+    let close = call(
+        "FixtureApp_AppDelegate_closeFolder_in__8F894069762BC6FBD1D30195D5A57553_animated_Swift_Bool",
+    );
+    assert_eq!(close.path, "AppDelegate.closeFolder");
+
+    // Readable name-layer identifiers without the module column.
+    let owner_first = call("AppDelegate_setupMainMenu_specialized");
+    assert_eq!(owner_first.module, "");
+    assert_eq!(owner_first.owner.as_deref(), Some("AppDelegate"));
+    assert_eq!(owner_first.member, "setupMainMenu");
+    assert_eq!(owner_first.path, "AppDelegate.setupMainMenu");
+    assert_eq!(owner_first.kind, SwiftCallKind::Thunk);
+    assert!(owner_first.is_thunk);
+    assert!(owner_first.labels.is_empty());
+    assert!(owner_first.evidence.contains("suffix `specialized`"));
+
+    let simple = call("AppDelegate_setupPanel");
+    assert_eq!(simple.owner.as_deref(), Some("AppDelegate"));
+    assert_eq!(simple.path, "AppDelegate.setupPanel");
+    assert_eq!(simple.kind, SwiftCallKind::Method);
+    assert!(!simple.is_thunk);
+
+    let no_module = call("HotKeyManager_register_keyCode_Swift_UInt32");
+    assert_eq!(no_module.owner.as_deref(), Some("HotKeyManager"));
+    assert_eq!(no_module.path, "HotKeyManager.register");
+
+    // A module-qualified type with no member column is not a callable.
+    assert!(swift_call_name("FixtureApp_AppDelegate").is_none());
+}
+
+#[test]
+fn non_swift_and_malformed_names_stay_unclaimed() {
+    for name in [
+        "_extension_in_Dispatch___C_OS_dispatch_queue_asyncAfter_deadline",
+        "objc_msgSend",
+        "g_100052b00",
+        "Foundation",
+        "Swift_",
+        "AppDelegate_",
+        "type_metadata_accessor_for_",
+        "lazy_protocol_witness_table_accessor_for_type_",
+        "",
+        "   ",
+        "Swift_String_has\nPrefix",
+    ] {
+        assert!(swift_call_name(name).is_none(), "{name}");
+    }
+    let long = format!("Swift_String_{}", "a".repeat(2000));
+    assert!(swift_call_name(&long).is_none());
+}
+
+#[test]
+fn descriptive_label_table_agrees_with_raw_demangling() {
+    let pairs = [
+        (
+            "_$sSS9hasPrefixySbSSF",
+            "Swift_String_hasPrefix_Swift_String_Swift_Bool",
+        ),
+        (
+            "_$sSS14_fromSubstringySSSshFZ",
+            "static_Swift_String__fromSubstring___shared_Swift_Substring_Swift_String",
+        ),
+        (
+            "_$sSD17dictionaryLiteralSDyxq_Gx_q_td_tcfC",
+            "Swift_Dictionary_init_dictionaryLiteral_Swift_String",
+        ),
+        (
+            "_$sSD8_VariantV11removeValue6forKeyq_Sgx_tF",
+            "Swift_Dictionary__Variant_removeValue_forKey",
+        ),
+        (
+            "_$ss17_NativeDictionaryV8setValue_6forKey8isUniqueyq_n_xSbtF",
+            "Swift__NativeDictionary_setValue_forKey_isUnique",
+        ),
+        (
+            "_$ss22__RawDictionaryStorageC4findys10_HashTableV6BucketV6bucket_Sb5foundtxSHRzlF",
+            "Swift___RawDictionaryStorage_find_Swift__HashTable",
+        ),
+        (
+            "_$sSTsE21_copySequenceContents12initializing8IteratorQz_SitSry7ElementQzG_tF",
+            "Swift_Sequence__copySequenceContents_initializing",
+        ),
+        (
+            "_$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj",
+            "dispatch_thunk_of_Foundation_JSONEncoder_encode_A_where_A_Swift_Encodable_A_throws_Foundation_Data",
+        ),
+        (
+            "_$s10Foundation11JSONDecoderC6decode_4fromxxm_AA4DataVtKSeRzlFTj",
+            "dispatch_thunk_of_Foundation_JSONDecoder_decode_A_where_A_Swift_Decodable__A_Type_from_Foundation_Data_throws_A",
+        ),
+        (
+            "_$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF",
+            "Foundation_Data_write_to_Foundation_URL_options___C_NSDataWritingOptions_throws",
+        ),
+        (
+            "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF",
+            "_extension_in_Foundation_Swift_String__bridgeToObjectiveC___C_NSString",
+        ),
+        (
+            "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ",
+            "static_extension_in_Foundation_Swift_String__unconditionallyBridgeFromObjectiveC_Swift_Optional___C_NSString_Swift_String",
+        ),
+        (
+            "_$sSd10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF",
+            "_extension_in_Foundation_Swift_Double__bridgeToObjectiveC___C_NSNumber",
+        ),
+        (
+            "_$sSS10lowercasedSSyF",
+            "Swift_String_lowercased_Swift_String",
+        ),
+        ("_$sSS6appendyySSF", "Swift_String_append_Swift_String"),
+    ];
+    for (raw, descriptive) in pairs {
+        let from_raw = call(raw);
+        let from_printed = call(descriptive);
+        assert_eq!(from_raw.path, from_printed.path, "{descriptive}");
+        assert_eq!(from_raw.owner, from_printed.owner, "{descriptive}");
+        assert_eq!(from_raw.member, from_printed.member, "{descriptive}");
+        assert_eq!(from_raw.labels, from_printed.labels, "{descriptive}");
+        assert_eq!(
+            from_raw.call_display, from_printed.call_display,
+            "{descriptive}"
+        );
+        assert_eq!(
+            from_raw.receiver_kind, from_printed.receiver_kind,
+            "{descriptive}"
+        );
+        assert_eq!(from_raw.is_static, from_printed.is_static, "{descriptive}");
+    }
+}
+
+#[test]
+fn printed_members_without_a_verified_label_row_do_not_invent_labels() {
+    // A printed member not in the verified table keeps its path and leaves
+    // labels empty and the display free of invented `label:` syntax.
+    let unknown = call("Swift_String_someUnlistedOperation_Swift_Int");
+    assert_eq!(unknown.path, "String.someUnlistedOperation");
+    assert_eq!(unknown.call_display, "String.someUnlistedOperation");
+    assert!(unknown.labels.is_empty());
+    assert!(unknown.evidence.contains("not recoverable"));
+}

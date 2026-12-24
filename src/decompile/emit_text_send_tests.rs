@@ -285,12 +285,12 @@ fn a_class_method_uses_the_class_row_and_an_unknown_selector_keeps_its_notes() {
         call(SEND, CallConvention::Aapcs64),
     ]);
     let printed = print(ir, "aarch64", current(), 3);
-    let line = send_line(&printed, "objc_msgSend(");
+    let shared = send_line(&printed, "objc_msgSend(");
     assert!(
-        line.contains("/* objc: [NSApplication sharedApplication] */"),
+        shared.contains("/* objc: [NSApplication sharedApplication] */"),
         "{printed}"
     );
-    assert!(!has_notes(&line), "{printed}");
+    assert!(!has_notes(&shared), "{printed}");
 
     // -run is an instance method: on a class object (a class's class
     // methods) the table has no row and the notes stay.

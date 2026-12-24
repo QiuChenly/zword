@@ -443,6 +443,10 @@ impl CalleeSource for SwiftNames<'_> {
         self.inner.slot_entry(slot)
     }
 
+    fn swift_raw_name(&self, which: TableName) -> Option<String> {
+        self.inner.swift_raw_name(which)
+    }
+
     fn swift_name(&self, which: TableName, shown: &str) -> Option<String> {
         // Readable names for the records the source layer prints by value:
         // a type metadata accessor (`AppDelegate_typeMetadata`) and a
@@ -649,15 +653,15 @@ mod swift_fields_tests {
     const OFFSET_PANEL: u64 = 0x2000;
     const OFFSET_OTHER: u64 = 0x2008;
     const STUB_META: u64 = 0x2010;
-    const META_PANEL: &str = "_$s5Zeta6WidgetCMa";
+    const META_PANEL: &str = "_$s4Zeta6WidgetCMa";
     const FIELD_PANEL: &str =
-        "_$s5Zeta6WidgetC5panel5Zeta13PanelSettingsVvpWvd";
+        "_$s4Zeta6WidgetC5panelAA13PanelSettingsCvpWvd";
     const FIELD_PANEL_PRIVATE: &str =
-        "_$s5Zeta6WidgetC5panel33_0123456789ABCDEF0123456789ABCDEFLLAA13PanelSettingsVvpWvd";
+        "_$s4Zeta6WidgetC5panel33_0123456789ABCDEF0123456789ABCDEFLLAA13PanelSettingsCvpWvd";
     const FIELD_OTHER_CLASS: &str =
-        "_$s5Zeta5OtherC5valueSivpWvd";
+        "_$s4Zeta5OtherC5valueSivpWvd";
     const FIELD_GENERIC: &str =
-        "_$s5Zeta3BoxC5valuexvpWvd";
+        "_$s4Zeta3BoxC5valuexSgvpWvd";
 
     /// The diagnostics names for a data symbol under a profile.
     fn names(data: &[(u64, &str)]) -> CalleeNames {
@@ -689,29 +693,33 @@ mod swift_fields_tests {
         assert_eq!(other.c_name, "Other_value");
 
         let generic = crate::swift_names::field_offset(FIELD_GENERIC).unwrap();
-        assert_eq!(generic.type_path, "Zeta.Box<τ_0_0>");
-        assert!(generic.generic);
+        // The demangler prints the generic parameter as an anonymous `A`
+        // and the field's type as its Optional; the owner's generic
+        // parameter names cannot be read from the symbol itself.
+        assert_eq!(generic.type_path, "Zeta.Box");
+        assert!(!generic.generic);
         assert_eq!(generic.short_name, "Box");
         assert_eq!(generic.field, "value");
+        assert_eq!(generic.field_type, "Swift.Optional<A>");
 
         // Non-field symbols and non-Swift names give nothing.
         assert!(crate::swift_names::field_offset(META_PANEL).is_none());
-        assert!(crate::swift_names::field_offset("_$s5Zeta3appSo13NSApplicationCvp").is_none());
+        assert!(crate::swift_names::field_offset("_$s4Zeta3appSo13NSApplicationCvp").is_none());
         assert!(crate::swift_names::field_offset("_ZN3foo3barEv").is_none());
         assert!(crate::swift_names::field_offset("").is_none());
     }
 
     #[test]
     fn clang_imported_field_types_strip_the_objc_module() {
-        let raw = "_$s5Zeta6WidgetC5layersSo7CALayerCvpWvd";
+        let raw = "_$s4Zeta5View2C6layersSo7CALayerCSgvpWvd";
         let field = crate::swift_names::field_offset(raw).unwrap();
-        assert_eq!(field.type_path, "Zeta.Widget");
+        assert_eq!(field.type_path, "Zeta.View2");
         assert_eq!(field.field, "layers");
-        assert_eq!(field.field_type, "CALayer");
-        let optional = "_$s5Zeta6WidgetC5titleSSSgvpWvd";
+        assert_eq!(field.field_type, "Swift.Optional<CALayer>");
+        let optional = "_$s4Zeta5View2C5titleSSSgvpWvd";
         let field = crate::swift_names::field_offset(optional).unwrap();
         assert_eq!(field.field_type, "Swift.Optional<Swift.String>");
-        let optional_import = "_$s5Zeta6WidgetC4viewSo7NSViewCSgvpWvd";
+        let optional_import = "_$s4Zeta5View2C4viewSo6NSViewCSgvpWvd";
         let field = crate::swift_names::field_offset(optional_import).unwrap();
         assert_eq!(field.field_type, "Swift.Optional<NSView>");
     }
@@ -822,7 +830,9 @@ mod swift_fields_tests {
         assert_eq!(w.c_name, "Widget_panel");
         assert_eq!(table.data_swift_field(OFFSET_OTHER), None);
         let generic = names(&[(0x2020, FIELD_GENERIC)]);
-        assert!(generic.data_swift_field(0x2020).unwrap().generic);
+        let parsed = generic.data_swift_field(0x2020).unwrap();
+        assert_eq!(parsed.short_name, "Box");
+        assert_eq!(parsed.field_type, "Swift.Optional<A>");
         // The other class's offset is reported with its own owner.
         let other = names(&[(OFFSET_OTHER, FIELD_OTHER_CLASS)]);
         assert_eq!(other.data_swift_field(OFFSET_OTHER).unwrap().short_name, "Other");

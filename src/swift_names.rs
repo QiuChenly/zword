@@ -41,6 +41,9 @@ const MAX_DISPLAY_BYTES: usize = 1_024;
 const MAX_TEXT_BYTES: usize = 1_024;
 /// Longest C identifier written, matching `decompile::callees::MAX_NAME_BYTES`.
 const MAX_NAME_BYTES: usize = 160;
+/// Longest raw or printed Swift symbol accepted, matching
+/// [`crate::demangle_swift::MAX_SYMBOL_BYTES`].
+pub const MAX_SYMBOL_BYTES: usize = demangle_swift::MAX_SYMBOL_BYTES;
 /// Longest raw runtime class name parsed.
 const MAX_RUNTIME_NAME: usize = 512;
 
@@ -530,6 +533,46 @@ pub fn function_signature(raw_symbol: &str) -> Option<String> {
     function(raw_symbol).map(|symbol| symbol.typed_display())
 }
 
+/// Whether `name` carries a Swift mangling prefix (`$s`, `_$s`, `$S`,
+/// `_$S`, `$e`, `_T0`), the same test [`crate::demangle_swift::is_swift_symbol`]
+/// uses.
+pub fn is_swift_symbol(name: &str) -> bool {
+    demangle_swift::is_swift_symbol(name)
+}
+
+/// Parse a printed, already demangled Swift callable name
+/// (`Module.Owner.method(x: Swift.Int) -> ()`, `@objc ...`,
+/// `partial apply forwarder for ...`, `Module.Owner.prop.getter : Type`)
+/// or an Objective-C method name (`-[Class selector]`) into a readable
+/// callable symbol.
+///
+/// Unlike [`function`], the input is not remangled: it is the text
+/// `crate::demangle_swift::demangle` printed (or a message metadata name).
+/// Non-callable text and malformed input return `None`.
+pub fn parse_function_name(text: &str) -> Option<SwiftSymbol> {
+    let text = strip_unmangled_suffix(text.trim());
+    if text.is_empty() || text.len() > MAX_SYMBOL_BYTES {
+        return None;
+    }
+    if text.starts_with("-[") || text.starts_with("+[") {
+        return objc_method(text);
+    }
+    let symbol = parse_entity_text(text)
+        .filter(|symbol| symbol.kind == SwiftNameKind::Accessor)
+        .or_else(|| parse_function_text(text))?;
+    matches!(
+        symbol.kind,
+        SwiftNameKind::Function
+            | SwiftNameKind::Accessor
+            | SwiftNameKind::Initializer
+            | SwiftNameKind::Deinitializer
+            | SwiftNameKind::Closure
+            | SwiftNameKind::Thunk
+            | SwiftNameKind::ObjCMethod
+    )
+    .then_some(symbol)
+}
+
 /// Parse a callable Swift symbol (function, method, initializer,
 /// deinitializer, property accessor, closure or thunk) into a readable name.
 ///
@@ -632,8 +675,8 @@ pub fn function_display_name(raw_symbol: &str) -> Option<String> {
 
 /// The readable C identifier of the Swift record at `raw_symbol` when the
 /// decompiler prints that record by value rather than as a callable: a type
-/// metadata accessor (`AppDelegate_typeMetadata`) or a partial apply
-/// forwarder (`AppDelegate_setupPanel_closure1_forwarder`). Everything else
+/// metadata accessor (`FixtureApp_AppDelegate_typeMetadata`) or a partial
+/// apply forwarder (`AppDelegate_setupPanel_closure1_forwarder`). Everything else
 /// (functions, metadata descriptors, data symbols, non-Swift symbols) gives
 /// `None`.
 ///
@@ -644,60 +687,56 @@ pub fn function_display_name(raw_symbol: &str) -> Option<String> {
 pub fn record_display_name(raw_symbol: &str) -> Option<String> {
     let symbol = symbol(raw_symbol)?;
     match symbol.kind {
-        SwiftNameKind::TypeMetadataAccessor => Some(metadata_record_identifier(&symbol.c_name)),
+        SwiftNameKind::TypeMetadataAccessor => {
+            // Keep the module: the printed name does not separate it from a
+            // nested type, so dropping it could make two accessors collide.
+            let qualified = if symbol.module.is_empty() {
+                symbol.path.clone()
+            } else {
+                format!("{}.{}", symbol.module, symbol.path)
+            };
+            Some(c_identifier(&qualified))
+        }
         SwiftNameKind::Thunk => forwarder_display(&symbol.display),
         _ => None,
     }
 }
 
-/// A metadata accessor's identifier without the printed-name prefix:
-/// `type_metadata_accessor_for_FixtureApp_AppDelegate` ->
-/// `FixtureApp_AppDelegate_typeMetadata`. The module is kept: the printed
-/// name does not separate it from a nested type, so dropping it could make
-/// two types' accessors collide.
-fn metadata_record_identifier(c_name: &str) -> String {
-    c_name
-        .strip_prefix(METADATA_DISPLAY_PREFIX)
-        .map(|path| format!("{path}_typeMetadata"))
-        .unwrap_or_else(|| c_name.to_owned())
-}
-
 /// The readable identifier of a partial apply forwarder from its demangled
 /// display (`partial apply forwarder for closure #2 (...) in
-/// LaunchOS.AppDelegate.(setupPanel in _HASH)() -> ()` becomes
+/// FixtureApp.AppDelegate.(setupPanel in _HASH)() -> ()` becomes
 /// `AppDelegate_setupPanel_closure2_forwarder`), or `None` when `display`
 /// is not a partial apply forwarder.
 pub fn forwarder_display(display: &str) -> Option<String> {
-    let mut rest = display.trim();
-    let mut forwarder = false;
-    loop {
-        if let Some(next) = rest.strip_prefix("partial apply forwarder for ") {
-            forwarder = true;
-            rest = next.trim();
-        } else if let Some(next) = rest.strip_prefix("partial apply ObjC forwarder for ") {
-            forwarder = true;
-            rest = next.trim();
-        } else if let Some(next) = rest
-            .strip_prefix("@objc ")
-            .or_else(|| rest.strip_prefix("@nonobjc "))
-            .or_else(|| rest.strip_prefix("merged "))
-        {
-            rest = next.trim();
-        } else {
-            break;
-        }
-    }
-    if !forwarder {
+    let text = strip_unmangled_suffix(display.trim());
+    if text.is_empty() || text.len() > MAX_SYMBOL_BYTES {
         return None;
     }
-    let symbol = parse_function_text(strip_unmangled_suffix(rest))?;
-    let name = symbol.name.strip_suffix(".forwarder")?;
-    // Only a closure forwarder (`closure<N>`) has a stable owner-qualified
-    // spelling; a forwarder of a plain function keeps its symbol's name.
-    if !name.starts_with("closure") || symbol.c_name.is_empty() {
+    let symbol = parse_function_text(text)?;
+    // The demangler's own text (`partial apply forwarder for closure #1 ...`)
+    // reaches `parse_function_text` with its prefix and parses as a thunk
+    // whose name ends in `.forwarder`.
+    if symbol.kind == SwiftNameKind::Thunk
+        && let Some(name) = symbol.name.strip_suffix(".forwarder")
+        && name.starts_with("closure")
+        && !symbol.c_name.is_empty()
+    {
+        return Some(symbol.c_name);
+    }
+    // An already parsed Swift closure forwarder display
+    // (`Module.Type.method.closure1.forwarder()`) carries no prefix; its
+    // `.forwarder` path component is the marker.
+    let path = symbol.path.strip_suffix(".forwarder")?;
+    let last = path.rsplit('.').next()?;
+    if !last.starts_with("closure") || symbol.c_name.is_empty() {
         return None;
     }
-    Some(symbol.c_name)
+    let qualified = if symbol.module.is_empty() {
+        symbol.path.clone()
+    } else {
+        format!("{}.{}", symbol.module, symbol.path)
+    };
+    Some(c_identifier(&qualified))
 }
 
 /// Recognise the runtime class name Swift puts in Objective-C metadata:
@@ -1083,8 +1122,18 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
     // A no-argument function (`foo() -> ()`) can be confused with a
     // context parenthesized as `(name in _HASH)`; only a parameter list
     // opening after a complete qualified name is the signature.
-    let (qual, params, tail) =
-        split_signature(text).or_else(|| parse_qualified_entity(text).map(|_| (text, "", "")))?;
+    let (qual, params, tail) = match split_signature(text) {
+        Some(parts) => parts,
+        None => {
+            // A no-argument entity without a parameter list
+            // (`Module.Type.__deallocating_deinit`): it must be a dotted
+            // qualified name without whitespace.
+            if !text.contains('.') || text.contains(char::is_whitespace) {
+                return None;
+            }
+            (text, "", "")
+        }
+    };
     let (module, context, base_name) = parse_qualified_entity(qual)?;
     let (parameters, raw_signature) = parse_parameters(params, &tail)?;
     let label_sig = label_signature(&parameters);
@@ -1956,12 +2005,10 @@ pub fn field_offset_display(display: &str) -> Option<SwiftFieldOffsetDisplay> {
         return None;
     }
     let rest = display.strip_prefix(PREFIX)?;
-    let (before, type_tail) = match split_discriminator(rest) {
-        Some((before, tail_start)) => (before, Some(&rest[tail_start..])),
-        // No discriminator: a public field prints the property last, then
-        // the type, and without the mangling the two cannot be told apart.
-        None => (rest, None),
-    };
+    // Without a discriminator a public field prints the property last and
+    // the type after it, and the two cannot be told apart from the
+    // identifier alone: require the `_in__HASH` discriminator.
+    let (before, tail_start) = split_discriminator(rest)?;
     let (owner_run, field) = before
         .rsplit_once('_')
         .filter(|(owner_run, field)| !owner_run.is_empty() && !field.is_empty())?;
@@ -1969,16 +2016,12 @@ pub fn field_offset_display(display: &str) -> Option<SwiftFieldOffsetDisplay> {
     if short_name.is_empty() || short_name.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let field_type = match type_tail {
-        Some(tail) => {
-            let digits = tail.bytes().take_while(u8::is_ascii_hexdigit).count();
-            if digits != 32 {
-                return None;
-            }
-            tail[digits..].trim_start_matches('_').to_owned()
-        }
-        None => String::new(),
-    };
+    let tail = &rest[tail_start..];
+    let digits = tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if digits != 32 {
+        return None;
+    }
+    let field_type = tail[digits..].trim_start_matches('_').to_owned();
     if field_type
         .bytes()
         .any(|byte| !byte.is_ascii_alphanumeric() && byte != b'_')
@@ -1994,8 +2037,8 @@ pub fn field_offset_display(display: &str) -> Option<SwiftFieldOffsetDisplay> {
     })
 }
 
-/// `rest` up to `_in_` plus a 32-hex-digit hash, and the index where that
-/// hash ends. `_in__HASH` is how `(property in _HASH)` prints after the
+/// `rest` up to `_in_` plus a 32-hex-digit hash, and the index where the
+/// hash begins. `_in__HASH` is how `(property in _HASH)` prints after the
 /// identifier rules (`in` and the hash separated by one `_`).
 fn split_discriminator(rest: &str) -> Option<(&str, usize)> {
     let bytes = rest.as_bytes();
@@ -2016,7 +2059,9 @@ fn split_discriminator(rest: &str) -> Option<(&str, usize)> {
                 .get(after + digits)
                 .is_none_or(|byte| *byte == b'_' || byte.is_ascii_uppercase())
         {
-            return Some((&rest[..at], after + digits));
+            // The index of the first hash digit: the caller reads the 32
+            // digits and the type after them.
+            return Some((&rest[..at], after));
         }
         search = at + 1;
     }
@@ -2108,6 +2153,90 @@ pub fn field_offset(raw_symbol: &str) -> Option<SwiftFieldOffset> {
         field_type,
         c_name: symbol.c_name,
     })
+}
+
+/// Read the stored property an identifier printed for a field offset
+/// symbol names: `direct_field_offset_for_Owner_property_in__HASH_Type`,
+/// the identifier rules run over the demangled
+/// `direct field offset for Module.Owner.property : Type` (see
+/// [`field_offset_display`]).
+///
+/// The printed identifier is lossy: its owner comes back as an `_`-joined
+/// run (`Module_Owner`, or `Module_Outer_Inner` for a nested type) and the
+/// module boundary is just another `_`. Given the module the identifier's
+/// owner belongs to, `module` is stripped from the run and the remainder is
+/// returned as `owner` (`Owner`, `Outer_Inner`); with `module` `None` the
+/// run's first component is the module. `generic` is always false and
+/// `short_name` is the run's last component: the identifier cannot tell a
+/// generic owner or a dotted nested path from one type name, so a caller
+/// that must not confuse generic instantiations compares the whole run
+/// with [`Self::type_path`]'s owner spelling. `field_type` is the printed
+/// type after the hash with the identifier rules undone (`.` for `_`), and
+/// `c_name` is `<module>_<owner>_<field>`.
+///
+/// Returns `None` when the identifier is not a field offset display, is not
+/// under `module`, or carries no owner.
+pub fn field_offset_identifier(display: &str, module: Option<&str>) -> Option<SwiftFieldOffset> {
+    let parsed = field_offset_display(display)?;
+    let run = parsed.owner_run.as_str();
+    let (module, owner) = match module {
+        Some(module) => {
+            if module.is_empty() || module.len() > MAX_TEXT_BYTES {
+                return None;
+            }
+            let rest = run.strip_prefix(module)?.strip_prefix('_')?;
+            (module.to_owned(), rest.to_owned())
+        }
+        None => {
+            let (first, rest) = run.split_once('_')?;
+            (first.to_owned(), rest.to_owned())
+        }
+    };
+    if owner.is_empty()
+        || parsed.field.is_empty()
+        || parsed.field.len() + owner.len() + module.len() > 3 * MAX_TEXT_BYTES
+    {
+        return None;
+    }
+    let short_name = owner.rsplit('_').next()?.to_owned();
+    if short_name.is_empty() || short_name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let field_type = parsed.field_type.trim_matches('_').replace('_', ".");
+    Some(SwiftFieldOffset {
+        type_path: format!("{module}.{owner}"),
+        c_name: format!("{module}_{owner}_{}", parsed.field),
+        module,
+        owner,
+        short_name,
+        generic: false,
+        field: parsed.field,
+        field_type,
+    })
+}
+
+/// Whether a printed field offset identifier names a stored property of the
+/// type at `type_path` (`Module.Owner`, `Module.Outer.Inner`, a generic
+/// owner's spelling as its raw `vpWvd` symbol demangles it, `Module.Box<T>`).
+///
+/// The printed identifier's owner run is compared with the type path's
+/// components joined by `_`, module included. Both spellings are lossy
+/// (`Outer_Inner` also reads as one type `Outer_Inner`), so this is a
+/// positive match of the observed run, never a way to decode one; a generic
+/// owner's path keeps its arguments, so a non-generic type's offset never
+/// matches it.
+///
+/// Returns `None` when `display` is not a field offset identifier.
+pub fn field_offset_identifier_matches_type(display: &str, type_path: &str) -> Option<bool> {
+    let parsed = field_offset_display(display)?;
+    let type_path = type_path
+        .trim()
+        .strip_prefix("__C.")
+        .unwrap_or(type_path.trim());
+    if type_path.is_empty() || type_path.len() > MAX_TEXT_BYTES {
+        return Some(false);
+    }
+    Some(parsed.owner_run == type_path.replace('.', "_"))
 }
 
 /// A declared type as Swift symbols spell it elsewhere: `__C.` removed and
@@ -3399,6 +3528,104 @@ mod tests {
     }
 
     #[test]
+    fn printed_function_names_and_forwarders_parse() {
+        assert!(is_swift_symbol("_$s10FixtureApp11AppDelegateCMa"));
+        assert!(is_swift_symbol("$S10FixtureApp11AppDelegateCMa"));
+        assert!(!is_swift_symbol("_ZN3foo3barEv"));
+        assert!(!is_swift_symbol("_sSlsE9dropFirsty11SubSequenceQzSiF"));
+
+        let printed = parse_function_name("FixtureApp.AppDelegate.showPanel() -> ()")
+            .expect("printed function");
+        assert_eq!(printed.path, "AppDelegate.showPanel");
+        assert_eq!(printed.c_name, "AppDelegate_showPanel");
+        let accessor = parse_function_name("FixtureApp.PanelSettings.title.getter : Swift.String")
+            .expect("printed accessor");
+        assert_eq!(accessor.kind, SwiftNameKind::Accessor);
+        assert_eq!(accessor.path, "PanelSettings.title.getter");
+        let objc = parse_function_name("-[NSApplication setDelegate:]").expect("objc method");
+        assert_eq!(objc.c_name, "NSApplication_setDelegate");
+        assert!(parse_function_name("not a function").is_none());
+        assert!(parse_function_name("").is_none());
+        assert!(parse_function_name("FixtureApp.app : __C.NSApplication").is_none());
+
+        let forwarder = forwarder_display(
+            "partial apply forwarder for closure #1 () -> () in              FixtureApp.AppDelegate.(setupPanel in _HASH)() -> ()",
+        )
+        .expect("forwarder display");
+        assert_eq!(forwarder, "AppDelegate_setupPanel_closure1_forwarder");
+        let parsed_forwarder = forwarder_display("AppDelegate.setupPanel.closure1.forwarder()")
+            .expect("parsed forwarder");
+        assert_eq!(
+            parsed_forwarder,
+            "AppDelegate_setupPanel_closure1_forwarder"
+        );
+        assert!(forwarder_display("FixtureApp.AppDelegate.showPanel() -> ()").is_none());
+    }
+
+    #[test]
+    fn record_display_names_and_field_offset_displays_are_readable() {
+        assert_eq!(
+            record_display_name("_$s10FixtureApp11AppDelegateCMa").as_deref(),
+            Some("FixtureApp_AppDelegate_typeMetadata")
+        );
+        assert_eq!(
+            record_display_name(
+                "_$s10FixtureApp11AppDelegateC10setupPanel33_8F894069762BC6FBD1D30195D5A57553LLyyFyycfU_TA"
+            )
+            .as_deref(),
+            Some("AppDelegate_setupPanel_closure1_forwarder")
+        );
+        assert_eq!(
+            record_display_name("_$s10FixtureApp11AppDelegateC9showPanelyyF"),
+            None
+        );
+
+        let field =
+            field_offset("_$s4Zeta6WidgetC5panelAA13PanelSettingsCvpWvd").expect("field offset");
+        assert_eq!(field.module, "Zeta");
+        assert_eq!(field.type_path, "Zeta.Widget");
+        assert_eq!(field.owner, "Widget");
+        assert_eq!(field.short_name, "Widget");
+        assert!(!field.generic);
+        assert_eq!(field.field, "panel");
+        assert_eq!(field.field_type, "Zeta.PanelSettings");
+        assert_eq!(field.c_name, "Widget_panel");
+
+        let private = field_offset(
+            "_$s4Zeta6WidgetC5panel33_0123456789ABCDEF0123456789ABCDEFLLAA13PanelSettingsCvpWvd",
+        )
+        .expect("private field offset");
+        assert_eq!(private.type_path, "Zeta.Widget");
+        assert_eq!(private.field, "panel");
+        assert_eq!(private.c_name, "Widget_panel");
+
+        let layers = field_offset("_$s4Zeta5View2C6layersSo7CALayerCSgvpWvd").expect("layer");
+        assert_eq!(layers.field_type, "Swift.Optional<CALayer>");
+
+        assert!(field_offset("_$s4Zeta6WidgetCMa").is_none());
+        assert!(field_offset("_ZN3foo3barEv").is_none());
+        assert!(field_offset("").is_none());
+
+        let display = field_offset_display(
+            "direct_field_offset_for_Zeta_Widget_panel_in__0123456789ABCDEF0123456789ABCDEF_Zeta_PanelSettings",
+        )
+        .expect("printed field offset");
+        assert_eq!(display.owner_run, "Zeta_Widget");
+        assert_eq!(display.short_name, "Widget");
+        assert_eq!(display.field, "panel");
+        assert_eq!(display.field_type, "Zeta_PanelSettings");
+        assert_eq!(
+            display.declaration(),
+            ("Zeta.Widget".into(), display.c_name.clone())
+        );
+        assert!(
+            field_offset_display("direct_field_offset_for_Zeta_Widget_panel_Zeta_PanelSettings")
+                .is_none()
+        );
+        assert!(field_offset_display("Widget_panel").is_none());
+    }
+
+    #[test]
     fn arbitrary_and_truncated_inputs_never_panic() {
         let alphabet: Vec<char> = "abcXYZ0123_.<>(),:;[]{} \t\n\0/$sS+-~'\"\\\u{e9}\u{1f389}"
             .chars()
@@ -3473,5 +3700,61 @@ mod tests {
         let global = global_of("_$s10FixtureApp3appSo13NSApplicationCvp");
         assert!(!global.c_name.contains("___"));
         assert!(global.c_name.len() <= MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn printed_field_offsets_recover_owner_and_property_for_their_module() {
+        let printed = "direct_field_offset_for_FixtureApp_AppDelegate_layout_in__0123456789ABCDEF0123456789ABCDEF_FixtureApp_LaunchLayout";
+        let field = field_offset_identifier(printed, Some("FixtureApp")).unwrap();
+        assert_eq!(field.module, "FixtureApp");
+        assert_eq!(field.owner, "AppDelegate");
+        assert_eq!(field.type_path, "FixtureApp.AppDelegate");
+        assert_eq!(field.short_name, "AppDelegate");
+        assert_eq!(field.field, "layout");
+        assert_eq!(field.field_type, "FixtureApp.LaunchLayout");
+        assert!(!field.generic);
+        assert_eq!(field.c_name, "FixtureApp_AppDelegate_layout");
+
+        // A nested owner keeps the run's underscore spelling, lossily.
+        let nested = "direct_field_offset_for_FixtureApp_Outer_Inner_value_in__FEDCBA9876543210FEDCBA9876543210_Swift_Int";
+        let field = field_offset_identifier(nested, Some("FixtureApp")).unwrap();
+        assert_eq!(field.owner, "Outer_Inner");
+        assert_eq!(field.short_name, "Inner");
+        assert_eq!(field.field, "value");
+        assert_eq!(field.field_type, "Swift.Int");
+        // Without a module the first run component is taken as the module.
+        let guessed = field_offset_identifier(nested, None).unwrap();
+        assert_eq!(guessed.module, "FixtureApp");
+        assert_eq!(guessed.owner, "Outer_Inner");
+        // A module that is not the run's prefix gives nothing.
+        assert!(field_offset_identifier(printed, Some("Other")).is_none());
+        // Not a field offset identifier at all.
+        assert!(field_offset_identifier("Widget_panel", Some("Widget")).is_none());
+        assert!(field_offset_identifier(printed, Some("")).is_none());
+    }
+
+    #[test]
+    fn printed_field_offsets_match_only_their_owner_type_path() {
+        let printed = "direct_field_offset_for_FixtureApp_AppDelegate_layout_in__0123456789ABCDEF0123456789ABCDEF_FixtureApp_LaunchLayout";
+        assert_eq!(
+            field_offset_identifier_matches_type(printed, "FixtureApp.AppDelegate"),
+            Some(true)
+        );
+        assert_eq!(
+            field_offset_identifier_matches_type(printed, "FixtureApp.Other"),
+            Some(false)
+        );
+        let nested = "direct_field_offset_for_FixtureApp_Outer_Inner_value_in__FEDCBA9876543210FEDCBA9876543210_Swift_Int";
+        assert_eq!(
+            field_offset_identifier_matches_type(nested, "FixtureApp.Outer.Inner"),
+            Some(true)
+        );
+        // A generic owner's path keeps its arguments and never matches a
+        // non-generic run.
+        assert_eq!(
+            field_offset_identifier_matches_type(printed, "FixtureApp.Box<Swift.Int>"),
+            Some(false)
+        );
+        assert_eq!(field_offset_identifier_matches_type("Widget_panel", "Widget"), None);
     }
 }

@@ -640,6 +640,15 @@ pub trait CalleeSource {
         None
     }
 
+    /// The raw symbol table spelling of the function or slot entry at
+    /// `which` when the tables define it there (a Swift mangled symbol
+    /// such as `_$s8LaunchOS11AppDelegateC...`). The Objective-C source
+    /// layer asks for it to derive a readable Swift signature; every other
+    /// source and the default answer `None`.
+    fn swift_raw_name(&self, _which: TableName) -> Option<String> {
+        None
+    }
+
     /// The readable identifier of the Swift record at `which` that the
     /// tables print by value, not as a callable (`swift_names::record_display_name`):
     /// a type metadata accessor (`AppDelegate_typeMetadata`) or a partial

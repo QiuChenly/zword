@@ -1,0 +1,3582 @@
+//! Swift-language pseudocode for Swift-compiled functions (Objective-C
+//! source layer).
+//!
+//! A function whose own symbol is a Swift callable of an application
+//! module, and whose emitted text is the generic emitter's C, is rewritten
+//! into Swift source form:
+//!
+//! * the header `T Name(params) {` becomes `func <Swift path>(...) {`
+//!   from the function's Swift symbol (`crate::swift_names::function` on
+//!   the raw mangling, or the readable identifier the Swift name layer
+//!   printed: `AppDelegate_showPanel` is `AppDelegate.showPanel`). A
+//!   parameter carries its label and type only when the symbol states
+//!   them; otherwise the ABI register names the C header printed stand in
+//!   without an invented type;
+//! * declarations become `let name = ...`, `let name: T = ...` or
+//!   `var name: T` with Swift type spellings (`swift_expr::swift_type`);
+//!   synthesized `struct s_<addr>_<n>` preambles and
+//!   `extern uint64_t direct_field_offset_for_...;` runs are dropped;
+//! * stored-property offset symbols of the function's own class
+//!   (`direct_field_offset_for_Owner_field...`, the owner run matching the
+//!   function symbol's module and context) become `self.field`;
+//!   another class's offset becomes `offset_field` (never `self.`);
+//! * `*(T*)(x)` becomes `x.pointee` and `(T)x` becomes `T(x)` through
+//!   `swift_expr::swift_expr`; `->` becomes `.`;
+//! * implicit Swift runtime calls with no used result are removed
+//!   (`swift_bridgeObjectRetain/Release`, `swift_retain/release`,
+//!   `swift_beginAccess/endAccess`, `swift_isUniquelyReferenced*`,
+//!   `swift_unknownObjectWeakDestroy/Assign`, `objc_retain/release`,
+//!   `swift_once`); a bare `__trap()` becomes `fatalError()` (a real trap
+//!   is not hidden);
+//! * standard-library and Foundation calls printed from generic mangled
+//!   symbols are spelled by the member name the symbol states
+//!   (`_sSlsE9dropFirst...` → `dropFirst(...)`,
+//!   `_ss17_NativeDictionaryV8setValue...` → `setValue(...)`); a name that
+//!   cannot be read stays as printed;
+//! * Objective-C message sends whose receiver class the Objective-C
+//!   source layer resolved (`objc_messages::sends`) become Swift member
+//!   calls with the SDK table's property or argument labels
+//!   (`swift_expr::objc_selector_swift`): `receiver.foo(arg)`,
+//!   `receiver.base(first: a, second: b)`, `receiver.property = value`.
+//!   A send the class or SDK table does not settle stays as printed;
+//! * `__result_rdx()`-style placeholders become `result_rdx`, flag
+//!   predicates keep their operands (`overflow_add64(a, b)`), and hidden
+//!   Swift small-string immediates decode to string literals when their
+//!   bytes are printable text.
+//!
+//! Provenance: every rewritten line's tokens cite the union of the origins
+//! of the C line's tokens (the whole line was rewritten from that line; a
+//! token that keeps a C token's spelling keeps its `EntityRef` and
+//! assumption id). A dropped line's origins are merged into the next kept
+//! line, or into the last kept line when the function ends. Every
+//! instruction the C text cited stays cited, so `provenance::uncited` stays
+//! clear.
+//!
+//! Nothing is matched by application name, path, address or expected
+//! text: the Swift symbol, the field-offset owners, the receiver classes
+//! and the selector labels all come from the image's own symbols and the
+//! built-in `objc_api` table. A function whose symbol the tables do not
+//! name as a Swift callable of an application module, or whose text has no
+//! C function header, is left untouched.
+
+use super::calls::{CalleeSource, CallTable, TableName};
+use super::hir::Function as HirFunction;
+use super::objc_api;
+use super::objc_messages::{Receiver, sends};
+use super::origin::{Basis, OriginId, OriginTable};
+use super::swift_expr::{self, SwiftSelectorForm};
+use super::tokens::{Token, TokenKind};
+use super::{Decompilation, SourceLine};
+use crate::swift_names::{self, SwiftNameKind, SwiftSymbol};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Longest line text rewritten; longer lines stay as printed.
+const MAX_LINE: usize = 64 * 1024;
+
+/// Replace the pseudocode of a Swift-compiled function with Swift source
+/// text. Returns `false` and leaves `decompilation` untouched when the
+/// function is not Swift or its text carries no C function header.
+pub fn render(
+    function: &mut HirFunction,
+    calls: &CallTable,
+    callees: &dyn CalleeSource,
+    decompilation: &mut Decompilation,
+) -> bool {
+    let Some(lines) = rewrite(function, calls, callees, &decompilation.lines) else {
+        return false;
+    };
+    decompilation.lines = lines;
+    true
+}
+
+/// Rewrite the emitted lines of a Swift function, or `None`.
+fn rewrite(
+    function: &mut HirFunction,
+    calls: &CallTable,
+    callees: &dyn CalleeSource,
+    lines: &[SourceLine],
+) -> Option<Vec<SourceLine>> {
+    let header_index = lines.iter().position(|line| is_function_header(&line.text))?;
+    let header_line = &lines[header_index];
+    let (printed_name, params) = parse_c_header(&header_line.text)?;
+    let entry = entry_of(callees, function, &printed_name)?;
+    // The self-field pass first: the function's own HIR, raw symbol and
+    // the emitted lines prove `self.field` for the Swift self register,
+    // its spills and copies, and the owned field offsets.
+    let mut working: Vec<SourceLine> = lines.to_vec();
+    if !entry.raw.is_empty()
+        && let Some(evidence) = super::swift_self_fields::evidence_with_lines(
+            function,
+            &entry.raw,
+            "",
+            callees,
+            &working,
+        )
+    {
+        super::swift_self_fields::rewrite_lines(&mut working, &evidence);
+    }
+    let self_register = self_register(function);
+    let self_spills = self_spills(&working, self_register);
+    let self_copies = self_copies(&working, &self_spills);
+    let facts = Facts {
+        entry: &entry,
+        printed_name: &printed_name,
+        abi_params: &params,
+        self_register,
+        self_spills,
+        self_copies,
+        sends: send_classes(function, calls, callees),
+        import_vars: import_variables(lines, callees),
+        reassigned: reassigned_names(lines),
+        callees,
+    };
+    let mut origins = std::mem::take(&mut function.origins);
+    let result = rewrite_all(&working, header_index, &facts, &mut origins, function.insns.len() as u32);
+    function.origins = origins;
+    result
+}
+
+// ---------------------------------------------------------------------------
+// The function's own Swift symbol
+// ---------------------------------------------------------------------------
+
+/// The Swift callable a function's own symbol names.
+struct Entry {
+    symbol: SwiftSymbol,
+    /// The raw symbol spelling when the tables hand it over (`_$s...`).
+    raw: String,
+    /// A standard-library generic specialization entry: Swift source, but
+    /// no application class (no `self` fields).
+    stdlib: bool,
+}
+
+impl Entry {
+    fn from_raw(raw: &str) -> Option<Self> {
+        if !swift_names::is_swift_symbol(raw) {
+            return None;
+        }
+        let symbol = swift_names::function(raw)?;
+        application_module(&symbol).then_some(Self {
+            symbol,
+            raw: raw.to_owned(),
+            stdlib: false,
+        })
+    }
+
+    /// A Swift standard-library generic-specialization entry symbol
+    /// (`_$sSTsSQ7ElementRpzrlE8containsySbABF..._Tg5`): Swift code compiled
+    /// into the image. The member is the first length-prefixed lowercase
+    /// identifier word of the mangling when the demangler leaves the thunk
+    /// suffix undecoded.
+    fn from_stdlib_raw(raw: &str) -> Option<Self> {
+        if !swift_names::is_swift_symbol(raw) || raw.len() > 4096 {
+            return None;
+        }
+        // Only a specialization or stdlib symbol (`STs...`, `Says...`,
+        // `SS...`): the demangled text or the mangling proves Swift.
+        let payload = raw.trim_start_matches('_').strip_prefix('$')?;
+        let payload = payload.strip_prefix('s').or_else(|| payload.strip_prefix('S'))?;
+        let member = stdlib_raw_member(payload)?;
+        let path = member.clone();
+        Some(Self {
+            raw: raw.to_owned(),
+            stdlib: true,
+            symbol: SwiftSymbol {
+                kind: SwiftNameKind::Function,
+                module: "Swift".to_owned(),
+                context: Vec::new(),
+                name: member.clone(),
+                path,
+                display: member.clone(),
+                c_name: member.clone(),
+                parameters: Vec::new(),
+                result: None,
+                is_static: false,
+                signature: String::new(),
+            },
+        })
+    }
+
+    /// The type path of the class the function is an instance method of:
+    /// `["AppDelegate"]`, `["Outer", "Inner"]`. `None` for a static method,
+    /// a closure, a free function or a deinitializer of an unknown owner.
+    fn owner_path(&self) -> Option<&[String]> {
+        let symbol = &self.symbol;
+        if symbol.is_static || symbol.context.is_empty() {
+            return None;
+        }
+        let method = matches!(
+            symbol.kind,
+            SwiftNameKind::Function
+                | SwiftNameKind::Accessor
+                | SwiftNameKind::Initializer
+                | SwiftNameKind::Deinitializer
+        );
+        method.then_some(symbol.context.as_slice())
+    }
+
+    /// Whether a stored property whose printed owner run is `owner_run`
+    /// belongs to this function's class: the owner run is the module and
+    /// the type context joined by `_` (when the module is known, it must
+    /// be the function's module; a readable entry carries no module, so
+    /// the owner run must end in `_<owner path>`), and the offset is not
+    /// a generic instantiation's.
+    fn owns(&self, owner_run: &str, module: Option<&str>, generic: bool) -> bool {
+        if generic {
+            return false;
+        }
+        let Some(owner) = self.owner_path() else {
+            return false;
+        };
+        let path = owner.join("_");
+        if !self.symbol.module.is_empty() {
+            return module == Some(self.symbol.module.as_str())
+                && owner_run == format!("{}_{path}", self.symbol.module);
+        }
+        owner_run == path || owner_run.ends_with(&format!("_{path}"))
+    }
+}
+
+/// The module is the program's Swift code, not the standard library, not a
+/// framework, not the Clang-imported Objective-C pseudo-module.
+fn application_module(symbol: &SwiftSymbol) -> bool {
+    let module = symbol.module.as_str();
+    !module.is_empty()
+        && module != "Swift"
+        && module != "Foundation"
+        && !module.starts_with("_")
+        && module != "__C"
+        && !module.starts_with("Builtin")
+}
+
+/// The first length-prefixed lowercase identifier in a Swift mangling
+/// body (`STsSQ7ElementRpzrlE8containsy...` → `contains`): the member
+/// column of a generic specialization whose thunk suffix the demangler
+/// leaves undecoded.
+fn stdlib_raw_member(payload: &str) -> Option<String> {
+    let bytes = payload.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let Ok(length) = payload[start..index].parse::<usize>() else {
+            continue;
+        };
+        if !(3..=48).contains(&length) || index + length > bytes.len() {
+            continue;
+        }
+        let word = &payload[index..index + length];
+        // The length prefix fixes the word's end; the mangling's next
+        // character may be a return/throws marker (`containsy...`).
+        if bytes[index].is_ascii_lowercase()
+            && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && word.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return Some(word.trim_matches('_').to_owned()).filter(|w| !w.is_empty());
+        }
+        index += length;
+    }
+    None
+}
+
+/// The function's entry. The Swift name layer answers the readable
+/// identifier (`AppDelegate_showPanel`); a raw spelling (`_$s...`) is used
+/// when the tables print one.
+fn entry_of(callees: &dyn CalleeSource, function: &HirFunction, printed_name: &str) -> Option<Entry> {
+    // The raw symbol table spelling, when the source layer exposes it: it
+    // carries the parameter labels and types the header prints.
+    if let Some(raw) = callees.swift_raw_name(TableName::Function(function.entry))
+        && let Some(entry) = Entry::from_raw(&raw).or_else(|| Entry::from_stdlib_raw(&raw))
+    {
+        return Some(entry);
+    }
+    for name in [
+        callees.defined_name(function.entry),
+        callees.name(function.entry),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(entry) = Entry::from_raw(&name).or_else(|| Entry::from_stdlib_raw(&name)) {
+            return Some(entry);
+        }
+        if name.starts_with("_s") && name.len() > 3 && name.as_bytes()[2].is_ascii_alphanumeric() {
+            // A printed mangled standard-library or thunk definition whose
+            // `_$s` prefix became `_s`.
+            let raw = format!("_${}", &name[1..]);
+            if let Some(entry) = Entry::from_raw(&raw).or_else(|| Entry::from_stdlib_raw(&raw)) {
+                return Some(entry);
+            }
+        }
+        if let Some(entry) = readable_entry(&name) {
+            return Some(entry);
+        }
+        // The Swift name layer respells a Swift callable's definition with
+        // its own readable identifier; the printed header carries the same
+        // name when the definition's name was not usable.
+        if callees
+            .swift_name(TableName::Function(function.entry), &name)
+            .is_some()
+            && let Some(entry) = readable_entry(printed_name)
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+/// A readable Swift callable identifier the name layer printed
+/// (`AppDelegate_showPanel`, `AppDelegate_showPanel_closure1`,
+/// `AppDelegate_showPanel_closure1_forwarder`) parsed into a callable
+/// without typed parameters or a result.
+fn readable_entry(shown: &str) -> Option<Entry> {
+    if shown.is_empty() || shown.len() > 160 || !shown.contains('_') {
+        return None;
+    }
+    if !shown.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let columns: Vec<&str> = shown
+        .split('_')
+        .filter(|column| !column.is_empty())
+        .collect();
+    if columns.len() < 2 {
+        return None;
+    }
+    let owner = columns[0];
+    if !owner.starts_with(|c: char| c.is_ascii_uppercase())
+        || !owner.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let closure_tail = |index: usize| -> Option<&str> {
+        columns
+            .get(index)
+            .filter(|column| column.starts_with("closure"))
+            .copied()
+    };
+    let owned;
+    let name = if columns.len() == 2 && is_member_column(columns[1]) {
+        columns[1]
+    } else if columns.len() == 3 && columns[1] == "deallocating" && columns[2] == "deinit" {
+        "deinit"
+    } else if columns.len() >= 3 && is_member_column(columns[1]) && columns[1] != "closure" {
+        let tail = closure_tail(2)?;
+        // `Owner_method_closureN` or `Owner_method_closureN_forwarder/merged`
+        if columns.len() > 3
+            && !matches!(columns[3], "forwarder" | "merged")
+        {
+            return None;
+        }
+        owned = format!("{}_{}", columns[1], tail);
+        owned.as_str()
+    } else {
+        return None;
+    };
+    let kind = if name.contains("closure") {
+        SwiftNameKind::Closure
+    } else if name == "deinit" {
+        SwiftNameKind::Deinitializer
+    } else {
+        SwiftNameKind::Function
+    };
+    let path = format!("{owner}.{name}");
+    let context = vec![owner.to_owned()];
+    Some(Entry {
+        raw: String::new(),
+        stdlib: false,
+        symbol: SwiftSymbol {
+            kind,
+            module: String::new(),
+            context,
+            name: name.to_owned(),
+            path,
+            display: name.to_owned(),
+            c_name: shown.to_owned(),
+            parameters: Vec::new(),
+            result: None,
+            is_static: false,
+            signature: String::new(),
+        },
+    })
+}
+
+/// A readable Swift member column: camelCase, starting lowercase.
+fn is_member_column(column: &str) -> bool {
+    column.starts_with(|c: char| c.is_ascii_lowercase())
+        && column.bytes().all(|b| b.is_ascii_alphanumeric())
+        && column.len() <= 80
+}
+
+/// A printed field-offset identifier parsed into its columns.
+struct PrintedField {
+    /// The identifier's owner run (`Module_Owner`, `Outer_Inner`).
+    owner_run: String,
+    /// The module column, when the identifier has an owner run.
+    module: Option<String>,
+    /// The property name.
+    field: String,
+    generic: bool,
+}
+
+/// Parse a printed offset identifier
+/// (`direct_field_offset_for_Module_Owner_field_in__HASH_Type`). The
+/// printed identifier is lossy (`field_offset_identifier` and
+/// `field_offset_display` document what survives).
+fn field_of_printed(name: &str) -> Option<PrintedField> {
+    if name.len() > 512 {
+        return None;
+    }
+    // A public stored property has no file-private discriminator
+    // (`direct_field_offset_for_Module_Owner_field_TypeColumns`): the
+    // module column, the capitalized owner path and the lowercase property
+    // are readable; the type columns follow the property.
+    if !name.contains("_in_") {
+        let rest = name.strip_prefix("direct_field_offset_for_")?;
+        let columns: Vec<&str> = rest
+            .split('_')
+            .filter(|column| !column.is_empty())
+            .collect();
+        if columns.len() >= 3
+            && columns[0].starts_with(|c: char| c.is_ascii_uppercase())
+            && columns[0].bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            let mut owner_end = 1;
+            while owner_end < columns.len()
+                && columns[owner_end].starts_with(|c: char| c.is_ascii_uppercase())
+                && columns[owner_end].bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                owner_end += 1;
+            }
+            if owner_end < columns.len()
+                && columns[owner_end].starts_with(|c: char| c.is_ascii_lowercase())
+                && columns[owner_end].bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                let module = columns[0];
+                let owner = columns[1..owner_end].join("_");
+                let field = columns[owner_end];
+                return Some(PrintedField {
+                    owner_run: format!("{module}_{owner}"),
+                    module: Some(module.to_owned()),
+                    field: field.to_owned(),
+                    generic: false,
+                });
+            }
+        }
+    }
+    let field = swift_names::field_offset_identifier(name, None)?;
+    let display = swift_names::field_offset_display(name);
+    let owner_run = match display {
+        Some(display) => display.owner_run,
+        None => field.owner.clone(),
+    };
+    let module = if field.module.is_empty() {
+        None
+    } else {
+        Some(field.module.clone())
+    };
+    Some(PrintedField {
+        owner_run,
+        module,
+        field: field.field,
+        generic: field.generic,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Rewrite facts
+// ---------------------------------------------------------------------------
+
+struct Facts<'a> {
+    entry: &'a Entry,
+    printed_name: &'a str,
+    abi_params: &'a [String],
+    self_register: &'static str,
+    /// Stack slots the function stored the self register into and reads
+    /// back (`rsp - 0x68`): copies of `self` the text itself shows.
+    self_spills: Vec<String>,
+    /// Locals the text assigned only from a self spill slot or another
+    /// such local (`v70`).
+    self_copies: Vec<String>,
+    /// Selector → receiver classes of every send of the function.
+    sends: BTreeMap<String, Vec<Option<String>>>,
+    /// Locals loaded from an Objective-C global object pointer
+    /// (`uint64_t v1 = ... &NSApp ...;` → `NSApp` is `NSApplication *`):
+    /// variable → class name.
+    import_vars: BTreeMap<String, String>,
+    /// Names the function assigns after a declaration (`name = ...` or
+    /// `name[...] = ...` as a statement): their declaration is `var`.
+    reassigned: BTreeSet<String>,
+    callees: &'a dyn CalleeSource,
+}
+
+impl Facts<'_> {
+    /// The class of a send with `selector`: the one class when every send
+    /// of that selector has the same known receiver class.
+    fn send_class(&self, selector: &str) -> Option<&str> {
+        let classes = self.sends.get(selector)?;
+        let first = classes.first()?.as_deref()?;
+        classes
+            .iter()
+            .all(|class| class.as_deref() == Some(first))
+            .then_some(first)
+    }
+}
+
+/// The Swift `self` register from the calling convention the function's
+/// calls use: x86-64 Swift methods read `self` from `r13`, AArch64 ones
+/// from `x20`. Without a call, the register names of the function's own
+/// variables decide.
+fn self_register(function: &HirFunction) -> &'static str {
+    use super::hir::Op;
+    use crate::ir::CallConvention;
+    for value in &function.values {
+        if let Op::Call(site) = &value.op
+            && let Some(convention) = site.convention
+        {
+            match convention {
+                CallConvention::Aapcs64 => return "x20",
+                CallConvention::SysvAmd64 => return "r13",
+                _ => {}
+            }
+        }
+    }
+    let mut arm = false;
+    let mut x86 = false;
+    for var in &function.vars {
+        if let crate::ssa::Variable::Register { root } = &var.variable {
+            if root == "x0" || root == "x20" {
+                arm = true;
+            }
+            if root == "rdi" || root == "r13" {
+                x86 = true;
+            }
+        }
+    }
+    if arm && !x86 { "x20" } else { "r13" }
+}
+
+/// Stack slots the printed code stores the self register into
+/// (`*(uint64_t*)(rsp - 0x68) = r13;`): a load of such a slot is a copy of
+/// `self`, proved by the text itself.
+fn self_spills(lines: &[SourceLine], register: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        let text = line.text.trim();
+        let Some((lhs, rhs)) = text.split_once(" = ") else {
+            continue;
+        };
+        if rhs.trim().trim_end_matches(';').trim() != register {
+            continue;
+        }
+        let lhs = lhs.trim();
+        for prefix in ["*(uint64_t*)(", "*(uint64_t *)("] {
+            if let Some(inner) = lhs.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(')')) {
+                let inner = inner.trim().to_owned();
+                if !inner.is_empty() && !out.contains(&inner) {
+                    out.push(inner);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Locals the printed code assigns from a stack copy of `self`
+/// (`uint64_t v70 = *(uint64_t*)(rsp - 0x68);`), repeatedly for chains
+/// of copies. The text itself proves the copy.
+fn self_copies(lines: &[SourceLine], spills: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let spill_loads: Vec<String> = spills
+        .iter()
+        .flat_map(|slot| {
+            [
+                format!("*(uint64_t*)({slot})"),
+                format!("*(uint64_t *)({slot})"),
+            ]
+        })
+        .collect();
+    for _ in 0..4 {
+        let mut changed = false;
+        for line in lines {
+            let text = line.text.trim();
+            let Some((lhs, rhs)) = text.split_once(" = ") else {
+                continue;
+            };
+            let rhs = rhs.trim().trim_end_matches(';').trim();
+            let from_self = spill_loads.iter().any(|load| load == rhs)
+                || names.iter().any(|name| name == rhs);
+            if !from_self {
+                continue;
+            }
+            let name = lhs.split_whitespace().last().unwrap_or("");
+            let name = name.trim_start_matches('*');
+            if is_decl_name(name) && name != "self" && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    names
+}
+
+/// Selector → receiver classes of every send, from the Objective-C source
+/// layer's receiver analysis.
+fn send_classes(
+    function: &HirFunction,
+    calls: &CallTable,
+    callees: &dyn CalleeSource,
+) -> BTreeMap<String, Vec<Option<String>>> {
+    let mut out: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    let (found, _) = sends(function, calls, callees);
+    for send in found {
+        let class = match &send.receiver {
+            Receiver::Unknown => None,
+            other => other.class().map(str::to_owned),
+        };
+        out.entry(send.selector.clone()).or_default().push(class);
+    }
+    out
+}
+
+/// The class an imported Objective-C global object pointer names
+/// (`NSApp` → `NSApplication`), through the built-in declaration table.
+fn global_object_class(name: &str) -> Option<String> {
+    let declared = objc_api::global(name)?;
+    let ty = declared.returns.trim();
+    let ty = ty.strip_suffix('*').unwrap_or(ty).trim();
+    (objc_api::is_known_type(ty)).then(|| ty.to_owned())
+}
+
+/// Locals the printed C lines load from an Objective-C global object
+/// pointer: `uint64_t v1 = *(uint64_t*)&NSApp /* ... */;` proves `v1` is
+/// the `NSApplication` the table declares for `NSApp`. The text and the
+/// table are the evidence.
+fn import_variables(lines: &[SourceLine], _callees: &dyn CalleeSource) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for line in lines {
+        let text = line.text.as_str();
+        let Some((lhs, rhs)) = text.split_once(" = ") else {
+            continue;
+        };
+        let name = lhs
+            .trim()
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .trim_start_matches('*');
+        if !is_decl_name(name) {
+            continue;
+        }
+        for (at, _) in rhs.match_indices('&') {
+            let after = &rhs[at + 1..];
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let global = &after[..end];
+            if let Some(class) = global_object_class(global) {
+                out.insert(name.to_owned(), class);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Names assigned as plain statements (`name = ...`, `name[...] = ...`)
+/// after their declaration: a Swift declaration of such a name is `var`.
+fn reassigned_names(lines: &[SourceLine]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in lines {
+        let text = line.text.trim();
+        let Some(eq) = text.find(" = ") else {
+            continue;
+        };
+        let lhs = text[..eq].trim();
+        // An assignment statement's left side: an identifier, optionally
+        // indexed (`v95[4]`). A declaration starts with a type word.
+        let name_end = lhs
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(lhs.len());
+        let name = &lhs[..name_end];
+        if !is_decl_name(name) {
+            continue;
+        }
+        let rest = lhs[name_end..].trim();
+        let indexed = rest.starts_with('[') && rest.ends_with(']');
+        if !rest.is_empty() && !indexed {
+            continue;
+        }
+        out.insert(name.to_owned());
+    }
+    out
+}
+
+/// The type path without its leading module component
+/// (`LaunchOS.AppItem` → `AppItem`, `LaunchOS.Outer.Inner` →
+/// `Outer.Inner`; a single component is kept).
+fn short_type_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.len() >= 2 && parts[0] != "__C" {
+        parts[1..].join(".")
+    } else {
+        path.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The whole function
+// ---------------------------------------------------------------------------
+
+fn rewrite_all(
+    lines: &[SourceLine],
+    header_index: usize,
+    facts: &Facts<'_>,
+    origins: &mut OriginTable,
+    instructions: u32,
+) -> Option<Vec<SourceLine>> {
+    let mut out: Vec<SourceLine> = Vec::with_capacity(lines.len() + 1);
+    let mut pending: Vec<OriginId> = Vec::new();
+    let mut in_struct = false;
+    let mut in_extern = false;
+    for (index, line) in lines.iter().enumerate() {
+        if index == header_index {
+            let header = swift_header(line, facts, origins, instructions);
+            let mut header = header;
+            attach_pending(&mut header, &mut pending, origins);
+            out.push(header);
+            continue;
+        }
+        let trimmed = line.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_struct {
+            if trimmed.ends_with("};") {
+                in_struct = false;
+            }
+            pending.extend(line_origins(line));
+            continue;
+        }
+        if is_struct_preamble(trimmed) {
+            in_struct = !trimmed.ends_with("};");
+            pending.extend(line_origins(line));
+            continue;
+        }
+        if in_extern || trimmed.starts_with("extern ") {
+            // File-scope `extern` declarations the emitter prints with the
+            // function (Swift globals, offset symbols): dropped.
+            in_extern = !trimmed.ends_with(';');
+            pending.extend(line_origins(line));
+            continue;
+        }
+        let lead = line.text.len() - line.text.trim_start().len();
+        let indent = &line.text[..lead];
+        if trimmed.starts_with("//") {
+            match clean_comment(trimmed) {
+                Some(comment) => {
+                    let mut rewritten = comment_line(indent, &comment);
+                    attach_pending(&mut rewritten, &mut pending, origins);
+                    out.push(rewritten);
+                }
+                None => pending.extend(line_origins(line)),
+            }
+            continue;
+        }
+        if index < header_index {
+            // Other code before the definition: kept as printed.
+            let mut kept = line.clone();
+            attach_pending(&mut kept, &mut pending, origins);
+            out.push(kept);
+            continue;
+        }
+        match rewrite_line_text(line, trimmed, indent, facts) {
+            LineOutcome::Drop => pending.extend(line_origins(line)),
+            LineOutcome::Keep(text) => {
+                let mut rebuilt = build_line(line, &text, origins);
+                attach_pending(&mut rebuilt, &mut pending, origins);
+                out.push(rebuilt);
+            }
+        }
+    }
+    if out.last().is_none_or(|line| line.text.trim() != "}") {
+        out.push(SourceLine {
+            text: "}".to_owned(),
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens: Vec::new(),
+        });
+    }
+    if !pending.is_empty() {
+        let origin = fold(origins, &pending);
+        if let Some(target) = out.iter_mut().rev().find(|line| !line.tokens.is_empty()) {
+            target.tokens.push(empty_token(origin));
+        }
+    }
+    Some(out)
+}
+
+fn fold(origins: &mut OriginTable, list: &[OriginId]) -> OriginId {
+    let mut out = 0;
+    for &origin in list {
+        if origin == 0 {
+            continue;
+        }
+        out = if out == 0 {
+            origin
+        } else {
+            origins.union(out, origin)
+        };
+    }
+    out
+}
+
+fn line_origins(line: &SourceLine) -> Vec<OriginId> {
+    line.tokens.iter().map(|token| token.origin).collect()
+}
+
+fn empty_token(origin: OriginId) -> Token {
+    Token {
+        start: 0,
+        len: 0,
+        kind: TokenKind::Unknown,
+        origin,
+        basis: Basis::Derived,
+        origin_truncated: false,
+        entity: None,
+        assumption: None,
+    }
+}
+
+fn attach_pending(line: &mut SourceLine, pending: &mut Vec<OriginId>, origins: &mut OriginTable) {
+    if pending.is_empty() {
+        return;
+    }
+    let origin = fold(origins, pending);
+    pending.clear();
+    line.tokens.insert(0, empty_token(origin));
+}
+
+fn is_struct_preamble(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("struct s_") else {
+        return false;
+    };
+    let Some(open) = rest.find('{') else {
+        return false;
+    };
+    let head = rest[..open].trim();
+    !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
+        && rest.trim_end().ends_with(['{', ';'])
+}
+
+fn clean_comment(comment: &str) -> Option<String> {
+    if let Some(rest) = comment.strip_prefix("// assumes:") {
+        let mut text = rest.trim().to_owned();
+        for phrase in [
+            " with inferred arguments",
+            " at 0 calls;",
+            " a callee given a frame address touches only the object there;",
+            " the stack-alignment push of rax not shown;",
+        ] {
+            text = text.replace(phrase, "");
+        }
+        let text = text.trim().trim_start_matches(';').trim();
+        return (!text.is_empty()).then(|| format!("// assumes: {text}"));
+    }
+    Some(comment.to_owned())
+}
+
+fn comment_line(indent: &str, comment: &str) -> SourceLine {
+    SourceLine {
+        text: format!("{indent}{comment}"),
+        source: None,
+        call_sites: Vec::new(),
+        stack_accesses: Vec::new(),
+        tokens: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Swift header
+// ---------------------------------------------------------------------------
+
+fn is_function_header(text: &str) -> bool {
+    if text.is_empty() || text.starts_with([' ', '\t', '/', '#']) {
+        return false;
+    }
+    parse_c_header(text).is_some()
+}
+
+/// `T Name(params) {` → `(name, parameter names)`.
+fn parse_c_header(text: &str) -> Option<(String, Vec<String>)> {
+    let body = text.trim_end().strip_suffix('{')?.trim_end();
+    let open = body.find('(')?;
+    if !body.ends_with(')') {
+        return None;
+    }
+    let head = body[..open].trim_end();
+    let split = head.rfind(|c: char| c.is_whitespace() || c == '*')?;
+    let name = head[split + 1..].trim();
+    let returns = head[..=split].trim();
+    if name.is_empty()
+        || returns.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !returns
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'*'))
+    {
+        return None;
+    }
+    let params = split_params(&body[open + 1..body.len() - 1]);
+    Some((name.to_owned(), params))
+}
+
+fn split_params(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                push_param_name(&text[start..index], &mut out);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    push_param_name(&text[start..], &mut out);
+    out
+}
+
+fn push_param_name(part: &str, params: &mut Vec<String>) {
+    let part = part.trim();
+    if part.is_empty() || part == "void" || part == "..." {
+        return;
+    }
+    if let Some(at) = part.find("(*") {
+        if let Some(end) = part[at + 2..].find(')') {
+            let name = &part[at + 2..at + 2 + end];
+            if !name.is_empty() {
+                params.push(name.to_owned());
+                return;
+            }
+        }
+    }
+    if let Some(name) = part
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|word| !word.is_empty())
+    {
+        params.push(name.to_owned());
+    }
+}
+
+/// `func <Swift path>(<params>) [-> Result] {`.
+fn swift_header(
+    line: &SourceLine,
+    facts: &Facts<'_>,
+    origins: &mut OriginTable,
+    instructions: u32,
+) -> SourceLine {
+    let symbol = &facts.entry.symbol;
+    let path = if symbol.path.is_empty() {
+        facts.printed_name.to_owned()
+    } else {
+        symbol.path.clone()
+    };
+    let mut text = format!("func {path}");
+    let params = swift_parameters(symbol, facts.abi_params);
+    // A Swift function declaration always carries its parameter list, even
+    // when the symbol has none (no parens would not parse as Swift).
+    text.push('(');
+    text.push_str(&params.join(", "));
+    text.push(')');
+    if let Some(result) = swift_result(symbol) {
+        text.push_str(" -> ");
+        text.push_str(&result);
+    }
+    text.push_str(" {");
+    let _ = instructions;
+    let list = line_origins(line);
+    let origin = fold(origins, &list);
+    let entity = line
+        .tokens
+        .iter()
+        .find(|token| token.kind == TokenKind::Function)
+        .and_then(|token| token.entity);
+    let len = text.len().min(usize::from(u16::MAX)) as u16;
+    SourceLine {
+        text,
+        source: None,
+        call_sites: Vec::new(),
+        stack_accesses: Vec::new(),
+        tokens: vec![Token {
+            start: 0,
+            len,
+            kind: TokenKind::Function,
+            origin,
+            basis: Basis::Observed,
+            origin_truncated: false,
+            entity,
+            assumption: None,
+        }],
+    }
+}
+
+fn swift_parameters(symbol: &SwiftSymbol, abi: &[String]) -> Vec<String> {
+    if symbol.parameters.is_empty() {
+        return abi.to_vec();
+    }
+    let mut out = Vec::new();
+    for (index, parameter) in symbol.parameters.iter().enumerate() {
+        let label = parameter.label_text();
+        let ty = swift_expr::swift_type_from_metadata(&parameter.ty)
+            .unwrap_or_else(|| parameter.ty.clone());
+        let ty = if ty.is_empty() { None } else { Some(ty) };
+        match (label, ty) {
+            ("_", Some(ty)) => {
+                let name = abi.get(index).cloned().unwrap_or_else(|| format!("arg{index}"));
+                out.push(format!("_ {name}: {ty}"));
+            }
+            ("_", None) => {
+                let name = abi.get(index).cloned().unwrap_or_else(|| format!("arg{index}"));
+                out.push(format!("_ {name}"));
+            }
+            (label, Some(ty)) => out.push(format!("{label}: {ty}")),
+            (label, None) => out.push(label.to_owned()),
+        }
+    }
+    out
+}
+
+fn swift_result(symbol: &SwiftSymbol) -> Option<String> {
+    let result = symbol.result.as_deref()?;
+    if result.is_empty() || result == "()" || result == "Swift.Void" {
+        return None;
+    }
+    swift_expr::swift_type_from_metadata(result).filter(|ty| ty != "Void" && ty != "()")
+}
+
+// ---------------------------------------------------------------------------
+// Rewriting one line
+// ---------------------------------------------------------------------------
+
+enum LineOutcome {
+    Drop,
+    Keep(String),
+}
+
+/// Rewrite one non-comment code line (its trimmed text and indent).
+fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Facts<'_>) -> LineOutcome {
+    let cleaned = strip_emitter_notes(trimmed);
+    let cleaned = if cleaned.ends_with(';') {
+        format!("{};", cleaned.trim_end_matches(';').trim_end())
+    } else {
+        cleaned
+    };
+    let core = cleaned.trim_end_matches(';').trim_end();
+    if matches!(core, "}" | "{" | "};") {
+        return LineOutcome::Keep(line.text.trim_end().to_owned());
+    }
+    if let Some(outcome) = rewrite_control(core, indent, facts) {
+        return outcome;
+    }
+    if let Some(outcome) = rewrite_declaration(core, indent, facts) {
+        return outcome;
+    }
+    if is_implicit_statement(core) {
+        return LineOutcome::Drop;
+    }
+    if core == "__trap()" {
+        return LineOutcome::Keep(format!("{indent}fatalError()"));
+    }
+    if let Some(returned) = core.strip_prefix("return ") {
+        let returned = returned.trim();
+        if is_implicit_statement(returned) {
+            // `return swift_release(v)`: the release is implicit in Swift;
+            // the function returns nothing there.
+            return LineOutcome::Keep(format!("{indent}return"));
+        }
+    }
+    let rewritten = rewrite_expression(core, facts);
+    LineOutcome::Keep(format!("{indent}{rewritten}"))
+}
+
+/// Control lines: `if (c) {`, `else if (c) {`, `while (c) {`, `if (c) stmt;`,
+/// `if (c) __trap();`, `} while (c);`, `goto L;`, `L:` labels, `do {`,
+/// `else {`, `break`, `continue`.
+fn rewrite_control(core: &str, indent: &str, facts: &Facts<'_>) -> Option<LineOutcome> {
+    match core {
+        "else" | "else {" | "do {" => {
+            return Some(LineOutcome::Keep(format!("{indent}{core}")));
+        }
+        "while (true)" => {
+            return Some(LineOutcome::Keep(format!("{indent}while true {{")));
+        }
+        "break" | "continue" => {
+            return Some(LineOutcome::Keep(format!("{indent}{core}")));
+        }
+        _ => {}
+    }
+    if let Some(label) = core.strip_suffix(':')
+        && label.starts_with("L_")
+    {
+        return Some(LineOutcome::Keep(format!("{indent}// {label}:")));
+    }
+    if let Some(target) = core.strip_prefix("goto ") {
+        return Some(LineOutcome::Keep(format!("{indent}// goto {target}")));
+    }
+    // `} while (cond);` — the tail of a do-while loop.
+    if let Some(rest) = core.strip_prefix("} while (") {
+        let cond_text = rest.strip_suffix(')')?;
+        let cond = rewrite_expression(cond_text, facts);
+        return Some(LineOutcome::Keep(format!("{indent}}} while {cond}")));
+    }
+    for keyword in ["else if", "if", "while"] {
+        let Some(after_keyword) = core.strip_prefix(keyword) else {
+            continue;
+        };
+        let Some(after_space) = after_keyword.chars().next().filter(|c| c.is_whitespace()) else {
+            continue;
+        };
+        let _ = after_space;
+        let rest = after_keyword.trim_start();
+        let Some(after_open) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let Some(close) = matching_close(after_open) else {
+            continue;
+        };
+        let cond_text = &after_open[..close - 1];
+        let cond = rewrite_expression(cond_text, facts);
+        let tail = after_open[close..].trim();
+        let prefix = if keyword == "else if" { "else if" } else { keyword };
+        if tail == "{" {
+            return Some(LineOutcome::Keep(format!("{indent}{prefix} {cond} {{")));
+        }
+        let stmt = tail.trim_end_matches(';').trim();
+        if stmt == "__trap()" {
+            return Some(LineOutcome::Keep(format!(
+                "{indent}{prefix} {cond} {{ fatalError() }}"
+            )));
+        }
+        if stmt == "break" || stmt == "continue" {
+            return Some(LineOutcome::Keep(format!(
+                "{indent}{prefix} {cond} {{ {stmt} }}"
+            )));
+        }
+        if stmt.starts_with("goto ") {
+            return Some(LineOutcome::Keep(format!(
+                "{indent}{prefix} {cond} {{ {stmt} }}"
+            )));
+        }
+        if is_implicit_statement(stmt) {
+            // `if (once != done) swift_once(...)`: the whole statement is
+            // the runtime's one-time initialization.
+            return Some(LineOutcome::Drop);
+        }
+        let rewritten = rewrite_expression(stmt, facts);
+        return Some(LineOutcome::Keep(format!(
+            "{indent}{prefix} {cond} {{ {rewritten} }}"
+        )));
+    }
+    None
+}
+
+fn matching_close(text: &str) -> Option<usize> {
+    // `text` is the content after an opening `(`.
+    let mut depth = 1i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a statement is an implicit Swift/Objective-C runtime call with
+/// no used result: removed from the output.
+fn is_implicit_statement(core: &str) -> bool {
+    let Some(open) = core.find('(') else {
+        return false;
+    };
+    if !core.trim_end().ends_with(')') {
+        return false;
+    }
+    let name = core[..open].trim();
+    // The runtime table's exact classification: retain/release/access
+    // guards/uniqueness/boxed-existential helpers/one-time initialization
+    // and the rest of the compiler-inserted calls Swift source does not
+    // spell. Two legacy lowering names the table leaves to callers stay
+    // omitted as before.
+    super::swift_runtime::is_implicit_swift_runtime(name)
+        || matches!(name, "swift_destroy" | "swift_initStrongPointer")
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+fn is_type_word(word: &str) -> bool {
+    matches!(
+        word,
+        "void"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "bool"
+            | "_Bool"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "uint128_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "int128_t"
+            | "__int128"
+            | "BOOL"
+            | "NSInteger"
+            | "NSUInteger"
+            | "id"
+            | "SEL"
+            | "CGFloat"
+    )
+}
+
+fn is_qualifier(word: &str) -> bool {
+    matches!(
+        word,
+        "const" | "volatile" | "restrict" | "static" | "unsigned" | "signed" | "struct" | "union"
+            | "enum"
+    )
+}
+
+fn is_decl_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A synthesized struct name `s_<hex>_<n>`.
+fn is_struct_tag(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix("s_") else {
+        return false;
+    };
+    let Some((hex, tail)) = rest.split_once('_') else {
+        return false;
+    };
+    !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Rewrite a declaration: `T name = init;`, `T name;`, `T a, b;`,
+/// `T *name = ...;`, `struct s_... *name = (struct s_...)x;`.
+fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<LineOutcome> {
+    for skip in ["return", "goto", "if", "while", "for", "else", "do", "switch", "case"] {
+        if let Some(rest) = core.strip_prefix(skip)
+            && !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+    }
+    let bytes = core.as_bytes();
+    let mut index = 0usize;
+    let mut type_words: Vec<String> = Vec::new();
+    let mut stars = 0usize;
+    let mut name_start: Option<usize> = None;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index] == b' ' {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let b = bytes[index];
+        if b == b'*' {
+            if name_start.is_some() {
+                return None;
+            }
+            stars += 1;
+            index += 1;
+            continue;
+        }
+        if !(b.is_ascii_alphabetic() || b == b'_') {
+            return None;
+        }
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+            index += 1;
+        }
+        let word = &core[start..index];
+        let type_like = is_type_word(word) || is_qualifier(word) || is_struct_tag(word);
+        if type_like && name_start.is_none() {
+            type_words.push(word.to_owned());
+            continue;
+        }
+        if type_words.is_empty() {
+            return None;
+        }
+        name_start = Some(start);
+        break;
+    }
+    let name_start = name_start?;
+    if type_words.is_empty() {
+        return None;
+    }
+    // The C type as written (without the `struct` keyword for the Swift
+    // map; a synthesized struct pointer is `UnsafeMutableRawPointer`).
+    let c_base: Vec<&str> = type_words
+        .iter()
+        .map(String::as_str)
+        .filter(|word| !is_struct_tag(word))
+        .collect();
+    let is_struct = type_words.iter().any(|word| is_struct_tag(word))
+        || type_words.iter().any(|word| word == "struct");
+    let c_type = if stars > 0 {
+        let joined = c_base.join(" ");
+        let base = if c_base.is_empty() {
+            "void".to_owned()
+        } else {
+            joined
+        };
+        format!("{base} {}", "*".repeat(stars))
+    } else if is_struct {
+        "void".to_owned()
+    } else {
+        c_base.join(" ")
+    };
+    let swift_type = if is_struct {
+        "UnsafeMutableRawPointer".to_owned()
+    } else {
+        swift_expr::swift_type(&c_type)
+    };
+    let rest = &core[name_start..];
+    let declarator_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let name = &rest[..declarator_end];
+    if !is_decl_name(name) {
+        return None;
+    }
+    let tail = rest[declarator_end..].trim();
+    // `T name = expr;`
+    if let Some(rhs) = tail.strip_prefix('=')
+        && !tail.starts_with("==")
+    {
+        let rhs = rhs.trim().trim_end_matches(';').trim_end();
+        // Two assignments on one line (`a = b = c`): not a declaration
+        // this pass rewrites.
+        if has_top_level_assign(rhs) {
+            return None;
+        }
+        let value = rewrite_expression(rhs, facts);
+        let annotated = is_struct || c_type.contains('*') || !is_type_word(c_base.first().copied().unwrap_or(""));
+        let binding = if facts.reassigned.contains(name) { "var" } else { "let" };
+        let line = if annotated {
+            format!("{indent}{binding} {name}: {swift_type} = {value}")
+        } else {
+            format!("{indent}{binding} {name} = {value}")
+        };
+        return Some(LineOutcome::Keep(line));
+    }
+    // `T name;`
+    if tail.is_empty() || tail == ";" {
+        return Some(LineOutcome::Keep(format!("{indent}var {name}: {swift_type}")));
+    }
+    // `T a, b, c;`
+    if tail.starts_with(',') && !tail.contains('=') {
+        let names: Vec<&str> = rest
+            .trim_end_matches(';')
+            .split(',')
+            .map(trim_decl_name)
+            .collect();
+        if names.len() > 1 && names.iter().all(|name| is_decl_name(name)) {
+            let joined = names.join(", ");
+            return Some(LineOutcome::Keep(format!("{indent}var {joined}: {swift_type}")));
+        }
+    }
+    None
+}
+
+fn trim_decl_name(part: &str) -> &str {
+    part.trim().split(['[', ' ', '*']).next().unwrap_or(part.trim())
+}
+
+/// Whether `text` has an assignment `=` at top level (not `==`, `!=`,
+/// `<=`, `>=`, `+=`, ...).
+fn has_top_level_assign(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    for (index, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let before = index.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+                let after = bytes.get(index + 1).copied();
+                if after != Some(b'=') && !matches!(before, Some(b'!') | Some(b'<') | Some(b'>') | Some(b'=') | Some(b'+') | Some(b'-') | Some(b'*') | Some(b'/') | Some(b'%') | Some(b'&') | Some(b'|') | Some(b'^')) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+/// Rewrite a C expression (a statement without its `;`, or a right-hand
+/// side).
+fn rewrite_expression(text: &str, facts: &Facts<'_>) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_LINE {
+        return trimmed.to_owned();
+    }
+    let out = strip_emitter_notes(trimmed);
+    let out = unwrap_retainers(&out);
+    // Empty collection singletons (`(uint64_t)&_swiftEmptyArrayStorage`):
+    // the runtime table spells their Swift literals `[]`, `Set()`, `[:]`.
+    let out = super::swift_runtime::rewrite_empty_collection_operands(&out);
+    let out = rewrite_names_and_fields(&out, facts);
+    let out = rewrite_messages(&out, facts);
+    let out = swift_expr::swift_expr(&out);
+    let out = out.replace("->", ".");
+    let out = strip_pointer_casts(&out);
+    let out = deref_pointee(&out);
+    let out = simplify_pointee(&out);
+    let out = rewrite_compiler_helpers(&out);
+    let out = decode_small_strings(&out);
+    collapse_text(&out)
+}
+
+/// Remove C pointer-type casts `(struct s_1_2 *)` and `(uint64_t *)`: the
+/// Swift declarations already carry the pointer type or the field
+/// layout, and a cast on a raw address has no Swift syntax.
+fn strip_pointer_casts(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'(' {
+            if let Some(end) = pointer_cast_end(text, index) {
+                index = end;
+                continue;
+            }
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// The byte just past `(...)` when `text[open..]` is a parenthesised C
+/// pointer type (`(struct s_1_2 *)`, `(uint64_t *)`, `(const char *)`).
+fn pointer_cast_end(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    // The matching `)` of the `(` at `open` (nested parentheses are part
+    // of a function-pointer cast `(uint64_t (*)())`).
+    let mut depth = 0i32;
+    let mut close = None;
+    for (index, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner = text[open + 1..close].trim();
+    if inner.is_empty() || inner.len() > 80 || !inner.contains('*') {
+        return None;
+    }
+    // A function-pointer cast `(uint64_t (*)(int))`: only the return type
+    // up to `(*` is checked.
+    if let Some(pointer_at) = inner.find("(*") {
+        let returns = inner[..pointer_at].trim();
+        if !returns.is_empty()
+            && returns
+                .split_whitespace()
+                .all(|word| is_type_word(word) || is_qualifier(word) || is_struct_tag(word))
+        {
+            let next = bytes.get(close + 1).copied()?;
+            if next.is_ascii_alphanumeric() || matches!(next, b'(' | b'*' | b'&' | b'"' | b'_' | b'$') {
+                return Some(close + 1);
+            }
+        }
+        return None;
+    }
+    let mut saw_type = false;
+    for word in inner.split(|c: char| c.is_whitespace() || c == '*') {
+        if word.is_empty() {
+            continue;
+        }
+        let type_word = is_type_word(word) || is_qualifier(word) || is_struct_tag(word);
+        if !type_word {
+            return None;
+        }
+        saw_type = true;
+    }
+    // A cast is followed by an operand: an identifier, `(`, `*`, `&`, a
+    // literal or a unary operator.
+    let next = bytes.get(close + 1).copied()?;
+    if !(next.is_ascii_alphanumeric() || matches!(next, b'(' | b'*' | b'&' | b'"' | b'_' | b'$')) {
+        return None;
+    }
+    let _ = saw_type;
+    Some(close + 1)
+}
+
+/// C dereference `*name` (unary position) in Swift spelling: `name.pointee`.
+/// A `*` after an operand is multiplication and stays.
+fn deref_pointee(text: &str) -> String {
+    if !text.contains('*') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b == b'*' {
+            let previous = out.trim_end().as_bytes().last().copied();
+            let unary = match previous {
+                None => true,
+                Some(p) => matches!(
+                    p,
+                    b'(' | b'[' | b'{' | b'=' | b',' | b';' | b'+' | b'-' | b'!' | b'<' | b'>'
+                        | b'&' | b'|' | b'?' | b':'
+                ) || out.trim_end().ends_with("return"),
+            };
+            if unary {
+                let mut look = index + 1;
+                while look < bytes.len() && bytes[look] == b' ' {
+                    look += 1;
+                }
+                if bytes.get(look) == Some(&b'&') {
+                    // `*&name` is `name`.
+                    index = look + 1;
+                    continue;
+                }
+                if bytes.get(look) == Some(&b'(') {
+                    // `*(expr)` is `(expr).pointee`.
+                    let mut depth = 0i32;
+                    let mut end = look;
+                    while end < bytes.len() {
+                        match bytes[end] {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        end += 1;
+                    }
+                    if end < bytes.len() {
+                        out.push_str(&text[look..=end]);
+                        out.push_str(".pointee");
+                        index = end + 1;
+                        continue;
+                    }
+                }
+                if bytes
+                    .get(look)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                {
+                    let mut end = look;
+                    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                        end += 1;
+                    }
+                    // Only a plain pointer variable dereference: what
+                    // follows `*name` must be an operator, a closer or
+                    // the end (not a call or a subscript).
+                    let after = bytes
+                        .get(end)
+                        .copied()
+                        .unwrap_or(b' ');
+                    if !(after.is_ascii_alphanumeric() || matches!(after, b'(' | b'[' | b'.' | b'_' | b'$')) {
+                        out.push_str(&text[look..end]);
+                        out.push_str(".pointee");
+                        index = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// Collapse the parenthesised address forms C lowering leaves around a
+/// `.pointee`: `(&X).pointee` → `X` (the value of the variable at X),
+/// `((uint64_t)&X).pointee` / `((uint64_t*)&X).pointee` → `X`, and
+/// `(X).pointee` / `(((X))).pointee` → `X.pointee` for a simple identifier
+/// or qualified chain. A computed expression keeps its parentheses.
+fn simplify_pointee(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if text[index..].starts_with(".pointee") {
+            if let Some((start, replacement)) = simplify_operand_before(&out) {
+                out.truncate(start);
+                out.push_str(&replacement);
+                index += ".pointee".len();
+                continue;
+            }
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// The start offset of a simple identifier or dotted identifier chain
+/// ending at `end` in `text`, when the bytes there are identifier text.
+fn identifier_chain_start(text: &str, end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut start = end;
+    while start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b'_' | b'.' | b'$'))
+    {
+        start -= 1;
+    }
+    (start < end
+        && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_' || bytes[start] == b'$')
+        && !text[start..end].ends_with('.'))
+    .then_some(start)
+}
+
+fn is_simple_chain(text: &str) -> bool {
+    let text = text.trim();
+    let Some(start) = identifier_chain_start(text, text.len()) else {
+        return false;
+    };
+    start == 0
+}
+
+/// The index of the `(` matching the `)` at `close` in `text`.
+fn matching_open(text: &str, close: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(close) != Some(&b')') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut index = close;
+    loop {
+        match bytes[index] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        if index == 0 {
+            return None;
+        }
+        index -= 1;
+    }
+}
+
+/// Whether `text` is empty or only casts, parentheses, `*` and type
+/// words (`(uint64_t)`, `(uint64_t *)`, `(struct s_1_2 *)`, `*`).
+fn only_cast_prefix(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
+    }
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'*') {
+            i += 1;
+            continue;
+        }
+        if !(b.is_ascii_alphabetic() || b == b'_') {
+            return false;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if !(is_type_word(word) || is_qualifier(word) || is_struct_tag(word)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// If the text before a `.pointee` ends in a parenthesised operand, the
+/// start of that operand and its Swift replacement (`.pointee` consumed
+/// for the address forms, kept for the plain parenthesised chain).
+fn simplify_operand_before(prefix: &str) -> Option<(usize, String)> {
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() || !trimmed.ends_with(')') {
+        return None;
+    }
+    let close = trimmed.len() - 1;
+    let open = matching_open(trimmed, close)?;
+    let raw = &trimmed[open..=close];
+    let mut content = raw[1..raw.len() - 1].trim();
+    // Strip redundant full outer parentheses around the operand.
+    while content.starts_with('(')
+        && content.ends_with(')')
+        && matching_open(content, content.len() - 1) == Some(0)
+    {
+        let inside = content[1..content.len() - 1].trim();
+        if inside.is_empty() {
+            break;
+        }
+        content = inside;
+    }
+    // Address form: `&X`, optionally behind casts or a dereference star
+    // (`(uint64_t)&X`, `(uint64_t*)&X`, `*((uint64_t*)&X)`).
+    if let Some(amp) = content.rfind('&') {
+        let after = content[amp + 1..].trim();
+        let before = content[..amp].trim();
+        let before = before.strip_prefix('*').map(str::trim).unwrap_or(before);
+        if is_simple_chain(after) && only_cast_prefix(before) {
+            return Some((open, after.to_owned()));
+        }
+    }
+    // A parenthesised simple identifier chain: drop the redundant
+    // parentheses. A capitalized or `_`-prefixed name is a global, type or
+    // constant the address spelling referred to (`(((NSApp)).pointee)` →
+    // `NSApp`); a lowercase local keeps its dereference (`v59.pointee`).
+    if is_simple_chain(content) {
+        if content.starts_with(|c: char| c.is_ascii_uppercase() || c == '_') {
+            return Some((open, content.to_owned()));
+        }
+        return Some((open, format!("{content}.pointee")));
+    }
+    None
+}
+
+/// Remove the retain/release wrappers that only hold a value for ARC
+/// (`objc_retainAutoreleasedReturnValue(x)` → `x`, `objc_retain(x)` → `x`,
+/// `swift_retain(x)` → `x`): in Swift source the value is the argument.
+fn unwrap_retainers(text: &str) -> String {
+    const WRAPPERS: [&str; 6] = [
+        "objc_retainAutoreleasedReturnValue",
+        "objc_claimAutoreleasedReturnValue",
+        "objc_unsafeClaimAutoreleasedReturnValue",
+        "objc_autoreleaseReturnValue",
+        "objc_retain",
+        "swift_retain",
+    ];
+    let mut out = text.trim().to_owned();
+    for _ in 0..8 {
+        let mut unwrapped = None;
+        for wrapper in WRAPPERS {
+            if let Some(rest) = out.strip_prefix(wrapper)
+                && let Some(inner) = rest.strip_prefix('(')
+                && let Some(len) = matching_close(inner)
+                && len == inner.len()
+            {
+                let arg = inner[..len - 1].trim();
+                if !arg.is_empty() && !arg.contains(',') && !arg.contains(['(', ')']) {
+                    unwrapped = Some(arg.to_owned());
+                    break;
+                }
+            }
+        }
+        match unwrapped {
+            Some(inner) => out = inner,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Remove the emitter's annotation comments (`/* arguments inferred */`,
+/// `/* unknown arguments */`, `/* receiver ... */`, `/* objc: ... */`,
+/// `/* tail call */`, `/* ... argument count unknown */`), keeping other
+/// comments.
+fn strip_emitter_notes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        let Some(close) = rest[start + 2..].find("*/") else {
+            break;
+        };
+        let comment = &rest[start + 2..start + 2 + close];
+        let inner = comment.trim();
+        let keep = !(inner.contains("arguments inferred")
+            || inner.contains("unknown arguments")
+            || inner.contains("receiver")
+            || inner.contains("argument count unknown")
+            || inner.contains("objc:")
+            || inner.contains("tail call")
+            || inner.starts_with("0x"));
+        out.push_str(&rest[..start]);
+        if keep {
+            out.push_str("/*");
+            out.push_str(comment);
+            out.push_str("*/");
+        }
+        rest = &rest[start + 2 + close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A token pass over the expression: field-offset symbols become
+/// `self.<field>` (the function's own class) or `offset_<field>`, and
+/// printed call names become Swift spellings.
+fn rewrite_names_and_fields(text: &str, facts: &Facts<'_>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
+            {
+                index += 1;
+            }
+            let name = &text[start..index];
+            if name.starts_with("direct_field_offset_for_") {
+                if let Some(field) = field_of_printed(name) {
+                    strip_offset_load(&mut out);
+                    strip_self_spill_prefix(&mut out, &facts.self_spills, &facts.self_copies);
+                    if facts
+                        .entry
+                        .owns(&field.owner_run, field.module.as_deref(), field.generic)
+                    {
+                        out.push_str(&format!("self.{}", field.field));
+                    } else {
+                        out.push_str(&format!("offset_{}", field.field));
+                    }
+                    continue;
+                }
+            }
+            let member_position = out.ends_with('.') || out.ends_with("->");
+            let mut look = index;
+            while look < bytes.len() && bytes[look] == b' ' {
+                look += 1;
+            }
+            let called = !member_position && bytes.get(look) == Some(&b'(');
+            if called {
+                // A whole call whose spelling needs its arguments (labels,
+                // metadata accessor's numeric argument, a runtime table
+                // entry).
+                if let Some(close) = matching_close(&text[look + 1..]) {
+                    let open = look + 1;
+                    let close = open + close;
+                    if let Some(rendered) = spell_call(name, &text[open + 1..close - 1], facts) {
+                        out.push_str(&rendered);
+                        index = close;
+                        continue;
+                    }
+                }
+            }
+            if let Some(swift) = spell_name(name, called, facts) {
+                if swift.ends_with(".self") && out.ends_with('&') {
+                    // `&g_<metadata>`: the metadata reference is the type.
+                    out.pop();
+                }
+                out.push_str(&swift);
+                continue;
+            }
+            if let Some(spelled) = resolve_global(name, facts, 0) {
+                if spelled.ends_with(".self") && out.ends_with('&') {
+                    out.pop();
+                }
+                out.push_str(&spelled);
+                continue;
+            }
+            out.push_str(name);
+            continue;
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    remove_self_register_prefix(&out, facts)
+}
+
+/// A call whose rendering needs its argument list: a metadata accessor's
+/// numeric argument is not shown (`type_metadata_accessor_for_X(0)` →
+/// `X.self`), a descriptive Swift callable takes the argument labels its
+/// printed columns name (`HotKeyManager.register(keyCode:..., ...)`), and
+/// the runtime table supplies the call names local tables do not know.
+/// Returns `None` when the name alone is the whole rewrite (the argument
+/// text stays in place and keeps being processed).
+fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> {
+    let args: Vec<String> = split_args(args_text);
+    if name.starts_with("type_metadata_accessor_for_")
+        && let Some(meta) = swift_names::metadata_accessor_display(name)
+    {
+        let short = short_type_path(&meta.type_path);
+        let rewritten: Vec<String> = args
+            .iter()
+            .map(|arg| rewrite_names_and_fields(arg, facts))
+            .collect();
+        if rewritten.len() == 1 && rewritten[0].trim() == "0" {
+            return Some(format!("{short}.self"));
+        }
+        return Some(format!("{short}.self({})", rewritten.join(", ")));
+    }
+    // Names the local tables already spell as a plain callee keep their
+    // arguments untouched for the rest of the line pass.
+    if plain_spell(name, true, facts, 0).is_some() || readable_call(name, facts).is_some() {
+        // A descriptive call with labels is handled below before the
+        // plain two-column spelling takes over.
+        if !descriptive_candidate(name) {
+            return None;
+        }
+    }
+    let rewritten: Vec<String> = args
+        .iter()
+        .map(|arg| rewrite_names_and_fields(arg, facts))
+        .collect();
+    if let Some((path, labels)) = descriptive_call(name, &rewritten, facts) {
+        return Some(render_labeled_call(&path, &labels, &rewritten));
+    }
+    runtime_call(name, &rewritten)
+}
+
+/// The runtime table's Swift call name for a callee the local tables do
+/// not know (`_extension_in_Foundation_...`, `static_Foundation_...`,
+/// generic stdlib specializations): its readable path with the labels the
+/// table states.
+fn runtime_call(name: &str, args: &[String]) -> Option<String> {
+    let call = super::swift_runtime::swift_call_name(name)?;
+    if call.path.is_empty() || call.path == name && call.labels.is_empty() {
+        return None;
+    }
+    let mut path = call.path.clone();
+    if let Some(base) = path.strip_suffix(".self") {
+        path = format!("{}.self", short_type_path(base));
+    }
+    if args.len() == 1
+        && args[0].trim() == "0"
+        && matches!(
+            call.kind,
+            super::swift_runtime::SwiftCallKind::TypeMetadataAccessor
+                | super::swift_runtime::SwiftCallKind::TypeMetadata
+        )
+        && path.ends_with(".self")
+    {
+        return Some(path);
+    }
+    if !call.labels.is_empty() && call.labels.len() <= args.len() {
+        return Some(render_labeled_call(&path, &call.labels, args));
+    }
+    if matches!(
+        call.kind,
+        super::swift_runtime::SwiftCallKind::PropertyGetter
+            | super::swift_runtime::SwiftCallKind::PropertyModify
+    ) {
+        return Some(path);
+    }
+    Some(format!("{path}({})", args.join(", ")))
+}
+
+/// Render `path(label: arg, ...)`: labels pair with arguments in order;
+/// when there are more arguments than labels (a closure argument is a
+/// function pointer and its context), the last label takes the remaining
+/// arguments as a tuple.
+fn render_labeled_call(path: &str, labels: &[String], args: &[String]) -> String {
+    if args.is_empty() {
+        return format!("{path}()");
+    }
+    if labels.is_empty() || labels.len() > args.len() {
+        return format!("{path}({})", args.join(", "));
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(labels.len());
+    for (index, label) in labels.iter().enumerate().take(labels.len() - 1) {
+        parts.push(label_argument(label, &args[index]));
+    }
+    let last_label = &labels[labels.len() - 1];
+    let rest = &args[labels.len() - 1..];
+    let value = if rest.len() == 1 {
+        rest[0].clone()
+    } else {
+        format!("({})", rest.join(", "))
+    };
+    parts.push(label_argument(last_label, &value));
+    format!("{path}({})", parts.join(", "))
+}
+
+fn label_argument(label: &str, value: &str) -> String {
+    if label.is_empty() || label == "_" {
+        value.to_owned()
+    } else {
+        format!("{label}: {value}")
+    }
+}
+
+/// Whether a printed callable identifier can be read as descriptive Swift
+/// columns (module/owner/member/labels).
+fn descriptive_candidate(name: &str) -> bool {
+    if name.len() < 4 || name.len() > 260 || !name.contains('_') {
+        return false;
+    }
+    for excluded in [
+        "swift_",
+        "objc_",
+        "__",
+        "_s",
+        "_$",
+        "Foundation_",
+        "Swift_",
+        "static_",
+        "lazy_",
+        "dispatch_thunk_of_",
+        "direct_field_offset_for_",
+        "type_metadata",
+        "partial_apply_forwarder",
+        "sub_",
+        "nullsub_",
+        "unknown_",
+        "g_",
+        "_extension_",
+    ] {
+        if name.starts_with(excluded) {
+            return false;
+        }
+    }
+    if name.contains("_closure") || name.ends_with("_forwarder") || name.ends_with("_merged") {
+        return false;
+    }
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.starts_with(|c: char| c.is_ascii_uppercase() || c.is_ascii_lowercase())
+}
+
+/// The Swift path and argument labels of a descriptive callable identifier
+/// the name layer printed with its module (`LaunchOS_HotKeyManager_register_keyCode_Swift_UInt32_modifiers_Swift_UInt32_action`)
+/// or without (`AppDelegate_setupPanel`): the module column (when a second
+/// capitalized column follows), the owner type columns, the member, and
+/// the lowercase label columns. Labels pair with the arguments when the
+/// count fits; a column no argument accounts for (`specialized`) is not a
+/// label. The function's own class is spelled `Self.member`.
+fn descriptive_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<(String, Vec<String>)> {
+    if !descriptive_candidate(name) {
+        return None;
+    }
+    let columns: Vec<&str> = name
+        .split('_')
+        .filter(|column| !column.is_empty())
+        .collect();
+    if columns.len() < 2 {
+        return None;
+    }
+    let upper = |column: &str| {
+        column.starts_with(|c: char| c.is_ascii_uppercase())
+            && column.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    let lower = |column: &str| {
+        column.starts_with(|c: char| c.is_ascii_lowercase())
+            && column.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    let mut position = 0usize;
+    let mut module: Option<&str> = None;
+    if columns.len() >= 3 && upper(columns[0]) && upper(columns[1]) {
+        module = Some(columns[0]);
+        position = 1;
+    }
+    let owner_start = position;
+    while position < columns.len() && upper(columns[position]) {
+        position += 1;
+    }
+    if position == owner_start || position >= columns.len() || !lower(columns[position]) {
+        return None;
+    }
+    let owner = columns[owner_start..position].join(".");
+    let member = columns[position];
+    position += 1;
+    // Lowercase columns after the member are argument labels; capitalized
+    // columns are their type spellings. Known non-label suffixes are not.
+    let mut label_columns: Vec<&str> = Vec::new();
+    for &column in &columns[position..] {
+        if lower(column) && !matches!(column, "specialized" | "merged" | "forwarder" | "thunk") {
+            label_columns.push(column);
+        }
+    }
+    let labels: Vec<String> = if args.is_empty() {
+        Vec::new()
+    } else if label_columns.is_empty() || label_columns.len() > args.len() {
+        Vec::new()
+    } else {
+        label_columns
+            .into_iter()
+            .take(args.len())
+            .map(str::to_owned)
+            .collect()
+    };
+    let own = module.is_none()
+        && facts
+            .entry
+            .symbol
+            .context
+            .last()
+            .map(String::as_str)
+            == Some(owner.as_str());
+    let path = if own {
+        format!("Self.{member}")
+    } else {
+        format!("{owner}.{member}")
+    };
+    Some((path, labels))
+}
+
+/// Remove `*(uint64_t*)(<slot>) + ` before a field offset name when the
+/// slot is a stack copy of `self`.
+fn strip_self_spill_prefix(out: &mut String, facts_spills: &[String], copies: &[String]) {
+    let mut sources: Vec<String> = facts_spills
+        .iter()
+        .map(|slot| format!("*(uint64_t*)({slot})"))
+        .collect();
+    sources.extend(copies.iter().cloned());
+    let trimmed = out.trim_end();
+    let Some(before_plus) = trimmed.strip_suffix('+') else {
+        return;
+    };
+    let before = before_plus.trim_end();
+    for source in &sources {
+        let Some(cut) = before.strip_suffix(source.as_str()) else {
+            continue;
+        };
+        // The source must stand as a word before the `+`.
+        let boundary = cut
+            .as_bytes()
+            .last()
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+        if boundary || cut.ends_with('*') {
+            let keep = cut.trim_end().len();
+            out.truncate(keep);
+            return;
+        }
+    }
+}
+
+/// Remove the `*(uint64_t*)&` / `(uint64_t)&` / `&` directly before a
+/// field offset name from `out`.
+fn strip_offset_load(out: &mut String) {
+    for prefix in [
+        "*(uint64_t*)&",
+        "*(uint64_t*) &",
+        "(uint64_t)&",
+        "(uint64_t) &",
+        "&",
+    ] {
+        if out.ends_with(prefix) {
+            let new_len = out.len() - prefix.len();
+            out.truncate(new_len);
+            return;
+        }
+    }
+}
+
+/// `r13 + self.field` → `self.field` and `self.field + r13` → `self.field`:
+/// the offset symbol plus the self register (or a stack copy of it) is
+/// the field access. Spaces around the `+` are tolerated (a removed
+/// annotation can leave two).
+fn remove_self_register_prefix(text: &str, facts: &Facts<'_>) -> String {
+    let mut out = text.to_owned();
+    let mut registers: Vec<String> = vec![facts.self_register.to_owned()];
+    for reg in ["r13", "x20"] {
+        if !registers.iter().any(|known| known == reg) {
+            registers.push(reg.to_owned());
+        }
+    }
+    let mut tails: Vec<String> = registers.clone();
+    for slot in &facts.self_spills {
+        tails.push(format!("*(uint64_t*)({slot})"));
+    }
+    tails.extend(facts.self_copies.iter().cloned());
+    // Suffix: `self.<field> + r13` / `+ *(uint64_t*)(<slot>)` / `+ v70`.
+    let mut search = 0usize;
+    while let Some(offset) = out[search..].find("self.") {
+        let at = search + offset;
+        let mut end = at + 5;
+        while end < out.len()
+            && (out.as_bytes()[end].is_ascii_alphanumeric() || out.as_bytes()[end] == b'_')
+        {
+            end += 1;
+        }
+        let bytes = out.as_bytes();
+        let mut plus = end;
+        while plus < bytes.len() && bytes[plus] == b' ' {
+            plus += 1;
+        }
+        let mut matched = None;
+        if bytes.get(plus) == Some(&b'+') {
+            let mut tail_at = plus + 1;
+            while tail_at < bytes.len() && bytes[tail_at] == b' ' {
+                tail_at += 1;
+            }
+            for tail in &tails {
+                if out[tail_at..].starts_with(tail.as_str()) {
+                    let after = tail_at + tail.len();
+                    if bytes
+                        .get(after)
+                        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                    {
+                        matched = Some(end);
+                        break;
+                    }
+                }
+            }
+        }
+        match matched {
+            Some(truncate_to) => {
+                out.truncate(truncate_to);
+                search = truncate_to;
+            }
+            None => search = end.max(at + 5),
+        }
+    }
+    // Prefix: `r13 + self.<field>` / `r13 + offset_<field>` / copy +
+    // offset name.
+    let mut sources: Vec<String> = registers.clone();
+    for slot in &facts.self_spills {
+        sources.push(format!("*(uint64_t*)({slot})"));
+    }
+    sources.extend(facts.self_copies.iter().cloned());
+    for source in &sources {
+        let mut search = 0usize;
+        while search < out.len() {
+            let Some(offset) = out[search..].find(source.as_str()) else {
+                break;
+            };
+            let at = search + offset;
+            let bytes = out.as_bytes();
+            let before_ok = at == 0
+                || (!bytes[at - 1].is_ascii_alphanumeric() && bytes[at - 1] != b'_');
+            let after_src = at + source.len();
+            let after_ok = bytes
+                .get(after_src)
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+            if !before_ok || !after_ok {
+                search = at + 1;
+                continue;
+            }
+            let mut plus = after_src;
+            while plus < bytes.len() && bytes[plus] == b' ' {
+                plus += 1;
+            }
+            if bytes.get(plus) != Some(&b'+') {
+                search = after_src;
+                continue;
+            }
+            let mut tail = plus + 1;
+            while tail < bytes.len() && bytes[tail] == b' ' {
+                tail += 1;
+            }
+            let rest = &out[tail..];
+            if rest.starts_with("self.") || rest.starts_with("offset_") {
+                out.replace_range(at..tail, "");
+                search = at;
+            } else {
+                search = after_src;
+            }
+        }
+    }
+    out
+}
+
+/// How a printed identifier is spelled in Swift, when known.
+fn spell_name(name: &str, called: bool, facts: &Facts<'_>) -> Option<String> {
+    plain_spell(name, called, facts, 0).or_else(|| readable_call(name, facts))
+}
+
+/// The local spelling tables: metadata accessors and descriptors,
+/// witness tables, Foundation/standard-library columns, value-witness
+/// helpers, recovered mangled symbols and data addresses (`g_<hex>`).
+/// `None` lets the descriptive readable identifier and runtime tables
+/// answer.
+fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option<String> {
+    if name.is_empty() || name.len() > 400 || depth > 4 {
+        return None;
+    }
+    if let Some(spelled) = resolve_global(name, facts, depth) {
+        return Some(spelled);
+    }
+    if name.starts_with("type_metadata_accessor_for_")
+        && let Some(meta) = swift_names::metadata_accessor_display(name)
+    {
+        return Some(format!("{}.self", short_type_path(&meta.type_path)));
+    }
+    if let Some(rest) = name.strip_prefix("type_metadata_for_") {
+        if !rest.is_empty() {
+            let short = rest.rsplit('_').next().unwrap_or(rest);
+            return Some(format!("{short}.self"));
+        }
+    }
+    if let Some(table) = name.strip_prefix("lazy_protocol_witness_table_accessor_for_type_") {
+        let type_part = table.split("_and_").next().unwrap_or(table);
+        let short = type_part.rsplit('_').next().unwrap_or(type_part);
+        if !short.is_empty() && short.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Some(format!("{short}.witnessTable"));
+        }
+    }
+    if let Some(rest) = name.strip_prefix("dispatch_thunk_of_") {
+        if let Some(swift) = foundation_call(rest) {
+            return Some(swift);
+        }
+    }
+    if let Some(rest) = name.strip_prefix("static_Foundation_") {
+        if let Some(swift) = foundation_call(&format!("Foundation_{rest}")) {
+            return Some(swift);
+        }
+    }
+    if let Some(swift) = foundation_call(name) {
+        return Some(swift);
+    }
+    if name.starts_with("_extension_in_") {
+        if let Some(swift) = extension_call(name) {
+            return Some(swift);
+        }
+    }
+    if name.starts_with("_s")
+        && name.len() > 3
+        && name.as_bytes()[2].is_ascii_alphanumeric()
+    {
+        // A printed mangled standard-library or thunk symbol whose `_$s`
+        // prefix became `_s`: recover it and read the demangled text
+        // (value-witness helpers, then the member column).
+        if let Some(swift) = reconstructed_swift(name) {
+            return Some(swift);
+        }
+    }
+    if let Some(member) = stdlib_member(name) {
+        return Some(member);
+    }
+    if name.starts_with("swift_")
+        || name.starts_with("objc_")
+        || name.starts_with("__")
+        || name.starts_with("direct_field_offset_for_")
+    {
+        return None;
+    }
+    if name.starts_with("static_") || name.starts_with("lazy_") {
+        return None;
+    }
+    let _ = called;
+    if swift_names::is_swift_symbol(name)
+        && let Some(symbol) = swift_names::function(name)
+    {
+        return Some(swift_path(&symbol));
+    }
+    None
+}
+
+/// A `g_<hex>` synthetic global the emitter printed for an address: the
+/// data symbol the image has there (a Swift global, metadata accessor or
+/// type descriptor, one-time initialization storage), or the name table's
+/// name for the address, spelled as Swift. The evidence is the image's
+/// own symbol table; an address with no symbol stays as printed.
+fn resolve_global(name: &str, facts: &Facts<'_>, depth: u8) -> Option<String> {
+    let rest = name.strip_prefix("g_")?;
+    if rest.len() < 6 || rest.len() > 16 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let address = u64::from_str_radix(rest, 16).ok()?;
+    if let Some(global) = facts.callees.data_swift_global(address) {
+        return Some(swift_global_spelling(&global));
+    }
+    let symbol = facts
+        .callees
+        .constant_literals()
+        .and_then(|literals| literals.data_symbol(address))
+        .map(|(_, name)| name);
+    if let Some(raw) = symbol {
+        if let Some(spelled) = swift_storage_spelling(&raw, facts, depth) {
+            return Some(spelled);
+        }
+    }
+    if let Some(global_data) = facts.callees.data_swift_global(address) {
+        return Some(swift_global_spelling(&global_data));
+    }
+    if let Some(data) = facts.callees.data_name(address)
+        && data != name
+        && !data.starts_with("g_")
+        && let Some(spelled) = plain_spell(&data, false, facts, depth + 1)
+    {
+        return Some(spelled);
+    }
+    // A static-storage symbol whose slot the synthetic global sits just
+    // after (an outlined variable starts one word before the pointer the
+    // emitter referenced): the nearest Swift storage symbol within one
+    // pointer word names it.
+    if let Some(previous) = address.checked_sub(8)
+        && let Some(raw) = facts.callees.data_name(previous)
+        && (raw.contains("_WZ") || raw.contains("_Wz"))
+        && let Some(spelled) = swift_storage_spelling(&raw, facts, depth)
+    {
+        return Some(spelled);
+    }
+    None
+}
+
+fn swift_global_spelling(global: &swift_names::SwiftGlobal) -> String {
+    let member = global
+        .member
+        .rsplit('.')
+        .next()
+        .unwrap_or(global.member.as_str());
+    let ty = short_type_path(&global.display_type);
+    if ty.is_empty() || ty == "Swift" {
+        member.to_owned()
+    } else if global.display_type.contains('.') {
+        format!("{ty}.{member}")
+    } else {
+        member.to_owned()
+    }
+}
+
+/// The Swift spelling of a data symbol's raw name: a Swift global or
+/// storage variable, a metadata accessor or descriptor, or a Swift
+/// mangled record the naming tables read.
+fn swift_storage_spelling(raw: &str, facts: &Facts<'_>, depth: u8) -> Option<String> {
+    let _ = facts;
+    // The data table prints Swift mangled names through the identifier
+    // rules (`_s8LaunchOS...`, `$s...`); recover the `_$s` spelling.
+    let recovered;
+    let raw = if raw.starts_with("_s")
+        && raw.len() > 3
+        && raw.as_bytes()[2].is_ascii_alphanumeric()
+    {
+        recovered = format!("_${}", &raw[1..]);
+        recovered.as_str()
+    } else {
+        raw
+    };
+    if !swift_names::is_swift_symbol(raw) && !raw.starts_with("_$s") && !raw.starts_with("$s") {
+        return None;
+    }
+    if let Some(global) = swift_names::global(raw) {
+        return Some(swift_global_spelling(&global));
+    }
+    if let Some(meta) = swift_names::metadata_accessor(raw) {
+        return Some(format!("{}.self", short_type_path(&meta.type_path)));
+    }
+    if let Some(symbol) = swift_names::symbol(raw) {
+        match symbol.kind {
+            SwiftNameKind::Global => {
+                let member = symbol.path.rsplit('.').next().unwrap_or(&symbol.path);
+                return Some(member.to_owned());
+            }
+            SwiftNameKind::TypeMetadataAccessor
+            | SwiftNameKind::TypeDescriptor
+            | SwiftNameKind::Metadata => {
+                let path = symbol.path.trim_end_matches(".typeMetadata");
+                let path = path.trim_end_matches(".typeDescriptor");
+                if !path.is_empty() {
+                    return Some(format!("{}.self", short_type_path(path)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(storage) = swift_static_storage(raw) {
+        return Some(storage);
+    }
+    let crate::demangle_swift::Demangled::Full(text) = crate::demangle_swift::demangle(raw) else {
+        return None;
+    };
+    for phrase in [
+        "type metadata for ",
+        "full type metadata for ",
+        "nominal type descriptor for ",
+        "metaclass for ",
+        "type metadata accessor for ",
+    ] {
+        if let Some(ty) = text.strip_prefix(phrase) {
+            let ty = ty.split(" (").next().unwrap_or(ty).trim();
+            let ty = ty.strip_prefix("Swift.").unwrap_or(ty);
+            let short = ty.rsplit('.').next().unwrap_or(ty);
+            if !short.is_empty() && short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Some(format!("{short}.self"));
+            }
+        }
+    }
+    let _ = depth;
+    None
+}
+
+/// One-time initialization storage (`_$s8Module10OwnerC6shared_WZTv_`,
+/// `..._Wz`): the module and type path columns and the stored member:
+/// `Owner.shared`.
+fn swift_static_storage(raw: &str) -> Option<String> {
+    let body = raw.trim_start_matches('_').strip_prefix('$')?;
+    let body = body.strip_prefix('s').or_else(|| body.strip_prefix('S'))?;
+    let bytes = body.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            break;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let length = body[start..index].parse::<usize>().ok()?;
+        if length == 0 || length > 80 || index + length > bytes.len() {
+            return None;
+        }
+        let word = &body[index..index + length];
+        if !word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        parts.push(word);
+        index += length;
+        // Single-letter nominal type markers (`C` class, `V` struct, `O`
+        // enum, `P` protocol) precede the next length-prefixed name.
+        while index < bytes.len()
+            && bytes[index].is_ascii_uppercase()
+            && bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
+        {
+            index += 1;
+        }
+        if bytes.get(index) == Some(&b'_') {
+            break;
+        }
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let member = parts.last()?;
+    let owner_parts = &parts[1..parts.len() - 1];
+    if owner_parts.is_empty() {
+        return Some((*member).to_owned());
+    }
+    Some(format!("{}.{member}", owner_parts.join(".")))
+}
+
+fn swift_path(symbol: &SwiftSymbol) -> String {
+    if symbol.context.is_empty() {
+        symbol.name.clone()
+    } else {
+        format!("{}.{}", symbol.context.join("."), symbol.name)
+    }
+}
+
+/// The Columns of a readable Foundation call
+/// (`Foundation_Data_write_to_Foundation_URL_options___C_..._throws`):
+/// `Data.write`, with `__allocating_init`/`allocating_init` spelled
+/// `init`. Other names stay `None`.
+fn foundation_call(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("Foundation_")?;
+    let columns: Vec<&str> = rest
+        .split('_')
+        .filter(|column| !column.is_empty())
+        .collect();
+    if columns.len() < 2 {
+        return None;
+    }
+    let receiver = columns[0];
+    let method = columns[1];
+    if !receiver.starts_with(|c: char| c.is_ascii_uppercase())
+        || !receiver.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let method = if method == "allocating" || method == "init" {
+        "init"
+    } else if method.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        method
+    } else {
+        return None;
+    };
+    Some(format!("{receiver}.{method}"))
+}
+
+/// A retroactive extension method printed as
+/// `_extension_in_Foundation_Swift_String__bridgeToObjectiveC___C_NSString`:
+/// the receiver type and the member:
+/// `String.bridgeToObjectiveC`.
+fn extension_call(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("_extension_in_")?;
+    let (left, right) = rest.split_once("__")?;
+    let receiver = left.rsplit('_').next()?;
+    let member = right.split("___").next()?;
+    if receiver.is_empty()
+        || member.is_empty()
+        || !receiver.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !member.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !member.starts_with(|c: char| c.is_ascii_lowercase())
+    {
+        return None;
+    }
+    Some(format!("{receiver}.{member}"))
+}
+
+/// A printed mangled symbol (`_s10Foundation4DataV15_RepresentationOWOe`)
+/// recovered to `_$s...` and read through the Swift demangler. Value
+/// witness operations (`outlined init with copy of X`, `outlined destroy
+/// of X`, `outlined consume of X`) are spelled `X_copy`, `X_destroy`,
+/// `X_consume`; anything else leaves the printed name.
+fn reconstructed_swift(name: &str) -> Option<String> {
+    if let Some(outlined) = outlined_member(name) {
+        return Some(outlined);
+    }
+    let raw = format!("_${}", &name[1..]);
+    if let Some(symbol) = swift_names::function(&raw) {
+        return Some(swift_path(&symbol));
+    }
+    let crate::demangle_swift::Demangled::Full(text) = crate::demangle_swift::demangle(&raw) else {
+        return None;
+    };
+    let (operation, rest) = if let Some(rest) = text.strip_prefix("outlined init with copy of ") {
+        ("copy", rest)
+    } else if let Some(rest) = text.strip_prefix("outlined destroy of ") {
+        ("destroy", rest)
+    } else if let Some(rest) = text.strip_prefix("outlined consume of ") {
+        ("consume", rest)
+    } else {
+        return None;
+    };
+    let type_name = rest.trim();
+    let type_name = type_name
+        .strip_prefix("Swift.")
+        .or_else(|| type_name.strip_prefix("Foundation."))
+        .unwrap_or(type_name);
+    let short = type_name.rsplit(['.', '<']).next()?.trim_end_matches('>');
+    let short = short.trim_start_matches('_');
+    if short.is_empty() || !short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some(format!("{short}_{operation}"))
+}
+
+/// A printed mangled outlined value-witness helper
+/// (`_s8LaunchOS0A6LayoutVWOc` = outlined init with copy of
+/// `LaunchOS.LaunchLayout`, `...VWOh` destroy, `...WOe` consume): the
+/// type name before the operation plus `_copy` / `_destroy` / `_consume`,
+/// read from the mangled length-prefixed type column. The crate demangler
+/// does not decode the outlined (`WO`) witness kind, so this reads the
+/// last type column directly.
+fn outlined_member(name: &str) -> Option<String> {
+    let (suffix, operation) = [
+        ("WOc", "copy"),
+        ("WOh", "destroy"),
+        ("WOe", "consume"),
+        ("WOi", "initialize"),
+        ("WOx", "destroy"),
+    ]
+    .iter()
+    .find(|(suffix, _)| name.ends_with(suffix))?;
+    let prefix = &name[..name.len() - suffix.len()];
+    let bytes = prefix.as_bytes();
+    // One or two trailing marker letters (`V` structure, `O` enum) follow
+    // the type column; try each trim and look for a digit run whose value
+    // is the length of the word after it ending at the trim point.
+    let mut end = bytes.len();
+    for _ in 0..3 {
+        if end == 0 {
+            return None;
+        }
+        let mut start = 0usize;
+        while start < end {
+            if !bytes[start].is_ascii_digit() {
+                start += 1;
+                continue;
+            }
+            let digits_start = start;
+            let mut digits_end = start;
+            while digits_end < end && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            if let Ok(length) = prefix[digits_start..digits_end].parse::<usize>()
+                && (2..=40).contains(&length)
+                && digits_end + length == end
+            {
+                let word = &prefix[digits_end..end];
+                if word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                {
+                    let word = word.trim_start_matches('_');
+                    if !word.is_empty() {
+                        return Some(format!("{word}_{operation}"));
+                    }
+                }
+            }
+            start = digits_end;
+        }
+        // Strip one trailing marker letter and try again.
+        if bytes[end - 1].is_ascii_uppercase() {
+            end -= 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// A readable Swift callable identifier printed by the name layer:
+/// `Owner_member`, `Owner_member_closureN` or `Owner_member_forwarder`.
+/// Only when the first column is the function's own class (the only
+/// owner column the function's own symbol proves) is it spelled as a
+/// Swift path: `Owner.member`; the function's own class is `Self.member`
+/// in the Swift source. Other columns stay as printed.
+fn readable_call(name: &str, facts: &Facts<'_>) -> Option<String> {
+    let (owner_run, member) = name.split_once('_')?;
+    if owner_run.is_empty() || member.is_empty() || member.len() > 120 {
+        return None;
+    }
+    if !owner_run.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    if !owner_run.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !member.starts_with(|c: char| c.is_ascii_lowercase())
+        || !member.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    // The function's own class: `Self.member`; another class's readable
+    // identifier: `Owner.member` (the name layer's own columns).
+    if facts.entry.symbol.context.last().map(String::as_str) == Some(owner_run) {
+        Some(format!("Self.{member}"))
+    } else {
+        Some(format!("{owner_run}.{member}"))
+    }
+}
+
+/// The readable member of a standard-library or Foundation call printed
+/// from a generic mangled symbol.
+fn stdlib_member(name: &str) -> Option<String> {
+    let member = if let Some(rest) = name.strip_prefix("static_Swift_") {
+        let (_, rest) = rest.split_once("__")?;
+        rest.split("___").next()?
+    } else if let Some(rest) = name.strip_prefix("Swift__") {
+        rest.split("__").next()?
+    } else if let Some(rest) = name.strip_prefix("Swift_") {
+        rest.split('_').nth(1)?
+    } else if let Some(rest) = name.strip_prefix("_sSlsE") {
+        stdlib_after_columns(rest)?
+    } else if let Some(rest) = name.strip_prefix("_sSa") {
+        stdlib_after_columns(rest)?
+    } else if let Some(rest) = name.strip_prefix("_ss") {
+        stdlib_after_columns(rest)?
+    } else if let Some(rest) = name.strip_prefix("_sS") {
+        stdlib_after_columns(rest)?
+    } else {
+        return None;
+    };
+    let member = member.trim_matches('_');
+    if member.is_empty()
+        || member.len() > 40
+        || member.starts_with(|c: char| c.is_ascii_digit())
+        || !member.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some(member.to_owned())
+}
+
+/// After a generic mangling's type columns, the member column: the first
+/// length-prefixed word of at least three characters that starts
+/// lowercase or with `_` and a lowercase letter
+/// (`8setValue`, `4find`, `15replaceSubrange`, `21_copySequenceContents`);
+/// a type column (`_NativeDictionary`, `__RawDictionaryStorage`,
+/// `_ArrayBufferProtocol`) is skipped. When there is no member column
+/// (a value-witness or enum-case mangling), the first type word of at
+/// least three uppercase letters (`Iterator`, `Variant`) stands in.
+fn stdlib_after_columns(rest: &str) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    let mut fallback: Option<&str> = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let digits = &rest[start..index];
+        let Ok(length) = digits.parse::<usize>() else {
+            continue;
+        };
+        if !(3..=40).contains(&length) || index + length > bytes.len() {
+            continue;
+        }
+        let word = &rest[index..index + length];
+        if !word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !word.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            index += 1;
+            continue;
+        }
+        index += length;
+        let trimmed = word.trim_start_matches('_');
+        let first = trimmed.bytes().next();
+        if word.starts_with(|c: char| c.is_ascii_lowercase())
+            || word.starts_with('_') && first.is_some_and(|b| b.is_ascii_lowercase())
+        {
+            return Some(trimmed);
+        }
+        let uppercase_word = word.starts_with(|c: char| c.is_ascii_uppercase())
+            || word.starts_with('_') && first.is_some_and(|b| b.is_ascii_uppercase());
+        if uppercase_word
+            && fallback.is_none()
+            && word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+            && word.len() >= 5
+        {
+            fallback = Some(trimmed);
+        }
+    }
+    fallback
+}
+
+// ---------------------------------------------------------------------------
+// Objective-C messages
+// ---------------------------------------------------------------------------
+
+/// `objc_msgSend(recv, "sel", a, b)` and selector stubs
+/// `objc_msgSend_sel_(recv, a)` with a receiver class the analysis knows
+/// and an SDK declaration become Swift member calls. Anything else stays
+/// as printed.
+fn rewrite_messages(text: &str, facts: &Facts<'_>) -> String {
+    if !text.contains("objc_msgSend") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(offset) = text[cursor..].find("objc_msgSend") {
+        let start = cursor + offset;
+        out.push_str(&text[cursor..start]);
+        let bytes = text.as_bytes();
+        let mut end_name = start + "objc_msgSend".len();
+        while end_name < bytes.len()
+            && (bytes[end_name].is_ascii_alphanumeric() || bytes[end_name] == b'_')
+        {
+            end_name += 1;
+        }
+        let name = &text[start..end_name];
+        let Some(open) = text[end_name..].find('(').map(|at| end_name + at) else {
+            out.push_str(name);
+            cursor = end_name;
+            continue;
+        };
+        let Some(len) = matching_close(&text[open + 1..]) else {
+            out.push_str(name);
+            cursor = end_name;
+            continue;
+        };
+        let close = open + 1 + len;
+        let args_text = &text[open + 1..close - 1];
+        if let Some(rendered) = render_send(name, args_text, facts) {
+            out.push_str(&rendered);
+        } else {
+            out.push_str(&text[start..close]);
+        }
+        cursor = close;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> {
+    let args = split_args(args_text);
+    let (candidates, receiver_index, first_arg) = if let Some(stub) = name.strip_prefix("objc_msgSend_") {
+        if matches!(name, "objc_msgSend_stret" | "objc_msgSend_fpret" | "objc_msgSend_fp2ret") {
+            return None;
+        }
+        (stub_selectors(stub, facts), 0usize, 1usize)
+    } else {
+        let selector_index = match name {
+            "objc_msgSend" | "objc_msgSend_fpret" | "objc_msgSend_fp2ret" => 1usize,
+            "objc_msgSend_stret" => 2usize,
+            _ => return None,
+        };
+        let selector = string_literal(args.get(selector_index)?)?;
+        (vec![selector], 0usize, selector_index + 1)
+    };
+    let printed_receiver = args.get(receiver_index)?.trim();
+    if printed_receiver.is_empty() {
+        return None;
+    }
+    // A receiver that is the imported global pointer itself (printed as
+    // `(&NSApp).pointee` or `*(uint64_t*)&NSApp`) is spelled by the
+    // global's name in the Swift call.
+    let receiver = if let Some((global, _class)) = receiver_global(printed_receiver) {
+        global
+    } else {
+        printed_receiver.to_owned()
+    };
+    let call_args: Vec<&String> = args.iter().skip(first_arg).collect();
+    for selector in &candidates {
+        let class = facts
+            .send_class(selector)
+            .map(str::to_owned)
+            .or_else(|| facts.import_vars.get(receiver.as_str()).cloned())
+            .or_else(|| facts.import_vars.get(printed_receiver).cloned())
+            .or_else(|| receiver_global_class(printed_receiver));
+        let Some(class) = class else {
+            continue;
+        };
+        let Some(form) = swift_expr::objc_selector_swift(&class, selector) else {
+            continue;
+        };
+        let rendered = match form {
+            SwiftSelectorForm::Getter { property, .. } => {
+                if call_args.is_empty() {
+                    Some(format!("{receiver}.{property}"))
+                } else {
+                    None
+                }
+            }
+            SwiftSelectorForm::Setter { property, .. } => {
+                if call_args.len() == 1 {
+                    Some(format!("{receiver}.{property} = {}", call_args[0]))
+                } else {
+                    None
+                }
+            }
+            SwiftSelectorForm::Method { name, labels, .. } => {
+                let arity = selector.matches(':').count();
+                // `setVerb:` methods (not properties) take their argument
+                // unlabeled in Swift (`setActivationPolicy(_:)`); the
+                // mechanical bridging labels would repeat the verb's noun.
+                let mut labels = labels;
+                if arity == 1
+                    && let Some(noun) = name.strip_prefix("set")
+                    && !noun.is_empty()
+                {
+                    let noun_label = lower_first_letter(noun);
+                    if labels.first().map(String::as_str) == Some(noun_label.as_str()) {
+                        labels = vec!["_".to_owned()];
+                    }
+                }
+                let mut call = format!("{receiver}.{name}(");
+                for index in 0..arity {
+                    if index > 0 {
+                        call.push_str(", ");
+                    }
+                    let label = labels.get(index).map(String::as_str).unwrap_or("_");
+                    if label != "_" && !label.is_empty() {
+                        call.push_str(label);
+                        call.push_str(": ");
+                    }
+                    match call_args.get(index) {
+                        Some(arg) => call.push_str(arg),
+                        // The emitter recovered fewer arguments than the
+                        // selector's colons: the call is shown with the
+                        // missing argument marked, not dropped.
+                        None => call.push_str("/* arguments not recovered */"),
+                    }
+                }
+                call.push(')');
+                Some(call)
+            }
+        };
+        if rendered.is_some() {
+            return rendered;
+        }
+    }
+    None
+}
+
+fn lower_first_letter(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_lowercase().to_string();
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+/// The imported global object pointer a receiver expression names
+/// (`(&NSApp).pointee`, `*(uint64_t*)&NSApp`, `NSApp`, `(&kFoo)`): its
+/// printed name and the Objective-C class the declaration table gives it.
+fn receiver_global(receiver: &str) -> Option<(String, String)> {
+    let receiver = receiver.trim();
+    if let Some(class) = global_object_class(receiver) {
+        return Some((receiver.to_owned(), class));
+    }
+    let at = receiver.find('&')?;
+    let after = &receiver[at + 1..];
+    let end = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(after.len());
+    let name = &after[..end];
+    if name.is_empty() {
+        return None;
+    }
+    let class = global_object_class(name)?;
+    Some((name.to_owned(), class))
+}
+
+fn receiver_global_class(receiver: &str) -> Option<String> {
+    receiver_global(receiver).map(|(_, class)| class)
+}
+
+/// Candidate selector strings of a selector stub printed as an/// Candidate selector strings of a selector stub printed as an
+/// identifier: `objc_msgSend_setActivationPolicy` and its trailing
+/// underscore form, the colon forms, and the selectors the receiver
+/// analysis recovered for this function whose identifier is the stub
+/// name.
+fn stub_selectors(stub: &str, facts: &Facts<'_>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |value: String| {
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    if let Some(selector) = stub_selector(stub) {
+        push(selector);
+    }
+    let base = stub.trim_end_matches('_');
+    let base_no_digits = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    push(format!("{base_no_digits}:"));
+    if base_no_digits.contains('_') {
+        let restored: String = base_no_digits
+            .chars()
+            .map(|c| if c == '_' { ':' } else { c })
+            .collect();
+        push(format!("{restored}:"));
+    }
+    for selector in facts.sends.keys() {
+        let identifier: String = selector
+            .chars()
+            .map(|c| if c == ':' { '_' } else { c })
+            .collect();
+        let identifier = identifier.trim_matches('_');
+        if identifier == base_no_digits {
+            push(selector.clone());
+        }
+    }
+    out
+}
+
+fn stub_selector(stub: &str) -> Option<String> {
+    let trimmed = stub.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(base) = trimmed.strip_suffix('_') {
+        if base.is_empty() {
+            return None;
+        }
+        if base.contains('_') {
+            let restored: String = base.chars().map(|c| if c == '_' { ':' } else { c }).collect();
+            return Some(format!("{restored}:"));
+        }
+        return Some(format!("{base}:"));
+    }
+    Some(trimmed.to_owned())
+}
+
+fn split_args(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(text[start..index].trim().to_owned());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if !text[start..].trim().is_empty() {
+        out.push(text[start..].trim().to_owned());
+    }
+    out
+}
+
+fn string_literal(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Compiler helper names and hidden strings
+// ---------------------------------------------------------------------------
+
+/// Second-result placeholders and flag predicates the emitter named: kept
+/// with readable Swift identifiers, never dropped (the overflow test is
+/// real).
+fn rewrite_compiler_helpers(text: &str) -> String {
+    let mut out = text.to_owned();
+    out = out
+        .replace("__result_rdx()", "result_rdx")
+        .replace("__result_rax()", "result_rax")
+        .replace("__result_x0()", "result_x0")
+        .replace("__result_x1()", "result_x1")
+        .replace("__result_r0()", "result_r0")
+        .replace("__result_xmm0()", "result_xmm0")
+        .replace("__result_xmm1()", "result_xmm1");
+    out = out.replace(
+        "__opaque(\"instruction semantics are not implemented\")",
+        "opaque(\"instruction semantics are not implemented\")",
+    );
+    // Implicit runtime calls whose result is used keep a readable Swift
+    // spelling instead of the runtime symbol: uniqueness checks are
+    // `isKnownUniquelyReferenced`, allocations are `Swift.allocObject`.
+    out = out
+        .replace(
+            "swift_isUniquelyReferenced_nonNull_native(",
+            "isKnownUniquelyReferenced(",
+        )
+        .replace("swift_isUniquelyReferenced(", "isKnownUniquelyReferenced(")
+        .replace(
+            "swift_isUniquelyReferencedOrPinned_nonNull_native(",
+            "isKnownUniquelyReferenced(",
+        )
+        .replace("swift_allocObject(", "Swift.allocObject(")
+        .replace("swift_initStaticObject(", "Swift.initStaticObject(")
+        // Remaining implicit runtime calls nested in expressions (their
+        // result is a temporary or void): readable `Swift.` spellings,
+        // never the lowering symbol.
+        .replace("swift_bridgeObjectRelease(", "Swift.bridgeObjectRelease(")
+        .replace("swift_bridgeObjectRetain(", "Swift.bridgeObjectRetain(")
+        .replace("swift_release_n(", "Swift.release_n(")
+        .replace("swift_release(", "Swift.release(")
+        .replace("swift_retain_n(", "Swift.retain_n(")
+        .replace("swift_retain(", "Swift.retain(")
+        .replace("swift_unknownObjectRelease(", "Swift.unknownObjectRelease(")
+        .replace("swift_unknownObjectRetain(", "Swift.unknownObjectRetain(")
+        .replace("swift_beginAccess(", "Swift.beginAccess(")
+        .replace("swift_endAccess(", "Swift.endAccess(")
+        .replace("swift_once(", "Swift.once(")
+        // Boxed-existential helpers the runtime table classifies implicit:
+        // a value-producing one (`__swift_project_boxed_opaque_existential_0`)
+        // keeps a readable call; the destroy form is dropped as a statement.
+        .replace(
+            "__swift_project_boxed_opaque_existential_0(",
+            "Swift.projectBoxedExistential(",
+        )
+        .replace(
+            "__swift_project_boxed_opaque_existential_1(",
+            "Swift.projectBoxedExistential(",
+        )
+        .replace(
+            "__swift_destroy_boxed_opaque_existential_0(",
+            "Swift.destroyBoxedExistential(",
+        )
+        .replace(
+            "__swift_destroy_boxed_opaque_existential_1(",
+            "Swift.destroyBoxedExistential(",
+        );
+    for (head, tail) in [
+        ("__x86_cond_o(__flags_x86_add_add64(", "overflow_add64("),
+        ("__x86_cond_vs(__flags_x86_add_add64(", "overflow_add64("),
+        ("__a64_cond_vs(__flags_aarch64_add_add64(", "overflow_add64("),
+        ("__a64_cond_vs(__flags_aarch64_adds_add64(", "overflow_add64("),
+    ] {
+        out = unwrap_nested_call(&out, head, tail);
+    }
+    out = out
+        .replace("__flags_", "flags_")
+        .replace("__x86_cond_", "cond_")
+        .replace("__a64_cond_", "cond_a64_");
+    rename_runtime_calls(&out)
+}
+
+/// Any remaining callee the runtime table classifies (`runtime_evidence`:
+/// implicit retain/release/boxed-existential/metadata helpers, trap
+/// helpers, ...) is spelled `Swift.<derived symbol>` instead of the
+/// lowering symbol. The table's canonical symbol is stripped of its
+/// leading underscores and `swift_`/`objc_` prefix
+/// (`swift_deallocObject` → `Swift.deallocObject`). A member position, a
+/// call already spelled `Swift.`, and a name with no runtime entry are
+/// left untouched.
+fn rename_runtime_calls(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
+            {
+                index += 1;
+            }
+            let name = &text[start..index];
+            let mut look = index;
+            while look < bytes.len() && bytes[look] == b' ' {
+                look += 1;
+            }
+            let member = out.ends_with('.') || out.ends_with("->");
+            if !member
+                && bytes.get(look) == Some(&b'(')
+                && !out.trim_end().ends_with("Swift.")
+                && let Some(evidence) = super::swift_runtime::runtime_evidence(name)
+            {
+                let symbol = evidence.symbol.trim_start_matches('_');
+                let base = symbol
+                    .strip_prefix("swift_")
+                    .or_else(|| symbol.strip_prefix("objc_"))
+                    .unwrap_or(symbol);
+                if !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    out.push_str("Swift.");
+                    out.push_str(base);
+                    continue;
+                }
+            }
+            out.push_str(name);
+            continue;
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// Replace a nested flag call `head<args>)` (the head ending in `(` and
+/// the call closing one parenthesis beyond the inner call) with
+/// `tail<args>)`.
+fn unwrap_nested_call(text: &str, head: &str, tail: &str) -> String {
+    let mut out = text.to_owned();
+    let mut cursor = 0usize;
+    while let Some(offset) = out[cursor..].find(head) {
+        let start = cursor + offset;
+        let inner = start + head.len();
+        let Some(len) = matching_close(&out[inner..]) else {
+            break;
+        };
+        let inner_close = inner + len;
+        let skipped = out.as_bytes()[inner_close..]
+            .iter()
+            .take_while(|b| **b == b' ')
+            .count();
+        if out.as_bytes().get(inner_close + skipped) != Some(&b')') {
+            cursor = inner_close;
+            continue;
+        }
+        let args = out[inner..inner_close - 1].to_owned();
+        let end = inner_close + skipped + 1;
+        out.replace_range(start..end, &format!("{tail}{args})"));
+        cursor = start + tail.len();
+    }
+    out
+}
+
+/// Hidden Swift small-string immediates: two adjacent 64-bit constants
+/// `0x<low>, 0x<high>` whose little-endian bytes are the 16-byte small
+/// string storage. The top byte of the high word carries the flags in its
+/// high nibble (`0xe`) and the length in its low nibble; the low bytes are
+/// the string. Decoded only when that length is at most 15 and the bytes
+/// are printable text of at least four characters.
+fn decode_small_strings(text: &str) -> String {
+    if !text.contains("0x") || text.len() > MAX_LINE {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'0'
+            && bytes.get(index + 1) == Some(&b'x')
+            && !(index > 0 && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
+        {
+            let first_start = index;
+            let Some((low, first_end)) = parse_hex_u64(text, first_start) else {
+                out.push_str("0x");
+                index += 2;
+                continue;
+            };
+            // A second constant right after: `, 0x<16 hex>`.
+            let mut next = first_end;
+            while next < bytes.len() && bytes[next] == b' ' {
+                next += 1;
+            }
+            if bytes.get(next) == Some(&b',') {
+                let mut second = next + 1;
+                while second < bytes.len() && bytes[second] == b' ' {
+                    second += 1;
+                }
+                if second < bytes.len()
+                    && bytes[second] == b'0'
+                    && bytes.get(second + 1) == Some(&b'x')
+                    && let Some((high, second_end)) = parse_hex_u64(text, second)
+                    && let Some(decoded) = small_string_pair(low, high)
+                {
+                    out.push('"');
+                    out.push_str(&decoded.replace('\\', "\\\\").replace('"', "\\\""));
+                    out.push('"');
+                    index = second_end;
+                    continue;
+                }
+            }
+            out.push_str(&text[first_start..first_end]);
+            index = first_end;
+            continue;
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// A 64-bit hex literal (`0x` then 12 to 16 hex digits) at `start`, and
+/// the index just past it.
+fn parse_hex_u64(text: &str, start: usize) -> Option<(u64, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'0') || bytes.get(start + 1) != Some(&b'x') {
+        return None;
+    }
+    let mut end = start + 2;
+    while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+        end += 1;
+    }
+    let digits = &text[start + 2..end];
+    if !(12..=16).contains(&digits.len()) {
+        return None;
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    let value = u64::from_str_radix(digits, 16).ok()?;
+    Some((value, end))
+}
+
+/// The string of a two-word Swift small-string constant, when the high
+/// word's top byte marks one (`0xe_` flags, length in the low nibble) and
+/// the bytes are printable alphabetic text of four to fifteen characters.
+fn small_string_pair(low: u64, high: u64) -> Option<String> {
+    let flags = high.to_le_bytes()[7];
+    if flags >> 4 != 0xe {
+        return None;
+    }
+    let length = usize::from(flags & 0x0f);
+    if !(4..=15).contains(&length) {
+        return None;
+    }
+    let mut bytes = low.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&high.to_le_bytes());
+    let content = &bytes[..length];
+    if !content.iter().all(|&b| b.is_ascii_graphic() || b == b' ') {
+        return None;
+    }
+    if !content.iter().any(|&b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    String::from_utf8(content.to_vec()).ok()
+}
+
+/// Collapse repeated spaces an edit can leave.
+fn collapse_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut previous_space = false;
+    for ch in text.chars() {
+        let space = ch == ' ';
+        if space && previous_space {
+            continue;
+        }
+        out.push(ch);
+        previous_space = space;
+    }
+    out.trim_end().to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Rebuilding the line with its tokens
+// ---------------------------------------------------------------------------
+
+/// Build the `SourceLine` of a rewritten line: lexical tokens of the
+/// Swift text, each citing the whole C line's origins (a token that keeps
+/// a C token's spelling keeps its `EntityRef` and assumption id).
+fn build_line(line: &SourceLine, new_text: &str, origins: &mut OriginTable) -> SourceLine {
+    let set = fold(origins, &line_origins(line));
+    let tokens = map_tokens(line, new_text, set);
+    SourceLine {
+        text: new_text.to_owned(),
+        source: line.source.clone(),
+        call_sites: line.call_sites.clone(),
+        stack_accesses: Vec::new(),
+        tokens,
+    }
+}
+
+fn map_tokens(line: &SourceLine, new_text: &str, line_origin: OriginId) -> Vec<Token> {
+    // The C tokens by their printed text, in line order.
+    let c_text = line.text.as_str();
+    let mut by_name: BTreeMap<&str, Vec<&Token>> = BTreeMap::new();
+    for token in &line.tokens {
+        if token.len == 0 {
+            continue;
+        }
+        let start = token.start as usize;
+        let end = start + usize::from(token.len);
+        if let Some(text) = c_text.get(start..end) {
+            by_name.entry(text).or_default().push(token);
+        }
+    }
+    let mut out: Vec<Token> = Vec::new();
+    let bytes = new_text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let class = if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
+            {
+                index += 1;
+            }
+            LexClass::Word
+        } else if b.is_ascii_digit() {
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'.')
+            {
+                index += 1;
+            }
+            LexClass::Number
+        } else if b == b'"' || b == b'\'' {
+            let quote = b;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[index] == quote {
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            LexClass::String
+        } else {
+            index += 1;
+            LexClass::Punct
+        };
+        let text = &new_text[start..index];
+        let mut origin = line_origin;
+        let mut entity = None;
+        let mut assumption = None;
+        let mut basis = Basis::Derived;
+        let mut kind = class.kind();
+        if let Some(candidates) = by_name.get_mut(text)
+            && !candidates.is_empty()
+        {
+            let token = candidates.remove(0);
+            origin = if token.origin != 0 { token.origin } else { line_origin };
+            entity = token.entity;
+            assumption = token.assumption;
+            basis = token.basis;
+            if class == LexClass::Word {
+                kind = classify(text, token.kind);
+            }
+        } else {
+            kind = classify(text, kind);
+        }
+        out.push(Token {
+            start: start as u32,
+            len: text.len().min(usize::from(u16::MAX)) as u16,
+            kind,
+            origin,
+            basis,
+            origin_truncated: false,
+            entity,
+            assumption,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexClass {
+    Word,
+    Number,
+    String,
+    Punct,
+}
+
+impl LexClass {
+    fn kind(self) -> TokenKind {
+        match self {
+            LexClass::Word => TokenKind::Unknown,
+            LexClass::Number => TokenKind::Literal,
+            LexClass::String => TokenKind::String,
+            LexClass::Punct => TokenKind::Punct,
+        }
+    }
+}
+
+fn classify(text: &str, fallback: TokenKind) -> TokenKind {
+    match text {
+        "func" | "let" | "var" | "if" | "else" | "while" | "return" | "for" | "in" | "guard"
+        | "switch" | "case" | "default" | "break" | "continue" | "self" | "Self" | "nil"
+        | "true" | "false" | "fatalError" | "repeat" | "import" | "struct" | "class" => {
+            TokenKind::Keyword
+        }
+        _ => fallback,
+    }
+}
+
+#[cfg(test)]
+#[path = "swift_source_tests.rs"]
+mod tests;

@@ -4452,7 +4452,7 @@ impl Printer<'_> {
     /// printed list holds a recovered selector literal only when the stub
     /// met an argument list the text knows (and then the stub hides
     /// nothing else); a stub with hidden arguments keeps its note.
-    fn send_signature(&mut self, call: &RecoveredCall) -> Option<super::objc_api::Method> {
+    fn send_signature(&mut self, call: &RecoveredCall) -> Option<&'static super::objc_api::Method> {
         if !self.quiet_send_arguments || !self.valid_c {
             return None;
         }

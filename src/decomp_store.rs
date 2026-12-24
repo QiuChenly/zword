@@ -3656,6 +3656,12 @@ mod callee_log {
         /// `CalleeSource::slot_entry` answers (the Objective-C source
         /// layer), by slot: the demangled spelling and the inferred flag.
         slot_entries: BTreeMap<u64, String>,
+        /// `CalleeSource::swift_raw_name` answers (the Objective-C source
+        /// layer), by the kind and key of the table name (`TableName::parts`):
+        /// the entry's raw symbol table spelling. Written after the
+        /// slot-entry answers, which are then written even when empty, only
+        /// when there is one.
+        swift_raw_names: BTreeMap<(u8, u64), String>,
     }
 
     /// `Extension::void_returns`: the callee was asked by its address.
@@ -3710,6 +3716,7 @@ mod callee_log {
                 && self.data_address_names.is_empty()
                 && self.swift_records.is_empty()
                 && self.slot_entries.is_empty()
+                && self.swift_raw_names.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3738,7 +3745,8 @@ mod callee_log {
                 || !self.data_swift_fields.is_empty()
                 || !self.data_address_names.is_empty()
                 || !self.swift_records.is_empty()
-                || !self.slot_entries.is_empty();
+                || !self.slot_entries.is_empty()
+                || !self.swift_raw_names.is_empty();
             let swift = !self.data_swift_types.is_empty()
                 || !self.swift_metadata.is_empty()
                 || !self.data_swift_globals.is_empty()
@@ -3982,7 +3990,8 @@ mod callee_log {
                     }
                 }
             }
-            let slot_later = !self.slot_entries.is_empty();
+            let raw_later = !self.swift_raw_names.is_empty();
+            let slot_later = !self.slot_entries.is_empty() || raw_later;
             let records_later = !self.swift_records.is_empty() || slot_later;
             let addresses_later = !self.data_address_names.is_empty() || records_later;
             let fields_later = !self.data_swift_fields.is_empty() || addresses_later;
@@ -4013,6 +4022,14 @@ mod callee_log {
             }
             if slot_later {
                 push_names(out, &self.slot_entries, 0);
+            }
+            if raw_later {
+                push_varint(out, self.swift_raw_names.len() as u64);
+                for (&(kind, key), raw) in &self.swift_raw_names {
+                    out.push(kind);
+                    push_varint(out, zigzag(key.wrapping_sub(entry) as i64));
+                    push_str(out, raw);
+                }
             }
         }
 
@@ -4649,6 +4666,30 @@ mod callee_log {
                 }
                 entries
             };
+            let mut swift_raw_names: BTreeMap<(u8, u64), String> = BTreeMap::new();
+            if !input.0.is_empty() {
+                let count = input.count()?;
+                ensure!(
+                    count != 0,
+                    "callee answers have an empty Swift raw-name section"
+                );
+                for _ in 0..count {
+                    let kind = input.byte()?;
+                    ensure!(kind < 4, "callee answer names an unknown table");
+                    let key = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let raw = input.string()?;
+                    ensure!(
+                        !raw.is_empty(),
+                        "callee answers spell a Swift raw name as the empty text"
+                    );
+                    let last = swift_raw_names.last_key_value();
+                    ensure!(
+                        last.is_none_or(|(&name, _)| name < (kind, key)),
+                        "callee Swift raw names are not in table-name order"
+                    );
+                    swift_raw_names.insert((kind, key), raw);
+                }
+            }
             let extension = Self {
                 defined_names,
                 name_evidence,
@@ -4696,6 +4737,7 @@ mod callee_log {
                 data_address_names,
                 swift_records,
                 slot_entries,
+                swift_raw_names,
             };
             ensure!(
                 !extension.is_empty(),
@@ -5162,6 +5204,7 @@ mod callee_log {
                     && log.extension.data_address_names.is_empty()
                     && log.extension.swift_records.is_empty()
                     && log.extension.slot_entries.is_empty()
+                    && log.extension.swift_raw_names.is_empty()
                     || (format == "macho"
                         && (architecture == "x86_64"
                             || crate::aarch64::is_aarch64(architecture))
@@ -5455,6 +5498,10 @@ mod callee_log {
 
         fn data_address_named(&self, name: &str) -> Option<u64> {
             self.extension.data_address_names.get(name).copied()
+        }
+
+        fn swift_raw_name(&self, which: crate::decompile::calls::TableName) -> Option<String> {
+            self.extension.swift_raw_names.get(&which.parts()).cloned()
         }
 
         fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
@@ -6111,6 +6158,18 @@ mod callee_log {
                     .extension
                     .data_address_names
                     .insert(name.to_owned(), address);
+            }
+            answer
+        }
+
+        fn swift_raw_name(&self, which: crate::decompile::calls::TableName) -> Option<String> {
+            let answer = self.inner.swift_raw_name(which);
+            if let Some(raw) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .swift_raw_names
+                    .insert(which.parts(), raw.clone());
             }
             answer
         }
@@ -7813,6 +7872,10 @@ mod callee_log_tests {
             fn data_address_named(&self, name: &str) -> Option<u64> {
                 (name == "_$s6Module3appAA0B8DelegateCvp").then_some(GLOBAL)
             }
+            fn swift_raw_name(&self, which: TableName) -> Option<String> {
+                (which == TableName::Function(ENTRY))
+                    .then(|| "_$s6Module11AppDelegateC9showPanelyyF".to_owned())
+            }
         }
         let old = profile::before_objc_source();
         let now = profile::for_graph(profile::current(), &{
@@ -7885,6 +7948,11 @@ mod callee_log_tests {
             Some(GLOBAL)
         );
         assert_eq!(recording.data_address_named("missing"), None);
+        assert_eq!(
+            recording.swift_raw_name(TableName::Function(ENTRY)).as_deref(),
+            Some("_$s6Module11AppDelegateC9showPanelyyF")
+        );
+        assert_eq!(recording.swift_raw_name(TableName::Function(ENTRY + 8)), None);
         let bytes = recording.into_log().encode(ENTRY)?;
         assert_eq!(&bytes[..prefix.len()], prefix);
         assert_ne!(bytes.len(), prefix.len());
@@ -7959,6 +8027,11 @@ mod callee_log_tests {
             Some(GLOBAL)
         );
         assert_eq!(replay.data_address_named("missing"), None);
+        assert_eq!(
+            replay.swift_raw_name(TableName::Function(ENTRY)).as_deref(),
+            Some("_$s6Module11AppDelegateC9showPanelyyF")
+        );
+        assert_eq!(replay.swift_raw_name(TableName::Function(ENTRY + 8)), None);
         // The Mach-O Objective-C profiles read them; no other format,
         // graph or profile does.
         for (id, arch, format) in [
