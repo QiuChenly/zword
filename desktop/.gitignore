@@ -2,5 +2,6 @@
 /dist/
 /test-results/
 /playwright-report/
+/unicorn-trace/target/
 *.tsbuildinfo
 .DS_Store

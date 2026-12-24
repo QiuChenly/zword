@@ -1,7 +1,8 @@
-import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, Search, WrapText, X } from 'lucide-react'
 import { CopyButton, IconButton, isCode, statusText } from './common'
 import type { Content, Item } from './contract'
+import type { Alignment } from './assembly'
 
 const token = /\/\/.*|\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b(?:0x[\da-f]+|\d+(?:\.\d+)?)(?:u(?:ll?)?|ll?u?)?\b|[@a-z_$][\w$]*|\s+|./giu
 const embeddedReference = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b(?:sub_|0x)[\da-f]{1,16}\b)/gi
@@ -37,22 +38,63 @@ const syntax = (s: string, next?: string) => {
   return ''
 }
 
+// Declarations mix code with descriptors, type records and field offset slots.
+// Only link an address when this declaration identifies a unique code item.
+function declarationLinks(data: Content) {
+  const links = new Map<string, Item | null>()
+  function add(item: Item) {
+    if (!item.address || !addressPattern.test(item.address)) return
+    const pc = addressOf(item.address)
+    if (!pc || pc === '0x0') return
+    const previous = links.get(pc)
+    // The same method can occur in related and under several fields.
+    if (previous && previous.id === item.id && previous.kind === item.kind) return
+    const code = item.kind === 'instruction' || isCode(item)
+    links.set(pc, code && previous === undefined ? item : null)
+  }
+  const descriptor = data.address && addressOf(data.address)
+  if (descriptor) links.set(descriptor, null)
+  for (const row of data.related ?? []) add(row)
+  for (const field of data.fields ?? []) {
+    add(field)
+    for (const accessor of field.accessors ?? []) add(accessor)
+  }
+  return links
+}
+
 type Go = (target: string | Item, origin: HTMLButtonElement) => void
-const Line = memo(function Line({ value, query, go, searchField, fields, symbols, scalar }: {
-  value: string; query: string; go: Go; searchField: (name: string) => void; fields: Set<string>; symbols: Map<string, Item | null>; scalar: boolean
+const Line = memo(function Line({ value, query, go, searchField, fields, symbols, addresses, scalar, functionAsm }: {
+  value: string; query: string; go: Go; searchField: (name: string) => void; fields: Set<string>; symbols: Map<string, Item | null>; addresses?: Map<string, Item | null>; scalar: boolean; functionAsm: boolean
 }) {
-  const parts = value.length > 5000 ? [value] : value.match(token) ?? []
+  // The address column selects a row. Only operands can navigate away.
+  const prefix = functionAsm && /^(0x[\da-f]+ +)((?:[\da-f]{2} )+ +)/i.exec(value)
+  const body = prefix ? value.slice(prefix[0].length) : value
+  const parts = body.length > 5000 ? [body] : body.match(token) ?? []
   function labelFor(s: string) { return query && s.toLocaleLowerCase().includes(query) ? <mark>{s}</mark> : s }
   function jumpLink(s: string, i: number, target: string | Item, address?: string) {
-    const hint = address ? `跳转到 ${address}` : `按名称查找函数 ${s}`
+    const assembly = typeof target !== 'string' && target.kind === 'instruction'
+    const hint = address ? `跳转到${assembly ? '汇编' : ''} ${address}` : `按名称查找函数 ${s}`
     return <button key={i} className={`inline-link jump ${/^\d/.test(s) ? 'number' : 'fn'}`} tabIndex={-1} title={`${hint} · ⌘[ 返回`} onClick={event => go(target, event.currentTarget)}>{labelFor(s)}</button>
   }
-  return <>{parts.map((s, i) => {
+  function addressLink(s: string, i: number, named?: Item | null) {
+    // An immediate in a function listing can be a constant or a displacement.
+    // Do not turn it into a guessed function start.
+    if (functionAsm) return
+    // Project declarations print PCs in hex. A name like sub_1234 can be
+    // an unrelated selector, and decimal sizes can coincide with code PCs.
+    if (addresses && !addressPattern.test(s)) return
+    const address = addresses ? addressOf(s) : inlineAddress(s)
+    if (!address) return
+    const target = addresses ? addresses.get(address) : named?.address ? named : address
+    if (!target) return <span key={i} className={syntax(s)}>{labelFor(s)}</span>
+    return jumpLink(s, i, target, typeof target === 'string' ? address : target.address)
+  }
+  return <>{prefix && <><span className="asm-pc">{labelFor(prefix[1])}</span><span className="asm-hex">{labelFor(prefix[2])}</span></>}{parts.map((s, i) => {
     const className = syntax(s, parts[i + 1])
     if (className === 'comment' || value.length > 5000) {
       return <span key={i} className={className}>{s.split(embeddedReference).map((part, j) => {
-        const address = j % 2 ? inlineAddress(part) : undefined
-        return address ? jumpLink(part, j, address, address) : <Fragment key={j}>{labelFor(part)}</Fragment>
+        const link = j % 2 ? addressLink(part, j) : undefined
+        return link ?? <Fragment key={j}>{labelFor(part)}</Fragment>
       })}</span>
     }
     // Scalar views contain only constants and inline arithmetic. A bound is
@@ -61,8 +103,8 @@ const Line = memo(function Line({ value, query, go, searchField, fields, symbols
       return <span key={i} className={className}>{labelFor(s)}</span>
     }
     const target = symbols.get(s)
-    const address = inlineAddress(s)
-    if (address) return jumpLink(s, i, target?.address ? target : address, target?.address || address)
+    const link = addressLink(s, i, target)
+    if (link) return link
     const label = labelFor(s)
     if (fields.has(s)) return <button key={i} className="inline-link property" tabIndex={-1} title={`查找字段 ${s}`} onClick={() => searchField(s)}>{label}</button>
     if (target !== undefined || (className === 'fn' && /^[@a-zA-Z_$]/.test(s))) {
@@ -74,13 +116,21 @@ const Line = memo(function Line({ value, query, go, searchField, fields, symbols
 })
 
 type Props = {
-  data: Content; text: string; label: string; go: Go; notify: (msg: string) => void;
+  data: Content; text: string; declaration?: boolean; label: string; go: Go; notify: (msg: string) => void;
   find: { query: string } | null; onField: (name: string) => void; position: { top: number; left: number };
-  font: number; children?: React.ReactNode
+  font: number; children?: React.ReactNode; alignment?: Alignment
+  breakpoint?: string; onBreak?: (address?: string) => void
 }
 const chunk = 350
-export function Listing({ data, text, label, go, find, notify, onField, position, font, children }: Props) {
+export function Listing({ data, text, declaration, label, go, find, notify, onField, position, font, children, alignment, breakpoint, onBreak }: Props) {
+  // History records the selected row. Changing the selection should not
+  // tokenize every visible instruction again just because navigation changed.
+  const navigate = useRef(go)
+  useLayoutEffect(() => { navigate.current = go }, [go])
+  const jump = useCallback<Go>((target, origin) => navigate.current(target, origin), [])
+  const functionAsm = data.language === 'asm' && !!data.graph
   const rows = useMemo(() => text.replace(/\n$/, '').split('\n'), [text])
+  const addresses = useMemo(() => declaration ? declarationLinks(data) : undefined, [declaration, data])
   const scalar = text === data.source && ['integer_ir', 'integer_cfg', 'swift_integer_cfg', 'swift_constant_store_ir'].includes(data.sourceBasis ?? '')
   const fields = useMemo(() => new Set(data.fields?.map(item => item.name)), [data])
   const symbols = useMemo(() => {
@@ -106,11 +156,34 @@ export function Listing({ data, text, label, go, find, notify, onField, position
   const input = useRef<HTMLInputElement>(null)
   const findToggle = useRef<HTMLButtonElement>(null)
   const active = hits[index]
-  const visible = Math.max(limit, active != null ? active + 30 : 0)
+  const target = alignment?.selected[0]
+  const selectedRows = useMemo(() => new Set(alignment?.selected), [alignment?.selected])
+  const virtual = functionAsm && !wrap && rows.length > chunk * 2
+  const height = font * 1.75
+  const [top, setTop] = useState(position.top)
+  const start = virtual ? Math.min(rows.length - chunk, Math.max(0, Math.floor(top / height) - 70)) : 0
+  const visible = virtual ? Math.min(rows.length, start + chunk) : Math.max(limit, (active ?? -1) + 30, (target ?? -1) + 30)
   const [cursor, setCursor] = useState(-1)
   useLayoutEffect(() => {
     if (area.current) { area.current.scrollTop = position.top; area.current.scrollLeft = position.left }
   }, [position])
+  useLayoutEffect(() => {
+    const pane = area.current
+    if (!pane || target == null) return
+    if (!virtual) setLimit(n => Math.max(n, target + 30))
+    function reveal(viewport: HTMLDivElement, index: number) {
+      const row = viewport.querySelector<HTMLElement>(`[data-line="${index}"]`)
+      const y = row?.offsetTop ?? (12 + index * height)
+      if (y < viewport.scrollTop || y + (row?.offsetHeight ?? height) > viewport.scrollTop + viewport.clientHeight) {
+        viewport.scrollTop = y - viewport.clientHeight / 3
+        if (virtual) setTop(viewport.scrollTop)
+      }
+    }
+    reveal(pane, target)
+    const observer = new ResizeObserver(() => reveal(pane, target))
+    observer.observe(pane)
+    return () => observer.disconnect()
+  }, [target, virtual, height])
   function search(q: string) { setShow(true); setQuery(q); setIndex(0) }
   function focusSearch() { input.current?.focus(); input.current?.select() }
   useEffect(() => {
@@ -124,6 +197,10 @@ export function Listing({ data, text, label, go, find, notify, onField, position
     if (active == null || !show) return
     const row = area.current?.querySelector<HTMLElement>(`[data-line="${active}"]`)
     const viewport = area.current
+    if (virtual && !row && viewport) {
+      viewport.scrollTop = 12 + active * height - viewport.clientHeight / 3
+      setTop(viewport.scrollTop)
+    }
     if (row && viewport) {
       viewport.scrollTop = row.offsetTop - viewport.clientHeight / 3
       const match = row.querySelector('mark')
@@ -155,12 +232,31 @@ export function Listing({ data, text, label, go, find, notify, onField, position
     <div className={`code-scroll ${wrap ? 'wrap' : ''}`} tabIndex={0} role="region" ref={area} aria-label={`${label}内容`} style={{fontSize: font}} onScroll={e => {
       const el = e.currentTarget
       position.top = el.scrollTop; position.left = el.scrollLeft
-      if (visible < rows.length && el.scrollHeight - el.scrollTop - el.clientHeight < 500) increase()
+      if (virtual) setTop(el.scrollTop)
+      else if (visible < rows.length && el.scrollHeight - el.scrollTop - el.clientHeight < 500) increase()
+    }} onKeyDown={e => {
+      if (!alignment || e.target !== e.currentTarget || !['ArrowUp', 'ArrowDown'].includes(e.key) || e.metaKey || e.altKey || e.ctrlKey || e.shiftKey) return
+      e.preventDefault()
+      const next = (alignment.selected[0] ?? (start - 1)) + (e.key === 'ArrowDown' ? 1 : -1)
+      const i = Math.min(rows.length - 1, Math.max(0, next))
+      alignment.choose(i)
+      area.current?.querySelector(`[data-line="${i}"]`)?.scrollIntoView({ block: 'nearest' })
     }}>
-      <div className="lines">{rows.slice(0, visible).map((row, i) => <div key={i} data-line={i} className={`line ${active === i ? 'finding' : cursor === i ? 'selected' : ''}`} onClick={() => setCursor(i)}>
-        <span className="line-no" aria-hidden="true">{i + 1}</span><code><Line value={row} scalar={scalar} query={lower} go={go} fields={fields} symbols={symbols} searchField={onField}/></code>
-      </div>)}</div>
-      {visible < rows.length && <button className="subtle more-lines" onClick={increase}>继续显示 {Math.min(chunk, rows.length - visible)} 行</button>}
+      <div className="lines" style={virtual ? { paddingTop: 12 + start * height, paddingBottom: 20 + (rows.length - visible) * height } : undefined}>{rows.slice(start, visible).map((row, index) => {
+        const i = start + index
+        const pc = functionAsm && onBreak ? data.sites?.[i]?.[0] : undefined
+        const linked = alignment?.links.get(i)
+        const selected = alignment ? selectedRows.has(i) : cursor === i
+        const hint = linked ? `定位${functionAsm ? '伪代码' : '汇编'}第 ${linked.slice(0, 8).map(n => n + 1).join('、')} 行${linked.length > 8 ? ` 等 ${linked.length} 行` : ''}` : undefined
+        return <div key={i} data-line={i} data-linked={linked ? true : undefined} aria-current={selected || undefined} style={virtual ? { height } : undefined} className={`line ${active === i ? 'finding' : ''} ${selected ? 'selected' : ''}`} onClick={event => {
+          if ((event.target as HTMLElement).closest('button') || window.getSelection()?.isCollapsed === false) return
+          if (alignment) alignment.choose(i)
+          else setCursor(i)
+        }}>
+          {pc && onBreak ? <button type="button" className="line-no asm-break" aria-label={`断点 ${pc}`} aria-pressed={pc === breakpoint} title={`${pc === breakpoint ? '取消' : '设置'}断点 ${pc}`} onClick={() => onBreak(pc === breakpoint ? undefined : pc)}>{i + 1}</button> : <span className="line-no" title={hint} aria-hidden="true">{i + 1}</span>}<code>{data.language === 'observed' ? row : <Line value={row} scalar={scalar} query={lower} go={jump} fields={fields} symbols={symbols} addresses={addresses} searchField={onField} functionAsm={functionAsm}/>}</code>
+        </div>
+      })}</div>
+      {!virtual && visible < rows.length && <button className="subtle more-lines" onClick={increase}>继续显示 {Math.min(chunk, rows.length - visible)} 行</button>}
     </div>
     {data.status && !['complete', 'ready', 'ok'].includes(data.status) && <div className="code-note" title={data.warnings?.join('\n')}>{statusText(data.status)} · {data.warnings?.[0] ?? '部分信息缺少证据，请结合原始指令核对。'}</div>}
   </section>

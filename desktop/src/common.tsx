@@ -16,7 +16,7 @@ export const sections = {
 } as const
 export const sectionKeys = Object.keys(sections) as Section[]
 export const viewLabels: Record<View, string> = {
-  declaration: '声明', decompile: '伪代码', assembly: '指令', references: '交叉引用', callers: '调用方', callees: '被调函数', ir: 'IR', bytes: '字节',
+  declaration: '声明', decompile: '伪代码', assembly: '指令', references: '交叉引用', callers: '调用方', callees: '被调函数', ir: 'IR', bytes: '字节', trace: '模拟执行',
 }
 export const statusText = (value: string) => ({ ready: '就绪', ok: '就绪', complete: '完整', partial: '部分解析', failed: '失败', unsupported: '不支持', unavailable: '不可用', preparing: '索引中', truncated: '已截断', cancelled: '已取消', inferred: '推断' }[value] ?? value)
 export function bytes(n?: number) {

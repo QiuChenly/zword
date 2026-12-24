@@ -4,6 +4,7 @@ import type { Content, Item, Overview, Page, Request, Section, View } from './co
 import { Blank, bytes, Dialog, Glyph, IconButton, isCode, sectionKeys, sections, type Session, statusText } from './common'
 import { cancelled, useResult } from './bridge'
 import { addressOf, addressPattern } from './Listing'
+import { SummaryDiagnostics } from './SummaryDiagnostics'
 
 // The host cancels all in-flight reads on a file when a prepare or export is
 // cancelled. Only the still-visible read may recover, once per visit.
@@ -27,9 +28,12 @@ export type Location = { section: Section; item?: Item; query: string; offset: n
 export function route(section: Section, item?: Item): Location {
   return { section, item, query: '', offset: 0, view: item && isCode(item) ? 'decompile' : sections[section].view }
 }
+export function functionSearch(name: string): Location {
+  return { ...route('functions'), query: name }
+}
 export function functionRoute(value: string): Location {
   const address = addressOf(value)
-  if (!address) return { ...route('functions'), query: value }
+  if (!address) return functionSearch(value)
   return route('functions', { id: address, name: address, kind: 'function', address })
 }
 // Type links use the host item ID (or C++ class name) even without an address.
@@ -43,7 +47,8 @@ export function relatedRoute(from: Location, item: Item): Location | null {
   if (kind === 'field' || kind === 'property') return null
   if (!item.address || !addressPattern.test(item.address)) {
     if (!isCode(item) || !item.name?.trim()) return null
-    return functionRoute(item.name.trim())
+    // A name such as sub_1234 is still just a search term without an address.
+    return functionSearch(item.name.trim())
   }
   if (kind === 'instruction') return { ...from, item: { ...item, name: item.address }, view: 'assembly', referenceOffset: 0 }
   return { ...from, item, view: 'decompile', referenceOffset: 0 }
@@ -131,7 +136,7 @@ export function Summary({ session, navigate, openAddress }: { session: Session; 
         const { icon: Icon, title } = sections[key]
         return <button key={key} onClick={() => navigate(route(key))}><Icon/><span>{title}</span><b>{counts[key]?.toLocaleString('en-US')}</b><ChevronRight/></button>
       })}</div>
-      {warnings?.map((warn, i) => <p key={i} className="warning">{warn}</p>)}
+      <SummaryDiagnostics warnings={warnings}/>
     </div>
   </div>
 }

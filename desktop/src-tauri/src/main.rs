@@ -2,11 +2,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod cpp_view;
 mod engine;
+mod function_graph;
+mod live;
 mod project;
 mod query;
+mod recordings;
 mod state;
 #[cfg(test)]
 mod tests;
+mod trace;
+#[path = "../../trace_protocol.rs"]
+mod trace_protocol;
 
 use engine::{Engine, Job, Result, io, text};
 use serde_json::Value;
@@ -71,9 +77,19 @@ async fn analyze(request: Request, host: tauri::State<'_, Arc<Host>>) -> Result<
     let input = host.session(&request.id)?;
     if matches!(request.operation, Operation::Cancel) {
         input.cancel(&request)?;
+        if request.scope.is_none()
+            && let Some(lab) = &host.engine.lab
+        {
+            lab.close(Some(&request.id));
+        }
         return Ok(Value::String("cancelled".into()));
     }
-    if request.query.len() > 512
+    let query_limit = match request.operation {
+        Operation::Trace => 2048,
+        Operation::Debug => 64 * 1024,
+        _ => 512,
+    };
+    if request.query.len() > query_limit
         || request.query.contains('\0')
         || request.offset > 100_000_000
         || request
@@ -113,7 +129,20 @@ async fn analyze(request: Request, host: tauri::State<'_, Arc<Host>>) -> Result<
         })?;
         job.check()?;
         let result = match request.operation {
-            Operation::Prepare => prepared.overview.clone(),
+            Operation::Prepare => {
+                let mut overview = prepared.overview.clone();
+                if trace::supports(&prepared) && host.engine.trace.available() {
+                    overview["traceBackend"] = Value::String("Unicorn".into());
+                }
+                overview
+            }
+            Operation::Trace => host.engine.trace.run(&job, &prepared, &request)?,
+            Operation::Debug => host
+                .engine
+                .lab
+                .as_ref()
+                .ok_or("未安装 LLDB 调试模块")?
+                .handle(&job, &prepared, &input.path, &request)?,
             Operation::List => query::list(&job, &target, &prepared, &request)?,
             Operation::View => query::view(&job, &target, &prepared, &request)?,
             Operation::Export => {

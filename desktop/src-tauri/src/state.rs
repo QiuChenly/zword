@@ -20,6 +20,8 @@ pub enum Operation {
     Prepare,
     List,
     View,
+    Trace,
+    Debug,
     Export,
     Cancel,
 }
@@ -51,6 +53,7 @@ pub struct Request {
     pub offset: usize,
     pub limit: Option<usize>,
     pub method: Option<String>,
+    pub graph: Option<crate::function_graph::Pin>,
 }
 
 pub struct Host {
@@ -119,7 +122,7 @@ impl Tasks {
         let scope = match request.operation {
             Operation::Prepare => Scope::Prepare,
             Operation::Export => Scope::Export,
-            Operation::List | Operation::View => {
+            Operation::List | Operation::View | Operation::Trace | Operation::Debug => {
                 return Ok((self.reads.clone(), self.reads.load(Ordering::Acquire)));
             }
             Operation::Cancel => unreachable!(),
@@ -286,6 +289,9 @@ impl Host {
     }
 
     pub fn cancel_all(&self) {
+        if let Some(lab) = &self.engine.lab {
+            lab.close(None);
+        }
         for f in lock(&self.files).iter() {
             lock(&f.tasks).cancel_all(true);
         }

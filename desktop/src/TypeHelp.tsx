@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type MouseEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { BookOpen, Search, X } from 'lucide-react'
 import type { TypeHelp } from './contract'
@@ -118,13 +118,20 @@ export function useTypeHelp(arch: string) {
     }, 475)
   }, [hold, leave, hint, arch])
   useEffect(() => { dismiss() }, [arch, dismiss])
+  const onScroll = useEffectEvent((e: Event) => {
+    const el = anchor.current
+    if (e.target instanceof Element && (e.target.closest('.hint') || (el && !e.target.contains(el)))) return
+    // A pane scroll queued before mouseover can arrive after it. Pending lookups
+    // recheck hover and measure the token after IPC. Open hints have fixed coordinates.
+    if (!hint && el?.matches(':hover')) return
+    dismiss()
+  })
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (document.querySelector('dialog[open]')) return
       if (e.key === 'F1' || ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'k')) { e.preventDefault(); lookup() }
       else if (e.key === 'Escape') dismiss()
     }
-    function onScroll(e: Event) { if (!(e.target instanceof Element && e.target.closest('.hint'))) dismiss() }
     window.addEventListener('keydown', onKey)
     window.addEventListener('scroll', onScroll, true)
     window.addEventListener('blur', dismiss)

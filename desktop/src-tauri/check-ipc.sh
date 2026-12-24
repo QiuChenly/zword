@@ -40,6 +40,16 @@ with open(sys.argv[1], 'x') as asm:
 PY
 xcrun clang -arch x86_64 -dynamiclib "$work/many.s" -o "$ZWORD_TEST_LARGE"
 set -- --include-ignored --nocapture
+# live_ipc launches any self-built x86_64 program (ZWORD_TEST_PROGRAM) under
+# the local Observer (ZWORD_TEST_LIVE) and replays its snapshots with Unicorn
+# (ZWORD_TEST_TRACE). ZWORD_TEST_OTHER_PROGRAM optionally supplies a second,
+# differently built program for the cross-project isolation check.
+if [ -z "${ZWORD_TEST_PROGRAM:-}" ] || [ -z "${ZWORD_TEST_LIVE:-}" ] || [ -z "${ZWORD_TEST_TRACE:-}" ]; then
+  set -- "$@" --skip live_ipc
+fi
+if [ -z "${ZWORD_TEST_TRACE:-}" ]; then
+  set -- "$@" --skip trace_ipc
+fi
 if [ "${ZWORD_TEST_ASSETS:-0}" != 1 ]; then
   unset ZWORD_TEST_ASSETS
   set -- "$@" --skip imported_layouts_match_exact_instances --skip imported_declarations_have_real_origins

@@ -64,17 +64,96 @@ async function connect(page: Page) {
         if (r.operation === 'cancel') return 'cancelled'
         if (r.operation === 'prepare') {
           await delay(35)
-          return { arch:r.slice === '0' ? 'x86_64':'arm64',format:'Mach-O',binaryId:'a'.repeat(64),status:'ready',counts:{functions:95,swift:13,segments:6},warnings:[],entry:address(0) }
+          return { arch:r.slice === '0' ? 'x86_64':'arm64',format:'macho',binaryId:'a'.repeat(64),status:'ready',counts:{functions:95,swift:13,segments:6},warnings:[],entry:address(0),traceBackend:state.traceEnabled ? 'Unicorn' : undefined }
+        }
+        if (r.operation === 'debug' && state.traceEnabled) {
+          const action=JSON.parse(r.query!)
+          const registers=(n:number)=>({rax:`0x${n.toString(16)}`,rbx:'0x0',rcx:'0x0',rdx:'0x0',rsi:'0x1',rdi:'0x1000',rbp:'0x7000',rsp:'0x6ff0',r8:'0x0',r9:'0x0',r10:'0x0',r11:'0x0',r12:'0x0',r13:'0x0',r14:'0x0',r15:'0x0',rflags:'0x202',rip:'0xf000000000000004'})
+          const initial=registers(0)
+          const regions=[{start:'0x1000',size:16,perm:'rw-',name:'__DATA',data:'e8030000000000000000000000000000',truncated:false,code:false},{start:'0xf000000000000000',size:64,perm:'r-x',name:'__TEXT',data:'00'.repeat(64),truncated:false,code:true}]
+          state.records ??= []
+          const library = () => state.records.map((r:any)=>({id:r.recording,label:r.label,pc:r.pc,steps:r.steps.length,compatible:true}))
+          const chosen = () => action.recording ? state.records.find((r:any)=>r.recording===action.recording) : state.records[0]
+          if (action.action==='list') return {state:'list',recordings:library()}
+          if (action.action==='get') return {...(chosen() ?? {state:'exited'}),recordings:library()}
+          if (action.action==='snapshot') return {state:'stopped',pid:17,pc:state.stopPC??'0xf000000000000003',registers:initial,regions,truncated:false,thread:1,module:'fixture'}
+          if (action.action==='launch') { state.launch=action; return {state:'ready',pid:17,pc:'0xf000000000000003',registers:initial,threads:[{id:1,pc:'0xf000000000000003'}]} }
+          if (action.action==='breakpoint') return {state:'set',address:action.address,locations:1}
+          if (action.action==='continue') {
+            state.stopPC=action.address
+            return {state:'stopped',pid:17,pc:state.stopPC,registers:initial,thread:1,module:'fixture'}
+          }
+          if (action.action==='record') {
+            const steps=[{pc:state.stopPC,registers:initial,changes:[]},{pc:'0xf000000000000005',registers:{...registers(0xd48),rip:'0xf000000000000005'},changes:[{op:'write',address:'0x1000',size:8,value:'0xd48'}]}]
+            const {recording,label}=state.launch
+            const previous=state.records.find((r:any)=>r.recording===recording)
+            const id=recording||state.launch.session
+            const saved={state:'recorded',pid:17,registers:initial,regions,pc:state.stopPC,entry:action.entry??state.stopPC,steps,stopReason:'returned',label:label||previous?.label||'未命名',recording:id}
+            state.records=[saved,...state.records.filter((r:any)=>r.recording!==recording)]
+            return {...saved,recordings:library()}
+          }
+          if (action.action==='replay') {
+            const r=state.records.find((x:any)=>x.recording===action.recording)
+            return {...r,recordings:library(),replay:{equal:true,matched:r.steps.length,total:r.steps.length,detail:'录制和模拟一致',stop:'returned',steps:r.steps.map((s:any)=>({pc:s.pc,changes:{},memory:s.changes??[]})),path:{statements:[{step:1,code:'store_u64(0x1000, 0xd48)',derived:true}]}}}
+          }
+          if (action.action==='stop') return {state:'exited'}
+          throw new Error('unexpected live action')
+        }
+        if (r.operation === 'trace') {
+          if (r.slice !== '0' || !state.traceEnabled) throw new Error('unsupported slice')
+          const path = state.withPath ? {visited:2,available:5,branches:1,stack_writes:0,unknown:1,truncated:false,statements:[
+            {step:0,kind:'read',code:'let read1 = load_u64(buffer + 0x0)',value:'0x2a',derived:true},
+            {step:0,kind:'branch',code:'observed_branch(step_1)',value:address(1),derived:false},
+            {step:1,kind:'return',code:'return read1',value:'0x2a',derived:true},
+          ]} : undefined
+          return {path,backend:'Unicorn · x86_64',entry:r.item?.address,stop:'returned',detail:'函数已返回',initial:{rax:'0x0',rdi:'0x9000'},final:{rax:'0x2a'},steps:[
+            {pc:address(0),next:address(1),instruction:'mov rax,[rdi]',changes:{rax:'0x2a'},memory:[{op:'read',address:'0x9000',size:8,value:'0x2a'}]},
+            {pc:address(1),next:'0x700000040000',instruction:'ret',changes:{rsp:'0x8000'},memory:[]},
+          ]}
         }
         if (r.operation === 'export') return '/Tests/TrailBook-swift'
         if (r.operation === 'list') {
           if (r.query === 'slow') return { items:[items[0]], total:1 }
-          const all = r.section === 'functions' ? items : types.map((name,i) => ({id:String(i),name,kind:r.section,address:address(i)}))
+          const all = r.section === 'functions' ? items : types.map((name,i) => ({id:String(i),name,kind:r.section,address:address(100 + i)}))
           const result = all.filter(item => item.name.includes(r.query || ''))
           const first = r.offset ?? 0, last = first + (r.limit || 75)
           return { items:result.slice(first,last), total:result.length, next:last < result.length ? last : undefined }
         }
         const item = r.item!
+        if (state.compare && (r.view === 'decompile' || r.graph)) {
+          const pc = (n: number) => `0x${(0xf000000000000003n + BigInt(n)).toString(16)}`
+          const graph = { entry:pc(0), artifact:(item.id === '0' ? 'b' : 'c').repeat(64), instructions:1001, blocks:2, status:'complete' }
+          const result = {title:item.name, graph, status:'complete', warnings:[], related:[]}
+          if (r.graph) {
+            if (r.graph.artifact !== graph.artifact || item.address !== graph.entry) throw new Error('wrong graph')
+            const sites = Array.from({length:1001}, (_, n) => [pc(n)])
+            const text = sites.map(([addr], i) => `${addr}  ${i === 1000 ? 'C3  ret' : '90  nop'}`).join('\n')
+            return { ...result, sites, text, language:'asm' }
+          }
+          const structured = state.compare === 'method'
+          return {...result, language:'c', text:'int example(int rdi) {\n  if (rdi) return 1;\n  return 2;\n}',
+            source:structured ? 'return self.value' : 'int example(int selector) {\n  if (selector) return 1;\n  return 2;\n}',
+            sourceBasis:structured ? 'integer_ir' : 'readable_view', sites:[[],[pc(999),pc(998)],[pc(1000)],[]],
+            parameters:[{name:'selector',register:'rdi',role:'selector',facts:[{address:pc(999),detail:'与 0x0 比较 · 32 位'}]}]}
+        }
+        if (state.metadata && r.section === 'swift' && r.view === 'declaration') {
+          const detail = 'Synchronization.Mutex<(left: Swift.Int, right: Swift.Int)>'
+          const accessors = ['类型访问器', '元数据辅助函数'].map((name, i) => ({
+            kind:'instruction', id:`metadata:${address(i)}`, name, address:address(i), detail:`查看汇编 · ${address(i)}`,
+          }))
+          const text = [
+            `// Descriptor ${item.address} · Complete`, 'class Storage {',
+            `    // Noncopyable runtime path: accessor ${address(0)}, type record ${address(5)}`,
+            `    let pair: ${detail}`, `    // helper ${address(1)}, offset slot ${address(7)}`,
+            `    let other = ${address(6)}`, '}',
+          ].join('\n')
+          return { title:item.name, address:item.address, language:'swift', status:'complete', text,
+            fields:[{ kind:'field', id:'field:swift:0:0', name:'pair', address:address(7), detail, accessors },
+              { kind:'field', id:'field:swift:0:1', name:'other', accessors:[accessors[1]] }], related:[], warnings:[] }
+        }
+        if (state.metadata && r.view === 'assembly') return {
+          title:item.name, address:item.address, language:'asm', status:'complete', text:`${item.address}   push   rbp`, related:[], warnings:[],
+        }
         if (state.scalar && r.view === 'decompile') return {
           title:item.name, address:item.address, language:'C', status:'complete', related:[], warnings:[], fields,
           sourceBasis:state.scalar, source:state.scalar === 'swift_integer_cfg'
@@ -91,8 +170,17 @@ async function connect(page: Page) {
             { kind:'method', id:'method:objc:0:0', name:'budget', address:address(3), detail:'读取 _budget @ 0x1000012e4 · getter' },
             { kind:'method', id:'method:objc:0:1', name:'setBudget:', address:address(4), detail:'写入 _budget @ 0x100001314 · setter' },
           ]
-          return { title:item.name, language:'objective-c', status:'complete', text:'@interface Board { int _budget; }\n@end',
-            fields:[{ kind:'field', id:'field:objc:0:0', name:'_budget', detail:'int · +0x10', accessors }], related:accessors }
+          const unresolved = {kind:'method', id:'method:objc:0:2', name:'sub_100001310', detail:'未定位入口'}
+          const text = `@interface Board { int _budget; }\n- (int)budget; // IMP ${address(3)}\n- (void)setBudget:(int)arg1; // IMP ${address(4)}\n- (void)${unresolved.name};\n@end`
+          return { title:item.name, language:'objective-c', status:'complete', text,
+            fields:[{ kind:'field', id:'field:objc:0:0', name:'_budget', detail:'int · +0x10', accessors }], related:[...accessors, unresolved] }
+        }
+        if (r.section === 'qt' && r.view === 'declaration') {
+          const related = ['int', 'QString'].map((ty, i) => ({
+            kind:'method', id:`method:qt:0:${i}`, name:'select', address:address(2), detail:`select(${ty}) · 共享分发器`,
+          }))
+          const text = `// QMetaObject ${item.address}\nvoid select(int); // ${address(2)}\nvoid select(QString); // ${address(2)}`
+          return { title:item.name, address:item.address, language:'cpp', status:'complete', text, related, warnings:[] }
         }
         const decl = [
           '// Swift pseudocode for TrailBook.Board',
@@ -205,6 +293,159 @@ test('rapid history steps restore the clicked code link and discard late views',
   await expect(link).toBeFocused()
   await page.locator('.symbol').nth(1).click()
   await expect(page.getByLabel(/前进/)).toBeDisabled()
+})
+
+test('function ASM follows evidence both ways, keeps 64-bit PCs and scrolls past the render window', async ({page}) => {
+  await page.setViewportSize({width:1480,height:850})
+  await connect(page)
+  await page.evaluate(() => { (window as any).compare = 'aligned' })
+  await enter(page)
+  await page.locator('.symbol').first().click()
+  await expect(page.locator('.lines')).toContainText('selector')
+  await page.locator('.parameter summary').click()
+  await expect(page.locator('.parameter button')).toContainText('与 0x0 比较')
+  const toggle = page.getByRole('button',{name:/ASM 对照/})
+  await toggle.click()
+  const left = page.locator('.pane').first()
+  const right = page.getByRole('region',{name:'函数 ASM内容'})
+  await expect(right.locator('.asm-pc').first()).toHaveText('0xf000000000000003')
+  await expect(right.locator('.asm-hex').first()).toHaveText('90')
+  const row = (n: number) => right.locator(`[data-line="${n}"]`)
+  await left.locator('[data-line="1"] code').click()
+  await expect(row(999)).toBeInViewport()
+  await expect(right.locator('.selected')).toHaveCount(2)
+  await expect(row(1000).locator('code')).toHaveText('0xf0000000000003eb  C3  ret')
+  await row(1000).locator('.asm-pc').click()
+  await expect(left.locator('.selected')).toContainText('return 2')
+  await expect(page.locator('.breadcrumbs strong')).toContainText('title.getter')
+  await page.getByText('查看原生').click()
+  await expect(left.locator('.selected')).toContainText('return 2')
+  await left.locator('[data-line="0"] code').click()
+  await expect(right.locator('.selected')).toHaveCount(0)
+  await row(998).click()
+  await expect(left.locator('.selected')).toContainText('if (rdi)')
+  await page.setViewportSize({width:920,height:600})
+  await expect(page.locator('.panes.two.stacked')).toBeVisible()
+  await page.locator('.symbol').nth(1).click()
+  await expect(right.locator('.selected')).toHaveCount(0)
+  await page.keyboard.press('Meta+[')
+  await expect(row(998)).toHaveAttribute('aria-current','true')
+  await expect(row(998)).toBeInViewport()
+  await page.keyboard.press('Meta+j')
+  await expect(right).toHaveCount(0)
+})
+
+test('LLDB workflow keeps the same function open from breakpoint through recorded snapshot replay',async ({page})=>{
+  await connect(page)
+  await page.evaluate(()=>{ const s=window as any; s.compare='aligned';s.traceEnabled=true })
+  await enter(page)
+  await page.locator('.symbol').first().click()
+  const bar=page.getByRole('region',{name:'LLDB 调试'})
+  const actions=()=>page.evaluate(()=>(window as any).calls.filter((r:Request)=>r.operation==='debug').map((r:Request)=>JSON.parse(r.query!).action))
+  await expect(bar).toBeVisible()
+  await expect(bar.getByRole('button',{name:'开始录制'})).toBeDisabled()
+  expect(await actions()).not.toContain('launch')
+  await bar.getByRole('button',{name:'启动 LLDB'}).click()
+  const bp=page.getByRole('button',{name:'断点 0xf000000000000004',exact:true})
+  await bp.click()
+  await expect(bp).toHaveAttribute('aria-pressed','true')
+  await bar.getByRole('button',{name:'继续到断点'}).click()
+  await expect(bar).toContainText('已命中断点')
+  await bar.getByRole('button',{name:'开始录制'}).click()
+  await expect(bar).toContainText('2 步')
+  await bar.getByRole('button',{name:/从快照模拟/}).click()
+  await expect(bar).toContainText('录制和模拟一致')
+  await expect(page.locator('.tabs button[aria-current]')).toHaveText('伪代码')
+  await expect(page.locator('.pane').first()).toContainText('selector')
+  expect((await actions()).filter((k:string)=>!['snapshot','list','get'].includes(k))).toEqual(['launch','breakpoint','continue','record','replay'])
+  await page.getByRole('button',{name:'指令',exact:true}).click()
+  await expect(bar).toHaveCount(0)
+  await page.keyboard.press('Meta+[')
+  await expect(bar.getByRole('button',{name:/从快照模拟/})).toBeEnabled()
+  expect((await actions()).filter((k:string)=>k==='launch')).toHaveLength(1)
+})
+
+test('custom recordings may share one name and breakpoint, and only explicit redo replaces a recording',async ({page})=>{
+  await connect(page)
+  await page.evaluate(()=>{ const s=window as any; s.compare='aligned';s.traceEnabled=true })
+  await enter(page)
+  await page.locator('.symbol').first().click()
+  const bar=page.getByRole('region',{name:'LLDB 调试'})
+  const list=bar.getByLabel('录制列表')
+  const record=async (label:string,redo=false,cancel=false)=>{
+    await bar.getByLabel('录制名称').fill(label)
+    await bar.getByRole('button',{name:redo?'重新录制':'启动 LLDB',exact:true}).click()
+    await expect(bar).toContainText('已启动并暂停')
+    await bar.getByRole('button',{name:'继续到断点'}).click()
+    await expect(bar).toContainText('已命中断点')
+    await bar.getByRole('button',{name:cancel?'结束调试':'开始录制'}).click()
+    await expect(bar.getByRole('button',{name:'从快照模拟'})).toBeEnabled()
+  }
+  await bar.getByRole('button',{name:'在函数入口断点'}).click()
+  await record('离线')
+  const first=await list.inputValue()
+  await record('离线')
+  const second=await list.inputValue()
+  expect(first).not.toBe(second)
+  await expect(list.locator('option')).toHaveCount(2)
+  await list.selectOption(first)
+  await record('',true,true)
+  await expect(list).toHaveValue(first)
+  await expect(list.locator('option')).toHaveCount(2)
+  await record('',true)
+  await expect(list.locator('option')).toHaveCount(2)
+  await expect(list).toHaveValue(first)
+  await list.selectOption(second)
+  await bar.getByRole('button',{name:'从快照模拟'}).click()
+  await expect(bar).toContainText('录制和模拟一致')
+  const commands=await page.evaluate(()=>(window as any).calls.filter((r:Request)=>r.operation==='debug').map((r:Request)=>JSON.parse(r.query!)))
+  expect(commands.filter((v:any)=>v.action==='launch').map((q:any)=>q.recording??null)).toEqual([null,null,first,first])
+  expect(commands.filter((v:any)=>v.action==='replay').at(-1).recording).toBe(second)
+})
+
+test('runtime import checks slice, entry and cited instructions before linking to ASM', async ({page}) => {
+  await connect(page)
+  await page.evaluate(() => { (window as any).compare='aligned' })
+  await enter(page)
+  await page.locator('.symbol').first().click()
+  await page.getByRole('button',{name:/ASM 对照/}).click()
+  const load=page.getByLabel('选择路径证据')
+  const evidence = {binary_id:'a'.repeat(64),entry:'0xf000000000000003',records:2,live_records:1,
+    text:'return observed_value(0x1234567)\n',origins:[{line:1,records:[[1,10,'0xf0000000000003eb']]}]}
+  const send = (data:object) => load.setInputFiles({name:'evidence.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(data))})
+  await send({...evidence,binary_id:'b'.repeat(64)})
+  await expect(page.getByText(/记录与当前切片/)).toBeVisible()
+  await send({...evidence,entry:'0x800'})
+  await expect(page.getByText(/记录与当前切片/)).toBeVisible()
+  await send({...evidence,origins:[{line:1,records:[[0,0,'0xffff']]}]})
+  await expect(page.getByText(/当前函数图以外/)).toBeVisible()
+  await send(evidence)
+  const left=page.getByRole('region',{name:'路径重建内容'})
+  await expect(left).toContainText('导入 2 份记录')
+  await expect(left.locator('button.jump')).toHaveCount(0)
+  await left.getByText(/return observed_value/).click()
+  await expect(page.locator('.pane').nth(1).locator('.selected')).toContainText('C3  ret')
+  await page.getByRole('button',{name:'返回静态'}).click()
+  await expect(page.locator('.pane').first()).toContainText('selector')
+})
+
+test('function ASM skips unaligned method lines and ignores late results from another function', async ({page}) => {
+  await connect(page)
+  await page.evaluate(() => { (window as any).compare = 'method' })
+  await enter(page)
+  await page.locator('.symbol').first().click()
+  const late = await hold(page,'graph',{operation:'view',view:'assembly'})
+  await page.getByRole('button',{name:/ASM 对照/}).click()
+  await late.pending()
+  await page.locator('.symbol').nth(1).click()
+  await expect(page.getByText('原生行定位')).toBeVisible()
+  await late.release({text:'wrong graph'})
+  await expect(page.locator('.documents')).not.toContainText('wrong graph')
+  await expect(page.locator('.line[data-linked]')).toHaveCount(0)
+  await page.getByText('原生行定位').click()
+  const code = page.locator('.pane').first()
+  await code.locator('[data-line="2"]').click()
+  await expect(page.locator('.pane').nth(1).locator('.selected code')).toContainText('C3  ret')
 })
 
 test('slice history preserves the raw pane, split, and exact assembly link across stale replies', async ({page}) => {
@@ -376,6 +617,182 @@ test('field search stays separate from getter and setter links and Back restores
   }
 })
 
+async function openMetadata(page: Page) {
+  await connect(page)
+  await enter(page)
+  await page.evaluate(() => { (window as any).metadata = true })
+  await page.locator('.rail').getByRole('button', { name:'Swift' }).click()
+  await page.locator('.symbol').first().click()
+  await expect(page.locator('.lines')).toContainText('Noncopyable runtime path')
+}
+
+test('Swift type evidence opens the two code sites and returns to the originating field', async ({page}) => {
+  await openMetadata(page)
+  const field = page.locator('.member.field').filter({ hasText:'pair' })
+  await expect(field.locator('small')).toHaveCSS('white-space', 'normal')
+  await field.click()
+  await expect(page.locator('.find input')).toHaveValue('pair')
+  await page.keyboard.press('Escape')
+  const links = page.getByRole('group', { name:'pair 的访问方法与类型证据' })
+  for (const [name, address] of [['类型访问器','0x100001250'], ['元数据辅助函数','0x100001280']]) {
+    const button = links.getByRole('button', { name, exact:true })
+    await expect(button).toHaveAttribute('title', /跳转到汇编/)
+    await button.click()
+    await expect(page.locator('.lines')).toContainText(address)
+    const request = await page.evaluate(() => (window as any).calls.filter((r: Request) => r.operation === 'view').at(-1))
+    expect(request).toMatchObject({ section:'swift', view:'assembly', slice:'0', item:{ kind:'instruction', address } })
+    await expect(page.locator('.tabs').getByText('声明')).toHaveCount(0)
+    await page.keyboard.press('Meta+[')
+    await expect(button).toBeFocused()
+  }
+})
+
+test('declaration links require evidence and instruction tabs never send declaration requests', async ({page}) => {
+  await openMetadata(page)
+  const lines = page.locator('.lines')
+  // Descriptor, type record, offset slot and an unverified literal stay text.
+  await expect(lines.locator('.jump')).toHaveText(['0x100001250', '0x100001280'])
+  const accessor = lines.getByRole('button', {name:'0x100001250', exact:true})
+  await accessor.click()
+  await expect(lines).toContainText('push')
+  const tabs = page.locator('.tabs')
+  await expect(tabs.getByText('声明')).toHaveCount(0)
+  await tabs.getByText('交叉引用').click()
+  await expect(lines).toContainText('row 0')
+  await expect(tabs.getByText('声明')).toHaveCount(0)
+  await tabs.getByText('指令').click()
+  await expect(lines).toContainText('push')
+  const calls: Request[] = await page.evaluate(() => (window as any).calls.filter((r: Request) => r.operation === 'view'))
+  expect(calls.slice(1).map(r => r.view)).toEqual(['assembly','references','assembly'])
+  for (const r of calls.slice(1)) expect(r.item).toMatchObject({kind:'instruction', id:'metadata:0x100001250', address:'0x100001250'})
+  for (let i = 0; i < 3; ++i) await page.keyboard.press('Meta+[')
+  await expect(accessor).toBeFocused()
+  await expect(tabs.getByText('声明')).toBeVisible()
+})
+
+test('declaration IMP links preserve method identity and shared overloads require a choice', async ({page}) => {
+  await connect(page)
+  await enter(page)
+  const lines = page.locator('.lines')
+  await page.locator('.rail').getByRole('button', { name:'ObjC' }).click()
+  await page.locator('.symbol').first().click()
+  const imp = lines.getByRole('button', {name:'0x100001310', exact:true})
+  await imp.click()
+  await expect(lines).toContainText('self.budget')
+  const lastView = () => page.evaluate(() => (window as any).calls.filter((r: Request) => r.operation === 'view').at(-1))
+  expect(await lastView()).toMatchObject({section:'objc', view:'decompile', item:{id:'method:objc:0:1', name:'setBudget:'}})
+  await page.keyboard.press('Meta+[')
+  await expect(imp).toBeFocused()
+  // The unresolved selector resembles the verified setter's address.
+  const unresolved = lines.getByRole('button', {name:'sub_100001310', exact:true})
+  await unresolved.click()
+  await expect(page.getByLabel('筛选函数列表')).toHaveValue('sub_100001310')
+  await page.keyboard.press('Meta+[')
+  await expect(unresolved).toBeFocused()
+  await page.locator('.rail').getByRole('button', { name:'Qt' }).click()
+  await page.locator('.symbol').first().click()
+  await expect(lines).toContainText('select(QString)')
+  await expect(lines.locator('.jump')).toHaveText(['select', 'select'])
+  await lines.locator('.jump').first().click()
+  await expect(page.getByLabel('筛选函数列表')).toHaveValue('select')
+  await page.keyboard.press('Meta+[')
+  await expect(lines.locator('.jump').first()).toBeFocused()
+  await page.locator('.member').filter({hasText:'select(QString)'}).click()
+  await expect(lines).toContainText('self.budget')
+  expect(await lastView()).toMatchObject({section:'qt', view:'decompile', item:{id:'method:qt:0:1'}})
+})
+
+test('compact history restores the exact shared helper and respects dismissal while loading', async ({page}) => {
+  await page.setViewportSize({width:920, height:600})
+  await openMetadata(page)
+  const inspector = page.getByRole('dialog', {name:'检查器'})
+  const button = inspector.getByRole('group', {name:'other 的访问方法与类型证据'}).getByRole('button', {name:'元数据辅助函数'})
+  await page.getByLabel('显示或隐藏检查器').click()
+  for (const dismiss of [false,true]) {
+    await button.click()
+    await expect(inspector).toHaveCount(0)
+    await expect(page.locator('.lines')).toContainText('push')
+    const back = await hold(page, 'declaration', {operation:'view', view:'declaration'})
+    await page.keyboard.press('Meta+[')
+    await back.pending()
+    await expect(inspector).toBeVisible()
+    if (dismiss) {
+      await page.keyboard.press('Escape')
+      await expect(inspector).toHaveCount(0)
+    }
+    await back.release()
+    await expect(page.locator('.lines')).toContainText('Noncopyable runtime path')
+    if (dismiss) await expect(inspector).toHaveCount(0)
+    else await expect(button).toBeFocused()
+  }
+})
+
+test('optional Intel trace is explicit, preserves integer input precision and links only real steps', async ({page}) => {
+  await connect(page)
+  await page.evaluate(() => { (window as any).traceEnabled = true })
+  await enter(page)
+  await page.locator('.symbol').first().click()
+  const tab = page.getByRole('button', {name:'模拟执行',exact:true})
+  await tab.click()
+  const panel = page.getByRole('region',{name:'Unicorn 单函数模拟'})
+  const run = panel.getByRole('button',{name:'运行模拟'})
+  const calls = () => page.evaluate(() => (window as any).calls.filter((r:Request) => r.operation === 'trace'))
+  await expect(panel).toBeVisible()
+  expect(await calls()).toHaveLength(0)
+  await panel.getByLabel('RSI',{exact:true}).fill('18446744073709551616')
+  await expect(run).toBeDisabled()
+  await panel.getByLabel('RSI',{exact:true}).fill('9007199254740993')
+  await panel.getByRole('button',{name:/私有缓冲区/}).click()
+  await panel.getByLabel('缓冲区初值').fill('2')
+  await expect(run).toBeDisabled()
+  await panel.getByLabel('缓冲区初值').fill('2a 00')
+  await run.click()
+  await expect(panel).toContainText('已返回')
+  await expect(panel.getByRole('region',{name:'步骤详情'})).toContainText('0x9000')
+  const [req] = await calls()
+  expect(JSON.parse(req.query)).toMatchObject({args:['0','9007199254740993','0','0','0','0'],steps:256,buffer:{arg:0,hex:'2a00'}})
+  await panel.getByRole('button',{name:'下一步'}).click()
+  await expect(panel).toContainText('返回调用方')
+  await expect(panel.getByRole('button',{name:/0x700000040000/})).toHaveCount(0)
+  await panel.getByRole('button',{name:/指令 2 · 查看汇编/}).click()
+  await expect(page.locator('.tabs button[aria-current]')).toHaveText('指令')
+  await page.locator('select[aria-label="切换目标架构"]').selectOption('1')
+  await page.locator('.symbol').first().click()
+  await expect(tab).toHaveCount(0)
+  expect(await calls()).toHaveLength(1)
+})
+
+test('runtime path keeps original steps and hidden conditions in its offline record', async ({page}) => {
+  await connect(page)
+  await page.evaluate(() => { const s = window as any; s.traceEnabled = true; s.withPath = true })
+  await enter(page)
+  await page.locator('.symbol').first().click()
+  await page.getByRole('button',{name:'模拟执行',exact:true}).click()
+  await page.getByRole('button',{name:'运行模拟'}).click()
+  await page.getByRole('button',{name:'路径伪代码'}).click()
+  const path=page.getByRole('region',{name:'路径伪代码'})
+  await expect(path).toContainText('仅本次模拟路径')
+  await expect(path).toContainText('2 / 5')
+  await expect(path).toContainText('仅观测')
+  await path.getByRole('button',{name:'控制条件'}).click()
+  await expect(path).not.toContainText('observed_branch')
+  await path.getByRole('button',{name:/return read1/}).click()
+  await expect(page.getByRole('region',{name:'步骤详情'})).toContainText('返回调用方')
+  const download = page.waitForEvent('download')
+  await page.getByRole('button',{name:'下载原始记录'}).click()
+  const stream=await (await download).createReadStream()
+  let json=''
+  for await (const part of stream) json+=part.toString()
+  const record=JSON.parse(json)
+  expect(record.binaryId).toBe('a'.repeat(64))
+  expect(record.slice).toBe('0')
+  expect(record.trace.steps).toHaveLength(2)
+  expect(record.trace.path.statements[1].derived).toBe(false)
+  expect(json).not.toContain('/Samples/')
+  await path.getByRole('button',{name:'指令轨迹'}).click()
+  await expect(page.locator('.trace-instruction[aria-current=step]')).toHaveText('ret')
+})
+
 test('inferred bounds and large constants stay literal while field and native links work', async ({page}) => {
   await connect(page)
   await enter(page)
@@ -443,6 +860,9 @@ test('drop, slices, fields, split, export and history', async ({page}) => {
   await expect(page.locator('.lines')).toContainText('self.budget')
   await shot(page,'workbench')
   await page.locator('[data-word="Double"]').first().hover()
+  await page.locator('.navigator').first().evaluate(el => el.dispatchEvent(new Event('scroll')))
+  // Chrome can deliver a queued pane scroll after the pointer has settled on the token.
+  await page.locator('.pane').first().evaluate(el => el.dispatchEvent(new Event('scroll')))
   await expect.poll(() => page.evaluate(() => (window as any).helpCalls?.at(-1)?.name)).toBe('Swift.Double')
   await expect(page.getByRole('tooltip')).toHaveCount(0)
   await page.locator('[data-word="String"]').first().hover()
@@ -476,6 +896,8 @@ test('drop, slices, fields, split, export and history', async ({page}) => {
   await shot(page,'narrow')
   await page.getByLabel(/后退/).click()
   await expect(page.locator('.symbol[aria-current]')).toContainText('TrailBook.Board')
+  await expect(page.locator('dialog .member').filter({hasText:'value'})).toBeFocused()
+  await page.keyboard.press('Escape')
   await page.getByLabel('切换目标架构').selectOption('0')
   await expect(page.getByLabel('切换目标架构')).toHaveValue('0')
   await page.getByRole('button',{name:'导出工程'}).click()

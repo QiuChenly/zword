@@ -1,6 +1,7 @@
 //! Map typed, paged UI requests to the public JSON CLI.
 use crate::{
     engine::{Job, Result, io},
+    project::MEMBER_LIMIT,
     state::{Prepared, Request, Target, hex, lock, rows, warnings},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -341,6 +342,86 @@ fn bytes(data: &Value, pc: &str) -> Result<String> {
     Ok(output)
 }
 
+fn parameter_evidence(view: &Value) -> Vec<Value> {
+    rows(&view["parameters"])
+        .iter()
+        .map(|p| {
+            let mut facts = Vec::new();
+            let mut add = |pc: &Value, detail: String| {
+                facts.push(json!({"address":hex(pc), "detail":detail}));
+            };
+            for a in rows(&p["accesses"]) {
+                let op = if a["operation"] == "write" {
+                    "写入"
+                } else {
+                    "读取"
+                };
+                let offset = a["offset"].as_i64().unwrap_or_default();
+                let sign = if offset < 0 { '-' } else { '+' };
+                let via = hex(&a["via_load"]).map_or(String::new(), |s| format!("经 {s} 间接"));
+                let field = a["field"]
+                    .as_str()
+                    .map_or(String::new(), |s| format!(" · {s}"));
+                add(
+                    &a["address"],
+                    format!(
+                        "{via}{op} {} 位{field} · 偏移 {sign}{:#x}",
+                        a["bits"],
+                        offset.unsigned_abs()
+                    ),
+                );
+            }
+            for value in rows(&p["stored_values"]) {
+                add(
+                    &value["address"],
+                    format!(
+                        "作为写入值 · 输入 {} 位 · 写入 {} 位",
+                        value["input_bits"], value["write_bits"]
+                    ),
+                );
+            }
+            for c in rows(&p["comparisons"]) {
+                if let Some(k) = c["constant"].as_str() {
+                    add(
+                        &c["address"],
+                        format!("与 {k} 比较 · {} 位", c["input_bits"]),
+                    );
+                }
+            }
+            for c in rows(&p["calls"]) {
+                let how = if c["use"] == "forwarded" {
+                    "转发给"
+                } else {
+                    "调用时值仍在寄存器，传参未证实"
+                };
+                add(
+                    &c["address"],
+                    format!("{how} · {}", c["callee"].as_str().unwrap_or("未知调用")),
+                );
+            }
+            for c in rows(&p["callers"]) {
+                let from = if let Some(k) = c["constant"].as_str() {
+                    k.to_owned()
+                } else if let Some(slot) = c["caller_abi_slot"].as_u64() {
+                    format!("ABI 槽 {slot}")
+                } else {
+                    "内存加载".to_owned()
+                };
+                add(
+                    &c["site"],
+                    format!(
+                        "调用方 {} · {from}",
+                        c["function"].as_str().unwrap_or("未知")
+                    ),
+                );
+            }
+            json!({"name":p["name"], "register":p["register"], "role":p["role"], "facts":facts,
+            "type":p["display_type"].as_str().or_else(|| p["type_evidence"]["c_type"].as_str()),
+            "conflict":p.get("type_conflict").is_some()})
+        })
+        .collect()
+}
+
 pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Result<Value> {
     let id = binary.id.as_str();
     let name = r.item["name"].as_str().unwrap_or("");
@@ -362,21 +443,27 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
     let mut status = "complete".to_owned();
     let mut text = String::new();
     let mut language = "text";
+    let mut graph = None;
+    let mut sites = Vec::new();
+    let mut parameters = Vec::new();
     match r.view.as_str() {
         "decompile" | "ir" => {
-            let data = job.invoke(
-                "decompile",
-                &[
-                    id,
-                    &pc,
-                    "--detail",
-                    "full",
-                    "--budget-ms",
-                    "180000",
-                    "--max-bytes",
-                    "65536",
-                ],
-            )?;
+            let mut args = vec![
+                id,
+                &pc,
+                "--detail",
+                "full",
+                "--budget-ms",
+                "180000",
+                "--max-bytes",
+            ];
+            if r.view == "decompile" {
+                // Evidence counts token and byte records against the page budget.
+                args.extend(["1048576", "--evidence"]);
+            } else {
+                args.push("65536");
+            }
+            let data = job.invoke("decompile", &args)?;
             status = data["analysis_status"]
                 .as_str()
                 .or(data["status"].as_str())
@@ -392,15 +479,8 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                     notes.push("IR 仅显示前 512 KiB。".into());
                 }
             } else {
-                text = data["pseudocode"]
-                    .as_str()
-                    .ok_or_else(|| {
-                        data["message"]
-                            .as_str()
-                            .unwrap_or("未恢复出伪代码。请选择函数入口。")
-                            .to_owned()
-                    })?
-                    .to_owned();
+                graph = crate::function_graph::Pin::from_view(id, &data);
+                (text, sites) = crate::function_graph::native_lines(&data)?;
                 language = "c";
                 if let Some(import) = data["import_view"]["text"].as_str() {
                     source = Some(import.to_owned());
@@ -409,6 +489,7 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                     );
                 }
                 let method = &data["method_view"];
+                let mut current = None;
                 if let Some(rendered) = method["text"].as_str() {
                     if let (Some(owner), Some(entry)) =
                         (hex(&method["owner_address"]), hex(&method["entry"]))
@@ -432,13 +513,19 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                         }
                         let accesses = crate::project::field_accesses(method);
                         if !accesses.is_empty() {
+                            if entry == pc {
+                                current = Some((group, descriptor.clone(), accesses));
+                            }
                             let mut known = lock(&target.accesses);
                             let key = (descriptor, entry);
                             if known.len() < 8192 || known.contains_key(&key) {
                                 known.insert(key, Value::Array(accesses.to_vec()));
                             }
                         }
-                        for (n, access) in accesses.iter().enumerate() {
+                        if accesses.len() > MEMBER_LIMIT {
+                            notes.push(format!("仅列出前 {MEMBER_LIMIT} 条字段读写记录。"));
+                        }
+                        for (n, access) in accesses.iter().take(MEMBER_LIMIT).enumerate() {
                             let (Some(field), Some(site)) =
                                 (access["field"].as_str(), hex(&access["instruction"]))
                             else {
@@ -521,6 +608,7 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                     } else {
                         // Preserve all native operations when there is a signature only.
                         text = format!("{rendered}\n{text}");
+                        sites.splice(0..0, rendered.split('\n').map(|_| Vec::new()));
                     }
                 }
                 if data["complete_text"] == false {
@@ -578,9 +666,10 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                                 related.push(json!({"id":address, "kind":"function", "address":address,"name":"Qt 分支调用目标", "detail":"可能指向共享函数或导入跳板"}));
                             }
                         }
-                        let declaration = project.declaration(target, key.owner)?;
-                        fields = rows(&declaration["fields"]).to_vec();
-                        related.push(json!({"id":key.owner,"kind":key.group,"name":declaration["title"],"address":declaration["address"],"detail":"返回所属类型"}));
+                        let links = project.method_links(target, key, selected, current, &fields);
+                        fields = links.fields;
+                        related.extend(links.related);
+                        notes.extend(links.warnings);
                         if source.is_none()
                             && (key.group != "objc" || method["swift_class"] != false)
                         {
@@ -593,7 +682,29 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                         notes.push(format!("无法补充工程信息 · {e}"));
                     }
                 }
+                // Verified language-specific methods and import declarations take precedence.
+                if source.is_none()
+                    && data.get("classes").is_none()
+                    && data["complete_text"] == true
+                    && let Some(readable) = data["readable_view"]["text"].as_str()
+                    && !readable.trim().is_empty()
+                    && readable.lines().count() == text.lines().count()
+                    && !rows(&data["lines"]).iter().any(|row| {
+                        row.get("class_text").is_some() || row.get("annotated_text").is_some()
+                    })
+                {
+                    source = Some(readable.to_owned());
+                    source_basis = Some("readable_view".into());
+                    parameters = parameter_evidence(&data["readable_view"]);
+                }
             }
+        }
+        "assembly" if r.graph.is_some() => {
+            let pin = r.graph.as_ref().ok_or("缺少函数图")?;
+            if pin.entry != pc {
+                return Err("函数入口与指令图不匹配".into());
+            }
+            return pin.listing(job, id);
         }
         "assembly" => {
             let data = job.invoke("instructions-at", &[id, &pc, "--count", "64"])?;
@@ -678,6 +789,6 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
         _ => return Err("未知的代码视图。".into()),
     }
     Ok(
-        json!({"title":name,"address":pc,"text":text,"language":language,"status":status,"warnings":notes,"related":related,"fields":fields,"source":source,"sourceBasis":source_basis,"next":next,"total":total}),
+        json!({"title":name,"address":pc,"text":text,"language":language,"status":status,"warnings":notes,"related":related,"fields":fields,"source":source,"sourceBasis":source_basis,"next":next,"total":total,"graph":graph,"sites":sites,"parameters":parameters}),
     )
 }

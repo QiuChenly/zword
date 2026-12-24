@@ -1,0 +1,16 @@
+.summary-diagnostics { margin-top:22px; border-top:1px solid var(--line); padding-top:17px; font-size:12px; overflow-wrap:anywhere }
+.summary-diagnostics h3,.summary-diagnostics summary { display:flex; align-items:center; gap:8px }
+.summary-diagnostics h3 svg { color:var(--warn) }
+.summary-diagnostics h3 span,.summary-diagnostics small { font-size:11px; font-weight:400; color:var(--second); font-variant-numeric:tabular-nums }
+.summary-diagnostics summary { padding:8px; border-radius:6px; list-style:none; cursor:pointer; color:var(--second) }
+.summary-diagnostics summary::-webkit-details-marker { display:none }
+.summary-diagnostics summary:hover,.summary-diagnostics summary:focus-visible { color:var(--text); background:var(--hover) }
+.summary-diagnostics summary:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+.summary-diagnostics summary span { flex:1 }
+.summary-diagnostics details[open] summary { color:var(--text); font-weight:600 }
+.summary-diagnostics details[open] summary svg { transform:rotate(90deg) }
+.summary-diagnostics ul { list-style:none; margin:0 0 6px; padding:0 8px 0 32px; user-select:text; -webkit-user-select:text }
+.summary-diagnostics li { padding:6px 0; line-height:1.6 }
+.summary-diagnostics li+li { border-top:1px solid var(--subline) }
+.summary-diagnostics code { display:block; white-space:pre-wrap; font:11px/1.6 var(--mono); color:var(--second) }
+.summary-diagnostics p+code { margin-top:3px }

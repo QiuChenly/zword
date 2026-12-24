@@ -1,11 +1,17 @@
 //! Read generated project declarations from a private, ephemeral workspace.
 //! A renderer item carries a row key, never a filesystem path.
+mod fields;
+#[cfg(test)]
+mod storage_tests;
+
 use crate::{
     engine::{Job, Result, io, text},
     state::{Prepared, Request, Target, hex, lock, rows, warnings},
 };
+use fields::{FieldPage, storage_accesses, unique_indices};
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::{Component, Path},
     sync::Arc,
@@ -16,6 +22,22 @@ pub struct Project {
     workspace: TempDir,
     index: Value,
     qt: bool,
+}
+
+pub(crate) const MEMBER_LIMIT: usize = 512;
+
+pub(crate) struct MemberLinks {
+    pub related: Vec<Value>,
+    pub fields: Vec<Value>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Focus<'a> {
+    index: usize,
+    method: &'a Value,
+    accesses: &'a [Value],
+    hits: &'a [Value],
 }
 
 /// Only project-issued IDs carry a declaration index and a method index.
@@ -123,6 +145,32 @@ fn declaration_methods(row: &Value) -> impl Iterator<Item = &Value> {
         .iter()
         .chain(rows(&methods["class"]))
         .chain(rows(methods))
+}
+
+// The Objective-C index retains raw IMP values even when the engine could
+// not verify a code section. Offset slots are data, including in older rows
+// that have no body status. Index them once for the entire declaration.
+fn objc_slots(row: &Value) -> Option<HashSet<String>> {
+    (row["kind"] == "objc_class").then(|| {
+        rows(&row["ivars"])
+            .iter()
+            .filter_map(|f| hex(&f["offset_slot"]))
+            .collect()
+    })
+}
+
+fn method_address(method: &Value, slots: Option<&HashSet<String>>) -> Option<String> {
+    let Some(slots) = slots else {
+        return hex(&method["target"]).or_else(|| hex(&method["imp"]));
+    };
+    if method["body_status"] == "unverified" {
+        return None;
+    }
+    let imp = hex(&method["imp"])?;
+    if imp == "0x0" || slots.contains(&imp) || hex(&method["target"]).is_some_and(|pc| pc != imp) {
+        return None;
+    }
+    Some(imp)
 }
 
 fn belongs(row: &Value, section: &str) -> bool {
@@ -309,9 +357,6 @@ impl Project {
             key
         };
         let content = self.file(row["path"].as_str().ok_or("声明路径缺失")?)?;
-        let mut related = Vec::new();
-        let mut fields = Vec::new();
-        let mut notes = warnings(&self.index);
         let lang = if self.qt {
             "cpp"
         } else if belongs(row, "objc") {
@@ -319,139 +364,11 @@ impl Project {
         } else {
             "swift"
         };
-        let methods: Vec<_> = declaration_methods(row).take(513).collect();
-        let mut accessors = std::collections::HashMap::<String, Vec<Value>>::new();
-        let observed = lock(&target.accesses);
-        let descriptor = address(row).unwrap_or_default();
-        for (j, m) in methods.iter().enumerate().take(512) {
-            let name = m["selector"]
-                .as_str()
-                .or(m["synthetic_name"].as_str())
-                .or(m["name"].as_str());
-            let address = hex(&m["target"]).or_else(|| hex(&m["imp"]));
-            if let Some(name) = name.filter(|s| !s.is_empty()) {
-                let detail = if self.qt {
-                    let args = rows(&m["arguments"])
-                        .iter()
-                        .map(|a| a["ty"].as_str().unwrap_or("?"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let kind = match m["code_kind"].as_str() {
-                        Some("dispatcher") => "共享分发器",
-                        Some("method") if m["target_basis"] == "moc_forwarder" => {
-                            "按参数转发推断的入口"
-                        }
-                        Some("method") => "独立方法",
-                        _ => "仅声明",
-                    };
-                    format!("{name}({args}) · {kind}")
-                } else {
-                    m["signature"]
-                        .as_str()
-                        .or(m["kind"].as_str())
-                        .unwrap_or("method")
-                        .to_owned()
-                };
-                let mut link = json!({"kind":"method","id":format!("method:{key}:{j}"),"name":name,"parent":row["name"],"detail":detail});
-                let Some(pc) = address else {
-                    link["detail"] = json!(format!("{detail} · 未定位入口"));
-                    related.push(link);
-                    continue;
-                };
-                link["address"] = json!(pc);
-                if (row["kind"] == "objc_class" && j < rows(&row["methods"]["instance"]).len())
-                    || (key.starts_with("swift:") && m["instance"] == true)
-                {
-                    let binding = m["backing_ivar"].as_str();
-                    let accesses = observed
-                        .get(&(descriptor.clone(), pc))
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or_else(|| field_accesses(m));
-                    let mut seen = std::collections::HashSet::new();
-                    for access in accesses {
-                        let Some(field) = access["field"].as_str() else {
-                            continue;
-                        };
-                        if !seen.insert(field) {
-                            continue;
-                        }
-                        let op = if access["operation"] == "write" {
-                            "写入"
-                        } else {
-                            "读取"
-                        };
-                        let site = access["instruction"].as_str().unwrap_or_default();
-                        link["detail"] = json!(format!("{op} {field} @ {site} · {detail}"));
-                        accessors
-                            .entry(field.to_owned())
-                            .or_default()
-                            .push(link.clone());
-                    }
-                    if seen.len() > 1 {
-                        link["detail"] = json!(format!("涉及 {} 个字段 · {detail}", seen.len()));
-                    }
-                    if let Some(field) = binding.filter(|f| !seen.contains(f)) {
-                        if !seen.is_empty() {
-                            notes
-                                .push(format!("{name} 的声明存储和观察到的字段不同，请核对指令。"));
-                        }
-                        let mut declared = link.clone();
-                        declared["detail"] = json!(format!("属性声明 · {detail}"));
-                        accessors
-                            .entry(field.to_owned())
-                            .or_default()
-                            .push(declared);
-                    }
-                }
-                related.push(link);
-            }
-        }
-        drop(observed);
-        if methods.len() > 512 {
-            notes.push("仅列出前 512 个方法链接。".into());
-        }
-        if self.qt
-            && !related.iter().any(|m| m["address"].is_string())
-            && let Some(pc) = hex(&row["dispatcher"])
-        {
-            related.push(json!({"name":"qt_static_metacall","id":pc,"address":pc,"kind":"method","parent":row["name"],"detail":"共享分发器"}));
-        }
-        let ivars = rows(&row["ivars"]);
-        let alternate = if self.qt { "properties" } else { "fields" };
-        let list = if ivars.is_empty() {
-            rows(&row[alternate])
-        } else {
-            ivars
-        };
-        for (j, f) in list.iter().enumerate().take(512) {
-            let ty = f["swift_type"]
-                .as_str()
-                .or(f["type_name"]["demangled"].as_str())
-                .or(f["display_type"].as_str())
-                .or(f["decoded_type"].as_str())
-                .or(f["ty"].as_str())
-                .or(f["storage"]["kind"].as_str())
-                .unwrap_or("未解析");
-            let mut detail = ty.to_owned();
-            if let Some(offset) = f["offset"]
-                .as_u64()
-                .or_else(|| row["value_layout"]["offsets"][j].as_u64())
-            {
-                detail.push_str(&format!(" · +{offset:#x}"));
-            }
-            if let Some(size) = f["size"].as_u64() {
-                detail.push_str(&format!(" · {size} B"));
-            }
-            let links = f["name"]
-                .as_str()
-                .and_then(|name| accessors.remove(name))
-                .unwrap_or_default();
-            fields.push(json!({"kind":"field","id":format!("field:{key}:{j}"),"name":f["name"],"detail":detail,"parent":row["name"],"address":hex(&f["offset_slot"]),"size":f["size"],"accessors":links}));
-        }
-        if list.len() > 512 {
-            notes.push("仅列出前 512 个字段。".into());
-        }
+        let MemberLinks {
+            mut related,
+            fields,
+            warnings: notes,
+        } = self.member_links(target, key, row, None);
         // The runtime class and the Swift declaration can have different names.
         if !self.qt {
             for (j, other) in self.declarations().iter().enumerate() {
@@ -480,13 +397,246 @@ impl Project {
         )
     }
 
+    // The caller has checked this exact method row and PC with method().
+    // A live result can be missing from the bounded per-slice access cache.
+    pub(crate) fn method_links(
+        &self,
+        target: &Target,
+        key: MethodKey<'_>,
+        (row, method): (&Value, &Value),
+        current: Option<(&str, String, &[Value])>,
+        hits: &[Value],
+    ) -> MemberLinks {
+        let descriptor = address(row);
+        let accesses = current
+            .filter(|(group, owner, _)| key.group == *group && descriptor.as_ref() == Some(owner))
+            .map(|(_, _, accesses)| accesses)
+            .unwrap_or_default();
+        let mut links = if !hits.is_empty() && accesses.is_empty() {
+            let mut notes = warnings(&self.index);
+            notes.push("方法读写记录与所属类型或入口不匹配，仅显示原始读写记录。".into());
+            MemberLinks {
+                fields: hits.iter().take(MEMBER_LIMIT).cloned().collect(),
+                related: Vec::new(),
+                warnings: notes,
+            }
+        } else {
+            let focus = Focus {
+                index: key.index,
+                method,
+                accesses,
+                hits,
+            };
+            self.member_links(target, key.owner, row, Some(focus))
+        };
+        links.related.push(json!({"id":key.owner,"kind":key.group,"name":row["name"],"address":descriptor,"detail":"返回所属类型"}));
+        links
+    }
+
+    fn member_links(
+        &self,
+        target: &Target,
+        key: &str,
+        row: &Value,
+        focus: Option<Focus<'_>>,
+    ) -> MemberLinks {
+        let mut related = Vec::new();
+        let mut notes = warnings(&self.index);
+        let ivars = rows(&row["ivars"]);
+        let list = if ivars.is_empty() {
+            rows(&row[if self.qt { "properties" } else { "fields" }])
+        } else {
+            ivars
+        };
+        let mut page = FieldPage::new(list, focus.map_or(&[], |f| f.hits));
+        let slots = objc_slots(row);
+        let objc = slots.is_some();
+        let swift = key.starts_with("swift:");
+        let instance_count = rows(&row["methods"]["instance"]).len();
+        let instance =
+            |j: usize, m: &Value| (objc && j < instance_count) || (swift && m["instance"] == true);
+        let observed = lock(&target.accesses);
+        let needs_entries = !observed.is_empty()
+            || focus.is_some_and(|f| !f.accesses.is_empty())
+            || ivars.iter().any(|f| f["storage"].is_object());
+        let imps = if self.qt || list.is_empty() || !needs_entries {
+            HashMap::new()
+        } else {
+            unique_indices(declaration_methods(row).enumerate().filter_map(|(j, m)| {
+                if !instance(j, m) {
+                    return None;
+                }
+                let pc = if objc {
+                    hex(&m["imp"])
+                } else {
+                    hex(&m["target"]).or_else(|| hex(&m["imp"]))
+                }?;
+                (pc != "0x0").then_some((j, pc))
+            }))
+        };
+        let storage = storage_accesses(row, &page.names, &imps);
+        let descriptor = address(row).unwrap_or_default();
+        // Visit the selected row first so its fields and backlinks survive
+        // even if the other rows already fill the display budget.
+        let selected = focus.map(|f| (f.index, f.method));
+        let others = declaration_methods(row)
+            .enumerate()
+            .filter(|(j, _)| focus.is_none_or(|f| f.index != *j));
+        let mut methods_cut = false;
+        for (j, m) in selected.into_iter().chain(others) {
+            let visible = focus.is_none() && j < MEMBER_LIMIT;
+            methods_cut |= j >= MEMBER_LIMIT;
+            if j >= MEMBER_LIMIT && (self.qt || list.is_empty()) {
+                break;
+            }
+            let can_link = !list.is_empty() && instance(j, m);
+            if !visible && !can_link {
+                continue;
+            }
+            let address = method_address(m, slots.as_ref());
+            let binding = m["backing_ivar"].as_str();
+            let mut accesses = field_accesses(m);
+            if can_link
+                && let Some(pc) = &address
+                && imps.get(pc) == Some(&Some(j))
+            {
+                if let Some(f) = focus.filter(|f| f.index == j && !f.accesses.is_empty()) {
+                    accesses = f.accesses;
+                } else if !observed.is_empty()
+                    && let Some(cached) = observed
+                        .get(&(descriptor.clone(), pc.clone()))
+                        .and_then(Value::as_array)
+                {
+                    accesses = cached;
+                }
+            }
+            // Hidden methods without field evidence need no rendered JSON.
+            if !visible
+                && (address.is_none()
+                    || (binding.is_none()
+                        && accesses.is_empty()
+                        && !matches!(storage.get(&j), Some(Some(_)))))
+            {
+                continue;
+            }
+            let name = m["selector"]
+                .as_str()
+                .or(m["synthetic_name"].as_str())
+                .or(m["name"].as_str());
+            if let Some(name) = name.filter(|s| !s.is_empty()) {
+                let detail = if self.qt {
+                    let args = rows(&m["arguments"])
+                        .iter()
+                        .map(|a| a["ty"].as_str().unwrap_or("?"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let kind = match m["code_kind"].as_str() {
+                        Some("dispatcher") => "共享分发器",
+                        Some("method") if m["target_basis"] == "moc_forwarder" => {
+                            "按参数转发推断的入口"
+                        }
+                        Some("method") => "独立方法",
+                        _ => "仅声明",
+                    };
+                    format!("{name}({args}) · {kind}")
+                } else {
+                    m["signature"]
+                        .as_str()
+                        .or(m["kind"].as_str())
+                        .unwrap_or("method")
+                        .to_owned()
+                };
+                let mut link = json!({"kind":"method","id":format!("method:{key}:{j}"),"name":name,"parent":row["name"],"detail":detail});
+                let Some(pc) = address else {
+                    let note = if objc {
+                        "仅声明，未核实可执行入口"
+                    } else {
+                        "未定位入口"
+                    };
+                    link["detail"] = json!(format!("{detail} · {note}"));
+                    related.push(link);
+                    continue;
+                };
+                link["address"] = json!(pc);
+                if can_link {
+                    // Deduplicate within this method only. Other selectors can
+                    // legitimately share its address and still have their own IDs.
+                    let mut seen = HashSet::new();
+                    if let Some(Some(a)) = storage.get(&j)
+                        && m["selector"] == name
+                        && hex(&m["imp"]).as_deref() == link["address"].as_str()
+                        && binding.is_none_or(|field| field == a.field)
+                        && accesses
+                            .iter()
+                            .chain(field_accesses(m))
+                            .all(|v| a.agrees_with(v))
+                    {
+                        let field = a.field;
+                        link["detail"] = json!(a.detail(m, accesses));
+                        seen.insert(field);
+                        page.add(field, &link);
+                    }
+                    for access in accesses {
+                        let Some(field) = access["field"].as_str() else {
+                            continue;
+                        };
+                        if !seen.insert(field) {
+                            continue;
+                        }
+                        let op = if access["operation"] == "write" {
+                            "写入"
+                        } else {
+                            "读取"
+                        };
+                        let site = access["instruction"].as_str().unwrap_or_default();
+                        link["detail"] = json!(format!("{op} {field} @ {site} · {detail}"));
+                        page.add(field, &link);
+                    }
+                    if seen.len() > 1 {
+                        link["detail"] = json!(format!("涉及 {} 个字段 · {detail}", seen.len()));
+                    }
+                    if let Some(field) = binding.filter(|f| !seen.contains(f)) {
+                        if !seen.is_empty()
+                            && (j < MEMBER_LIMIT || focus.is_some_and(|f| f.index == j))
+                        {
+                            notes
+                                .push(format!("{name} 的声明存储和观察到的字段不同，请核对指令。"));
+                        }
+                        let mut declared = link.clone();
+                        declared["detail"] = json!(format!("属性声明 · {detail}"));
+                        page.add(field, &declared);
+                    }
+                }
+                if visible {
+                    related.push(link);
+                }
+            }
+        }
+        drop(observed);
+        if methods_cut {
+            notes.push(format!("所属类型仅列出前 {MEMBER_LIMIT} 个方法链接。"));
+        }
+        if self.qt
+            && focus.is_none()
+            && !related.iter().any(|m| m["address"].is_string())
+            && let Some(pc) = hex(&row["dispatcher"])
+        {
+            related.push(json!({"name":"qt_static_metacall","id":pc,"address":pc,"kind":"method","parent":row["name"],"detail":"共享分发器"}));
+        }
+        MemberLinks {
+            related,
+            fields: page.render(row, key, &mut notes),
+            warnings: notes,
+        }
+    }
+
     // Check the exact row and target before attaching even the owner link.
     // A stale bookmark must not lend fields from a different declaration.
     pub fn method(&self, key: MethodKey<'_>, pc: &str) -> Result<(&Value, &Value)> {
         let (decl, _) = self.get(key.owner)?;
         let method = declaration_methods(decl)
             .nth(key.index)
-            .filter(|m| hex(&m["target"]).or_else(|| hex(&m["imp"])).as_deref() == Some(pc))
+            .filter(|m| method_address(m, objc_slots(decl).as_ref()).as_deref() == Some(pc))
             .ok_or("当前工程中方法与入口地址不匹配")?;
         Ok((decl, method))
     }

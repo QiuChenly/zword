@@ -2,14 +2,18 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, Bookmark, BookOpen, ChevronDown, ChevronRight, Columns2, Download, File, FolderOpen, Home, Info, Keyboard, PanelLeft, PanelRight, Search, X } from 'lucide-react'
 import type { Content, Item, Request, Section, View } from './contract'
 import { Blank, CopyButton, Dialog, Glyph, IconButton, ThemeSwitch, bytes, isCode, persisted, save, sectionKeys, sections, statusText, viewLabels, type Theme, type Session } from './common'
-import { Navigator, Palette, Summary, contentStatus, functionRoute, relatedRoute, route, useWorkspaceRead, type Location, type Saved } from './Navigation'
+import { Navigator, Palette, Summary, contentStatus, functionRoute, functionSearch, relatedRoute, route, useWorkspaceRead, type Location, type Saved } from './Navigation'
 import { Listing, addressPattern } from './Listing'
+import { useAlignment, type Selection } from './assembly'
 import { useTypeHelp } from './TypeHelp'
+import { TracePanel } from './TracePanel'
+import { ImportRuntime } from './RuntimeView'
+import { LiveControls } from './LiveControls'
 
 type Props = { session: Session; open: () => void; home: () => void; switchSlice: (slice: string) => void; theme: Theme; toggle: () => void; shortcuts: () => void; notify: (msg: string) => void; onExport: (section: Section) => void }
 type LinkOrigin = { asm: boolean; line: string; index: number; text: string | null }
 function point(location: Location, reading = true, split = false) {
-  return { location, reading, split, list: { top: 0 }, code: { top: 0, left: 0 }, asm: { top: 0, left: 0 }, member: '', link: null as LinkOrigin | null }
+  return { location, reading, split, list: { top: 0 }, code: { top: 0, left: 0 }, asm: { top: 0, left: 0 }, member: '', link: null as LinkOrigin | null, selection: null as Selection | null }
 }
 type NavigationStack = { points: ReturnType<typeof point>[]; cursor: number; focus?: 'document' | 'filter' }
 // A slice switch remounts Workspace with the same Input. Closing the file releases its history.
@@ -19,11 +23,28 @@ const canSave = (raw: unknown) => Array.isArray(raw) && raw.length <= 250 && raw
 const isType = (s: Section) => sections[s].view === 'declaration'
 const itemAddress = (item?: Item) => item?.address && addressPattern.test(item.address) ? item.address : undefined
 const historyMax = 80
+function focusMember(member?: HTMLElement | null) {
+  const group = member?.closest('details')
+  if (group) group.open = true
+  member?.focus()
+}
 
+// Sessions are immutable: a new object is only created when a file is opened,
+// while slice switches keep the same session object.
+const started = new WeakSet<object>()
 export function Workspace({ session, open, home, switchSlice, theme, toggle, shortcuts, notify, onExport }: Props) {
   const { file, summary, slice } = session
+  const fresh = useRef(started.has(session))
+  started.add(session)
   const docs = useTypeHelp(summary.arch)
-  const [stack, setStack] = useState<NavigationStack>(() => histories.get(file)?.get(slice) ?? { points: [point(route('functions'))], cursor: 0 })
+  // The history of the first open lives only for that session; a reopened
+  // file starts at the function list.
+  const [stack, setStack] = useState<NavigationStack>(() => {
+    if (fresh.current) return { points: [point(route('functions'))], cursor: 0 }
+    const history = histories.get(file)?.get(slice)
+    if (history) return history
+    return { points: [point(route('functions'))], cursor: 0 }
+  })
   useEffect(() => {
     const slices = histories.get(file) ?? new Map<Session['slice'], NavigationStack>()
     slices.set(slice, { points: stack.points, cursor: stack.cursor })
@@ -48,21 +69,57 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
   const maxNav = Math.min(480, Math.floor(width * .32))
   const shownNavWidth = Math.min(navWidth, maxNav)
   const available = width - 54 - (sidebar ? shownNavWidth : 0)
-  const allowSplit = Boolean(itemAddress(item)) && view !== 'assembly' && (section === 'functions' || section === 'exports' || (item != null && isCode(item)))
+  const tracing = view === 'trace'
+  const canTrace = summary.traceBackend === 'Unicorn' && summary.arch === 'x86_64' && !!itemAddress(item) && !!item && isCode(item)
+  const allowSplit = !tracing && Boolean(itemAddress(item)) && view !== 'assembly' && (section === 'functions' || section === 'exports' || (item != null && isCode(item)))
   const splitActive = split && allowSplit
   const compact = available < (splitActive ? 1140 : 830)
   const hasMark = item && bookmarks.some(b => b.section === section && b.item.id === item.id)
   const referenceOffset = loc.referenceOffset ?? 0
   const request = { id: file.id, slice, operation: 'view', section, view, item, offset: referenceOffset } as const satisfies Request
-  const primary = useWorkspaceRead<Content & { next?: number; total?: number }>(item ? request : null)
-  const assembly = useWorkspaceRead<Content>(splitActive ? { ...request, view: 'assembly' } : null)
+  const primary = useWorkspaceRead<Content & { next?: number; total?: number }>(item && !tracing ? request : null)
   const data = primary.data
-  const showSource = Boolean(reading && data?.source)
-  const code = (showSource ? data?.source : data?.text) || ''
+  const graph = view === 'decompile' ? data?.graph : undefined
+  const waitingForGraph = splitActive && view === 'decompile' && primary.busy
+  const assembly = useWorkspaceRead<Content>(!splitActive || waitingForGraph ? null : {
+    ...request, view: 'assembly', ...(graph && item ? { graph, item: { ...item, address: graph.entry } } : {}),
+  })
+  const [breakpoint, setBreakpoint] = useState<string>()
+  const [reopened] = useState(() => histories.has(file))
+  const [debugCursor, setDebugCursor] = useState<string>()
+  // Any complete function graph in a Mach-O slice can be debugged; the debug
+  // bar never launches anything until the operator asks.
+  const lab = view === 'decompile' && graph?.entry && /^(?:macho|mach-o)$/i.test(summary.format) && canTrace ? graph.entry : undefined
+  const debugRow = lab && debugCursor ? assembly.data?.sites?.findIndex(s => s[0] === debugCursor) : undefined
+  const [imported, setImported] = useState<{location: Location; data: Content}>()
+  const live = splitActive && imported?.location === loc && graph && imported.data.graph?.artifact === graph.artifact && assembly.data?.graph?.artifact === graph.artifact ? imported.data : undefined
+  const showSource = Boolean(!live && reading && data?.source)
+  function showRuntime(result?: Content) {
+    setImported(result ? {location:loc,data:result} : undefined)
+    setFind(null)
+    setStack(prev => {
+      const points = [...prev.points]
+      points[prev.cursor] = { ...points[prev.cursor], selection:null, link:null, code:{ top:0,left:0 } }
+      return {points, cursor:prev.cursor}
+    })
+  }
+  const selection = graph && debugRow != null && debugRow >= 0 ? {side:'asm' as const, row:debugRow, artifact:graph.artifact} : here.selection
+  const alignment = useAlignment(live ?? data, assembly.data, showSource, selection, selection => {
+    setDebugCursor(undefined)
+    setStack(prev => {
+      if (prev.points[prev.cursor] !== here) return prev
+      const points = [...prev.points]
+      points[prev.cursor] = { ...here, selection }
+      return { points, cursor: prev.cursor }
+    })
+  })
+  const code = live?.text ?? ((showSource ? data?.source : data?.text) || '')
   const navTitle = loc.bookmarks ? '书签' : sections[section].title
   const tabOptions = (Object.keys(viewLabels) as View[]).filter(v => {
     if (!item) return false
-    if (v === 'declaration') return isType(section) && !isCode(item)
+    if (v === 'trace') return canTrace
+    if (v === 'declaration') return isType(section) && (item.kind === section || (section === 'classes' && item.kind === 'class'))
+    if (v === 'assembly' && item.kind === 'instruction') return true
     if (v === 'bytes' || v === 'references') return Boolean(itemAddress(item)) || v === view
     return v === view || Boolean(itemAddress(item)) && (!isType(section) || isCode(item))
   })
@@ -84,15 +141,24 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
   useEffect(() => { docs.dismiss() }, [here, reading, splitActive, dialog, docs.dismiss])
   useEffect(() => {
     if (stack.focus === 'filter') document.querySelector<HTMLInputElement>('.nav-search input')?.focus()
-    if (stack.focus === 'document') documentPane.current?.focus({ preventScroll: true })
+    if (stack.focus === 'document') {
+      documentPane.current?.focus({ preventScroll: true })
+      // Open once on history traversal. A late response must respect Escape.
+      if (here.member && compact) setDialog('inspector')
+    }
   }, [stack.focus, loc])
+  useEffect(() => {
+    if (dialog !== 'inspector' || !here.member || !data) return
+    const modal = document.activeElement?.closest('dialog[open]')
+    focusMember(modal?.querySelector<HTMLElement>(`[data-member="${CSS.escape(here.member)}"]`))
+  }, [dialog, here, data])
   useEffect(() => {
     const pane = documentPane.current
     // The user may have started typing or moved to another control while loading.
     if (!pane || document.activeElement !== pane) return
     const origin = here.link
     const right = origin?.asm && splitActive
-    if (right ? assembly.busy : primary.busy) return
+    if (right ? waitingForGraph || assembly.busy : primary.busy) return
     const scope = right ? assemblyPane.current : pane.querySelector('.pane')
     if (origin) {
       const row = scope?.querySelector(`[data-line="${origin.line}"]`)
@@ -103,7 +169,7 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
       }
     }
     const member = here.member && pane.querySelector<HTMLElement>(`[data-member="${CSS.escape(here.member)}"]`)
-    if (member) member.focus()
+    if (member) focusMember(member)
     else scope?.querySelector<HTMLElement>('.code-scroll')?.focus({ preventScroll: true })
   }, [here, data, primary.busy, assembly.busy, splitActive])
   const step = (d: number) => {
@@ -133,17 +199,36 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
     navigate(next, false, next.item ? 'document' : 'filter')
   }, [here, navigate, notify])
   const jump = useCallback((target: string | Item, origin?: HTMLButtonElement) => {
+    // Declaration addresses arrive as host items. Plain inline text is a name,
+    // even if it resembles a generated address. Palette input stays unrestricted.
+    if (typeof target === 'string' && loc.view === 'declaration' && origin) {
+      follow(functionSearch(target), '', origin)
+      return
+    }
     const next = typeof target === 'string' ? functionRoute(target) : relatedRoute(loc, target)
     if (next) follow(next, '', origin)
   }, [follow, loc])
   const locate = useCallback((query: string) => { setFind({ query, pane: 'code' }); setDialog(null) }, [])
+  // Opening the ASM pane for a debug cursor must be idempotent: launch and
+  // the first stop cursor arrive together from the same render pass.
+  function showSplit() {
+    setFind(null)
+    setStack(old => {
+      const current = old.points[old.cursor]
+      if (!current || current.split) return old
+      const points = [...old.points]
+      points[old.cursor] = { ...current, split: true }
+      return { points, cursor: old.cursor }
+    })
+  }
   function updateView(toggle: 'split' | 'reading') {
-    if (toggle === 'reading' || find?.pane === 'asm') setFind(null)
+    if (toggle === 'reading' || find?.pane === 'asm' || live) setFind(null)
+    if (live && toggle === 'split') setImported(undefined)
     setStack(old => {
       const points = [...old.points]
       const current = points[old.cursor]
       points[old.cursor] = toggle === 'split'
-        ? { ...current, split: !current.split }
+        ? { ...current, split: !current.split, ...(live ? {selection:null,code:{top:0,left:0}} : {}) }
         : { ...current, reading: !current.reading, code: { top: 0, left: 0 }, link: null }
       return { points, cursor: old.cursor }
     })
@@ -191,7 +276,7 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
   })
   const inspector = <Inspector data={data} location={loc} link={follow} locate={locate} code={code} />
   const setPane = (size: number) => { const n = Math.round(Math.min(maxNav, Math.max(210, size))); setNavWidth(n); save('navigator', n) }
-  const label = showSource ? '近源码' : data?.language || viewLabels[view]
+  const label = live ? '路径重建' : showSource ? '近源码' : data?.language || viewLabels[view]
   return <>
     <header className="topbar work-top">
       <button className="logo-button" title="返回首页" aria-label="返回首页" onClick={home}><img src="/zword.svg" alt=""/><Home/></button>
@@ -199,7 +284,7 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
       <IconButton label="前进  ⌘]" disabled={stack.cursor === stack.points.length - 1} onClick={() => step(1)}><ArrowRight /></IconButton>
       <span className="bar-sep" />
       <button className="file-name" title={file.path} onClick={() => setDialog('info')}><File/><b>{file.name}</b></button>
-      {file.slices.length > 1 ? <span className="arch-picker"><select aria-label="切换目标架构" autoFocus={histories.has(file)} value={slice} onChange={e => switchSlice(e.target.value)}>
+      {file.slices.length > 1 ? <span className="arch-picker"><select aria-label="切换目标架构" autoFocus={reopened} value={slice} onChange={e => switchSlice(e.target.value)}>
         {file.slices.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
       </select><ChevronDown /></span> : <span className="chip">{summary.arch}</span>}
       <button className="palette-trigger" onClick={() => setDialog('palette')} title="快速跳转  ⌘K"><Search/><span>跳转到函数或地址</span><kbd>⌘ K</kbd></button>
@@ -228,26 +313,37 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
           {item && <div className="crumb-tools">
             {item.address && <span className="address" title={item.address}>{item.address}<CopyButton value={item.address} label="复制地址" notify={notify}/></span>}
             <IconButton label={hasMark ? '移除书签  ⌘D' : '添加书签  ⌘D'} aria-pressed={Boolean(hasMark)} onClick={toggleMark}><Bookmark fill={hasMark ? 'currentColor' : 'none'}/></IconButton>
-            {allowSplit && <IconButton label="并排查看指令  ⌘J" aria-pressed={splitActive} onClick={() => updateView('split')}><Columns2/></IconButton>}
-            <IconButton label="显示或隐藏检查器" aria-pressed={details && !compact} onClick={() => compact ? setDialog('inspector') : setDetails(!details)}><PanelRight/></IconButton>
+            {allowSplit && <button className="asm-toggle" title="并排查看指令  ⌘J" aria-label="ASM 对照 · 并排查看指令  ⌘J" aria-pressed={splitActive} onClick={() => updateView('split')}><Columns2/>ASM 对照</button>}
+            {!tracing && <IconButton label="显示或隐藏检查器" aria-pressed={details && !compact} onClick={() => compact ? setDialog('inspector') : setDetails(!details)}><PanelRight/></IconButton>}
           </div>}
         </div>
         {!item ? <Summary session={session} navigate={navigate} openAddress={jump}/> : <>
           <div className="tabs" role="navigation" aria-label="视图">{tabOptions.map(key => <button key={key} aria-current={key === view ? 'page' : undefined} onClick={() => navigate({ ...loc, view: key, referenceOffset: 0 })}>{viewLabels[key]}</button>)}</div>
+          {lab && <LiveControls id={file.id} slice={slice} entry={lab} breakpoint={breakpoint} onBreak={setBreakpoint}
+            onCursor={pc => { setDebugCursor(pc); if (pc) showSplit() }}
+            onSplit={showSplit}/>}
           <div className={`panes ${splitActive ? 'two' : ''} ${available < 740 ? 'stacked' : ''}`}>
             <div className="documents" onMouseOver={docs.hover} onMouseLeave={docs.leave} onPointerDown={docs.dismiss}>
-              <div className="pane">{data && code ? <Listing key={`${stack.cursor}:${item.id}:${view}:${showSource}`} data={data} text={code} label={label} go={jump} onField={locate} position={here.code} font={font} find={find?.pane === 'code' ? find : null} notify={notify}>
+              <div className="pane">{tracing ? canTrace && item.address
+                ? <TracePanel key={`${file.id}:${slice}:${item.address}`} id={file.id} slice={slice} binaryId={summary.binaryId} address={item.address}
+                    onSite={address => jump({ kind:'instruction', id:`trace:${address}`, address, name:address })}/>
+                : <Blank text="该切片没有可用的模拟模块。请切回伪代码。"/>
+                : data && code ? <Listing key={`${stack.cursor}:${item.id}:${view}:${showSource}:${!!live}`} data={live ?? data} text={code} alignment={alignment?.code} declaration={view === 'declaration'} label={label} go={jump} onField={locate} position={here.code} font={font} find={find?.pane === 'code' ? find : null} notify={notify}>
                 {(referenceOffset > 0 || data.next != null) && <div className="reference-pager">
                   <IconButton label="上一页关联" disabled={referenceOffset === 0} onClick={() => navigate({ ...loc, referenceOffset: Math.max(0, referenceOffset - 128) })}><ArrowLeft /></IconButton>
                   <span>{Math.floor(referenceOffset / 128) + 1}{data.total != null ? ` / ${Math.ceil(data.total / 128)}` : ''}</span>
                   <IconButton label="下一页关联" disabled={data.next == null || data.next <= referenceOffset} onClick={() => navigate({ ...loc, referenceOffset: data.next })}><ArrowRight /></IconButton>
                 </div>}
-                {data.source && <button className="subtle source-swap" title="在类型化表达式与底层伪代码之间切换" onClick={() => updateView('reading')}>{showSource ? '查看原生' : '近源码'}</button>}
+                {live && <button className="subtle source-swap" onClick={() => showRuntime()}>返回静态</button>}
+                {!live && data.source && <button className="subtle source-swap" title="在类型化表达式与底层伪代码之间切换" onClick={() => updateView('reading')}>{showSource ? '查看原生' : '近源码'}</button>}
               </Listing> : <Blank busy={primary.busy} text={primary.error || (primary.busy ? '正在读取…' : (data?.warnings?.[0] || '当前视图没有结果'))} retry={primary.error ? primary.retry : undefined} />}</div>
-              {splitActive && <div className="pane" ref={assemblyPane}>{assembly.data?.text ? <Listing key={`asm:${item.id}`} data={assembly.data} text={assembly.data.text} label="汇编指令" go={jump} onField={locate} position={here.asm} font={font} find={find?.pane === 'asm' ? find : null} notify={notify}/>
-                : <Blank busy={assembly.busy} text={assembly.error || (assembly.busy ? '正在读取指令…' : '没有指令')} retry={assembly.error ? assembly.retry : undefined}/>}</div>}
+              {splitActive && <div className="pane" ref={assemblyPane}>{assembly.data?.text ? <Listing key={`asm:${stack.cursor}:${item.id}`} data={assembly.data} text={assembly.data.text} alignment={alignment?.asm} breakpoint={breakpoint} onBreak={lab ? setBreakpoint : undefined} label={assembly.data.graph ? '函数 ASM' : '顺序指令 · 可跨函数'} go={jump} onField={locate} position={here.asm} font={font} find={find?.pane === 'asm' ? find : null} notify={notify}>
+                {graph && assembly.data.graph && <ImportRuntime binaryId={summary.binaryId} assembly={assembly.data} apply={showRuntime} notify={notify}/>}
+                {graph && showSource && !alignment && <button className="subtle source-swap" title="近源码没有逐行地址，切换到原生伪代码对照" onClick={() => updateView('reading')}>原生行定位</button>}
+              </Listing>
+                : <Blank busy={assembly.busy || waitingForGraph} text={assembly.error || (assembly.busy || waitingForGraph ? '正在读取指令…' : '没有指令')} retry={assembly.error ? assembly.retry : undefined}/>}</div>}
             </div>
-            {details && !compact && <aside className="inspector" key={`${section}:${item.id}:${view}:${referenceOffset}:${showSource}`}><header><h3>检查器</h3><IconButton label="收起检查器" onClick={() => setDetails(false)}><X/></IconButton></header>{inspector}</aside>}
+            {!tracing && details && !compact && <aside className="inspector" key={`${section}:${item.id}:${view}:${referenceOffset}:${showSource}`}><header><h3>检查器</h3><IconButton label="收起检查器" onClick={() => setDetails(false)}><X/></IconButton></header>{inspector}</aside>}
           </div>
         </>}
       </main>
@@ -270,24 +366,40 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
 function Inspector({ data, location, link, locate, code }: { data?: Content; location: Location; link: (next: Location, member: string) => void; locate: (v: string) => void; code: string }) {
   const fields = data?.fields ?? []
   const related = data?.related ?? []
+  const parameters = data?.parameters ?? []
+  const roles: Record<string, string> = { record:'结构体指针', outputSlot:'间接写入', inout:'读写', input:'读取', output:'写入', ptr:'指针', selector:'分支选择', checkedValue:'比较', storedValue:'写入值', forwarded:'转发', arg:'用途未定' }
   return <div className="inspector-body scroll">
     {data?.warnings?.map((w, i) => <p className="warning" key={i}>{w}</p>)}
+    {!!parameters.length && <section><h4>参数用途推断<small>{parameters.length}</small></h4>
+      {parameters.map(p => <details className="parameter" key={p.register}>
+        <summary><b>{p.name}</b> · {Object.hasOwn(roles, p.role) ? roles[p.role] : '原型参数'}<small>{p.register.toUpperCase()} · {p.conflict ? '类型证据冲突' : p.type || '类型未确定'}</small></summary>
+        {!p.facts.length && <small>仅确认入口参数位置</small>}
+        {p.facts.map(({ address, detail }, i) => {
+          const id = `parameter:${p.register}:${i}`
+          if (!address || !addressPattern.test(address)) return <small key={id}>{detail}</small>
+          const site = { kind: 'instruction', id, name: detail, address }
+          const next = relatedRoute(location, site)
+          return <button className="member field" key={id} data-member={id} disabled={!next} onClick={() => next && link(next, id)}><span><b>{address}</b><small>{detail}</small></span><ChevronRight/></button>
+        })}
+      </details>)}
+    </section>}
     {[{ title: '字段', rows: fields }, { title: '关联条目', rows: related }].map(group => group.rows.length > 0 && <section key={group.title}><h4>{group.title}<small>{group.rows.length}</small></h4>
       {group.rows.map((r, i) => {
         const next = relatedRoute(location, r)
         const action = !next ? '在当前内容中查找' : !next.item ? '按名称查找函数' : `跳转到${viewLabels[next.view]}`
         const hint = next ? `${action} · ⌘[ 返回` : action
+        const hasEvidence = r.accessors?.some(link => link.kind === 'instruction')
         return <div key={`${r.id}:${i}`}>
-          <button className="member" data-member={r.id} disabled={!next && !code} title={[r.name,r.detail,next?.item?.address || r.address,hint].filter(Boolean).join('\n')} onClick={() => next ? link(next, r.id) : locate(r.name)}>
+          <button className={r.kind === 'field' ? 'member field' : 'member'} data-member={r.id} disabled={!next && !code} title={[r.name,r.detail,next?.item?.address || r.address,hint].filter(Boolean).join('\n')} onClick={() => next ? link(next, r.id) : locate(r.name)}>
             <Glyph kind={r.kind}/><span><b>{r.name}</b><small>{next && !next.item ? action : r.detail || next?.item?.address || r.address}</small></span>{next?.item ? <ChevronRight/> : <Search/>}
           </button>
-          {!!r.accessors?.length && <div role="group" aria-label={`${r.name} 的访问方法`} style={{ display:'flex', flexWrap:'wrap', paddingLeft:22, gap:2 }}>
+          {!!r.accessors?.length && <div role="group" aria-label={`${r.name} 的${hasEvidence ? '访问方法与类型证据' : '访问方法'}`} style={{ display:'flex', flexWrap:'wrap', paddingLeft:22, gap:2 }}>
             {r.accessors.map(method => {
               const destination = relatedRoute(location, method)
               if (!destination) return null
               // The same method can also appear under other fields and in the related list.
               const member = JSON.stringify([r.id, method.id])
-              const label = destination.item ? '跳转到方法' : '按名称查找函数'
+              const label = destination.view === 'assembly' ? '跳转到汇编' : destination.item ? '跳转到方法' : '按名称查找函数'
               return <button key={member} data-member={member} className="subtle" style={{ maxWidth:'100%' }} title={[method.name, method.detail, method.address, `${label} · ⌘[ 返回`].filter(Boolean).join('\n')} onClick={() => link(destination, member)}>
                 <span style={{ overflow:'hidden', textOverflow:'ellipsis' }}>{method.name}</span>{destination.item ? <ChevronRight/> : <Search/>}
               </button>
@@ -295,6 +407,6 @@ function Inspector({ data, location, link, locate, code }: { data?: Content; loc
           </div>}
         </div>
       })}</section>)}
-    {fields.length + related.length === 0 && <Blank text={data ? '暂无可关联的字段或方法' : '等待视图数据'} />}
+    {fields.length + related.length + parameters.length === 0 && <Blank text={data ? '暂无可关联的字段或方法' : '等待视图数据'} />}
   </div>
 }

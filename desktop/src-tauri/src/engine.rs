@@ -24,6 +24,8 @@ pub struct Engine {
     pub bin: PathBuf,
     pub work: PathBuf,
     pub store: PathBuf,
+    pub trace: Arc<crate::trace::Client>,
+    pub lab: Option<Arc<crate::live::Lab>>,
 }
 
 impl Engine {
@@ -41,6 +43,8 @@ impl Engine {
         // Zword creates its own private store and enforces its path trust policy.
         Ok(Self {
             bin,
+            trace: Arc::new(crate::trace::Client::local()?),
+            lab: crate::live::Lab::local().map(Arc::new),
             store: work.join("store"),
             work,
         })

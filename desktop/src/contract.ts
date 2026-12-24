@@ -7,14 +7,16 @@ export type Slice = { id: string; name: string; size?: number }
 export type Input = { id: string; name: string; path: string; size: number; slices: Slice[] }
 export type Item = { id: string; name: string; address?: string; kind: string; detail?: string; parent?: string; size?: number; accessors?: Item[] }
 export type Page = { items: Item[]; total: number; next?: number; status?: string; warnings?: string[] }
-export type Overview = { name: string; arch: string; format: string; binaryId: string; status: string; counts: Record<string, number>; warnings: string[]; entry?: string }
-export type Content = { title: string; address?: string; text: string; language: string; status: string; warnings: string[]; related: Item[]; fields?: Item[]; source?: string; sourceBasis?: string | null }
+export type Overview = { name: string; arch: string; format: string; traceBackend?: string; binaryId: string; status: string; counts: Record<string, number>; warnings: string[]; entry?: string }
+export type GraphPin = { entry: string; artifact: string; blocks: number; instructions: number; status: string }
+export type Parameter = { name: string; register: string; role: string; type?: string | null; conflict: boolean; facts: { address?: string | null; detail: string }[] }
+export type Content = { title: string; address?: string; text: string; language: string; status: string; warnings: string[]; related: Item[]; fields?: Item[]; source?: string; sourceBasis?: string | null; graph?: GraphPin | null; sites?: string[][]; parameters?: Parameter[] }
 export type Section = 'functions'|'strings'|'classes'|'swift'|'objc'|'qt'|'imports'|'exports'|'segments'
-export type View = 'decompile'|'assembly'|'references'|'callers'|'callees'|'ir'|'bytes'|'declaration'
+export type View = 'decompile'|'assembly'|'references'|'callers'|'callees'|'ir'|'bytes'|'declaration'|'trace'
 // For prepare/export, send a monotonically increasing taskId within this input.
 // Cancel that action with the same id, slice and taskId, plus scope. Omitting both
 // scope and taskId cancels every in-flight operation on the input, across slices.
-export type Request = { id: string; slice?: string; operation: 'prepare'|'list'|'view'|'export'|'cancel'; scope?: 'prepare'|'export'; taskId?: number; section?: Section; view?: View; item?: Item; query?: string; offset?: number; limit?: number; method?: string }
+export type Request = { id: string; slice?: string; operation: 'prepare'|'list'|'view'|'export'|'cancel'|'trace'|'debug'; scope?: 'prepare'|'export'; taskId?: number; section?: Section; view?: View; item?: Item; query?: string; offset?: number; limit?: number; method?: string; graph?: GraphPin }
 // invoke<Input>('open_input', {path}) path is a dropped native file path or null for the native picker.
 // invoke<Overview | Page | Content | string>('analyze', {request: Request})
 // prepare -> Overview, list -> Page, view -> Content, export -> string (saved folder; native picker), cancel -> string.
