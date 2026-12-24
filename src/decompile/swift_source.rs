@@ -155,7 +155,10 @@ fn rewrite(
         raw_callees,
     };
     let mut origins = std::mem::take(&mut function.origins);
-    let result = rewrite_all(&working, header_index, &facts, &mut origins, function.insns.len() as u32);
+    let mut result = rewrite_all(&working, header_index, &facts, &mut origins, function.insns.len() as u32);
+    if let Some(lines) = result.as_mut() {
+        inline_selector_slots(lines, &mut origins);
+    }
     function.origins = origins;
     result
 }
@@ -1075,6 +1078,25 @@ fn reassigned_names(lines: &[SourceLine]) -> BTreeSet<String> {
 /// (`LaunchOS.AppItem` → `AppItem`, `LaunchOS.Outer.Inner` →
 /// `Outer.Inner`; a single component is kept).
 fn short_type_path(path: &str) -> String {
+    // A generic type path keeps its arguments intact: the dots inside
+    // `<...>` are not module separators (`Array<FixtureApp.Item>`
+    // stays whole; `FixtureApp.Array<FixtureApp.Item>` drops only the
+    // leading module).
+    let first_dot = path.find('.');
+    if let Some(dot) = first_dot
+        && path.starts_with("__C.")
+    {
+        return path[dot + 1..].to_owned();
+    }
+    if let Some(lt) = path.find('<') {
+        // The module (when present) precedes the first `<`; drop the
+        // module prefix before it if there is one, keep the rest.
+        let head = &path[..lt];
+        if let Some(dot) = head.find('.') {
+            return path[dot + 1..].to_owned();
+        }
+        return path.to_owned();
+    }
     let parts: Vec<&str> = path.split('.').collect();
     if parts.len() >= 2 && parts[0] != "__C" {
         parts[1..].join(".")
@@ -1294,7 +1316,189 @@ fn rewrite_all(
     }
     flush_opaque(&mut out, &mut opaque_run, origins);
     fold_allocated_initializers(&mut out, origins);
+    drop_dead_selector_bindings(&mut out, origins);
     Some(out)
+}
+
+/// Drop `let <name> = #selector(...)` / `let <name> = Selector("...")`
+/// lines whose `<name>` no other surviving line mentions: the selector-ref
+/// load into a dead local is not a Swift statement. The dropped line's
+/// origins move onto the next surviving line (or the nearest earlier one
+/// at the end of the table), so every instruction the C line cited stays
+/// cited.
+fn drop_dead_selector_bindings(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    // Index → binding name, for the selector-binding lines.
+    let mut bindings: BTreeMap<usize, String> = BTreeMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(name) = selector_binding(line) {
+            bindings.insert(index, name);
+        }
+    }
+    if bindings.is_empty() {
+        inline_selector_slots(lines, origins);
+        return;
+    }
+    // Each binding is live when another surviving line (not a dropped
+    // binding) mentions its name as a word; a mention inside another dead
+    // binding only keeps that one alive, so the fixed point drops the
+    // whole dead chain.
+    let mut dead: BTreeSet<usize> = BTreeSet::new();
+    loop {
+        let mut next_dead: BTreeSet<usize> = BTreeSet::new();
+        for (&index, name) in &bindings {
+            if dead.contains(&index) || !is_decl_name(name) {
+                continue;
+            }
+            let used = lines.iter().enumerate().any(|(other, line)| {
+                other != index && !dead.contains(&other) && contains_word(&line.text, name)
+            });
+            if !used {
+                next_dead.insert(index);
+            }
+        }
+        if next_dead.is_empty() {
+            break;
+        }
+        dead.extend(next_dead);
+    }
+    if dead.is_empty() {
+        inline_selector_slots(lines, origins);
+        return;
+    }
+    let header_index = lines.iter().position(|line| is_function_header(&line.text));
+    let mut pending: Vec<OriginId> = Vec::new();
+    let mut kept: Vec<SourceLine> = Vec::with_capacity(lines.len());
+    for (index, line) in std::mem::take(lines).into_iter().enumerate() {
+        if dead.contains(&index) {
+            pending.extend(line_origins(&line));
+            continue;
+        }
+        let mut line = line;
+        if Some(index) != header_index {
+            attach_pending(&mut line, &mut pending, origins);
+        }
+        kept.push(line);
+    }
+    if !pending.is_empty() {
+        let origin = fold(origins, &pending);
+        if let Some(target) = kept.iter_mut().rev().find(|line| !line.tokens.is_empty()) {
+            target.tokens.push(empty_token(origin));
+        }
+    }
+    *lines = kept;
+    inline_selector_slots(lines, origins);
+}
+
+/// Selector values spilled to a stack slot and reloaded
+/// (`(rsp - 0x70).pointee = #selector(handleTogglesChanged)` then
+/// `v133.setAction((rsp - 0x70).pointee)`): the store is compiler
+/// bookkeeping for a compile-time selector reference; replace every later
+/// read of the slot with the selector expression and drop the store line.
+fn inline_selector_slots(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    use std::collections::BTreeMap;
+    let mut stores: Vec<(String, String, usize)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let text = line.text.trim();
+        let Some((lhs, rhs)) = text.split_once(" = ") else {
+            continue;
+        };
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        if !rhs.starts_with("#selector(") && !rhs.starts_with("Selector(\"") {
+            continue;
+        }
+        let Some(inner) = lhs.strip_prefix("(rsp - 0x").or_else(|| lhs.strip_prefix("(sp - 0x")) else {
+            continue;
+        };
+        let Some(hex) = inner.strip_suffix(").pointee") else {
+            continue;
+        };
+        let base = if lhs.starts_with("(sp") { "sp" } else { "rsp" };
+        let key = format!("({base} - 0x{hex}).pointee");
+        if stores.iter().any(|(k, _, _)| k == &key) {
+            stores.push((key, rhs.to_owned(), index));
+        } else {
+            stores.push((key, rhs.to_owned(), index));
+        }
+    }
+    if stores.is_empty() {
+        return;
+    }
+    // Only slots written with one consistent selector expression.
+    let mut unique: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    for (key, value, index) in &stores {
+        match unique.get(key) {
+            Some((existing, _)) if existing != value => conflicts.push(key.clone()),
+            _ => {
+                unique.entry(key.clone()).or_insert((value.clone(), *index));
+            }
+        }
+    }
+    for key in &conflicts {
+        unique.remove(key);
+    }
+    if unique.is_empty() {
+        return;
+    }
+    let mut dropped: BTreeMap<usize, Vec<OriginId>> = BTreeMap::new();
+    for (key, (value, store_index)) in &unique {
+        let mut replaced_any = false;
+        for (index, line) in lines.iter_mut().enumerate() {
+            if index == *store_index || !line.text.contains(key.as_str()) {
+                continue;
+            }
+            // Never rewrite another store of the same slot.
+            let trimmed = line.text.trim();
+            if trimmed.starts_with(key.as_str()) && trimmed.contains(" = ") {
+                continue;
+            }
+            if !line.text.contains(key.as_str()) {
+                continue;
+            }
+            replaced_any = true;
+            line.text = line.text.replace(key.as_str(), value);
+        }
+        let _ = replaced_any;
+        dropped.insert(*store_index, Vec::new());
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    let mut pending: Vec<OriginId> = Vec::new();
+    let mut kept: Vec<SourceLine> = Vec::with_capacity(lines.len());
+    for (index, line) in std::mem::take(lines).into_iter().enumerate() {
+        if dropped.contains_key(&index) {
+            pending.extend(line_origins(&line));
+            continue;
+        }
+        let mut line = line;
+        attach_pending(&mut line, &mut pending, origins);
+        kept.push(line);
+    }
+    if !pending.is_empty() {
+        let origin = fold(origins, &pending);
+        if let Some(target) = kept.iter_mut().rev().find(|line| !line.tokens.is_empty()) {
+            target.tokens.push(empty_token(origin));
+        }
+    }
+    *lines = kept;
+}
+
+/// The local name of a `let <name> = #selector(...)` /
+/// `let <name> = Selector("...")` line (also `var`); `None` for any other
+/// line.
+fn selector_binding(line: &SourceLine) -> Option<String> {
+    let trimmed = line.text.trim();
+    let rest = trimmed
+        .strip_prefix("let ")
+        .or_else(|| trimmed.strip_prefix("var "))?;
+    let (name, rhs) = rest.split_once(" = ")?;
+    let name = name.trim();
+    let rhs = rhs.trim().trim_end_matches(';').trim_end();
+    let is_selector = (rhs.starts_with("#selector(") && rhs.ends_with(')'))
+        || (rhs.starts_with("Selector(\"") && rhs.ends_with("\")"));
+    (is_selector && !name.is_empty()).then(|| name.to_owned())
 }
 
 /// Whether a printed line is the emitter's opaque-instruction placeholder.
@@ -1641,6 +1845,14 @@ fn swift_header(
     text.push('(');
     text.push_str(&params.join(", "));
     text.push(')');
+    // The symbol's normalized signature tail (`(types) async throws -> R`)
+    // states the effect clauses the demangler printed before the arrow;
+    // the header carries them between the parameter list and the result.
+    let effect = symbol.effect_clause();
+    if !effect.is_empty() && effect.len() <= 32 {
+        text.push(' ');
+        text.push_str(&effect);
+    }
     if let Some(result) = swift_result(symbol) {
         text.push_str(" -> ");
         text.push_str(&result);
@@ -1829,7 +2041,7 @@ fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Fac
         }
     }
     let rewritten = rewrite_expression(core, facts);
-    if is_implicit_rewritten_statement(&rewritten) {
+    if is_implicit_rewritten_statement(&rewritten) || is_bare_swift_arc_statement(&rewritten) {
         return LineOutcome::Drop;
     }
     LineOutcome::Keep(format!("{indent}{rewritten}"))
@@ -1999,19 +2211,134 @@ fn is_implicit_statement(core: &str) -> bool {
 /// not spell these runtime lifetime/access calls, and their result is not
 /// used. A used or assigned result is not a bare statement and stays.
 fn is_noisy_swift_runtime_statement(core: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
+    const PREFIXES: [&str; 10] = [
         "Swift.beginAccess(",
         "Swift.endAccess(",
         "Swift.retain(",
+        "Swift.retain_n(",
         "Swift.release(",
+        "Swift.release_n(",
+        "Swift.retainAutoreleasedReturnValue(",
         "Swift.bridgeObjectRetain(",
         "Swift.bridgeObjectRelease(",
+        "Swift.unknownObjectRelease(",
     ];
     let Some(prefix) = PREFIXES.iter().find(|prefix| core.starts_with(**prefix)) else {
         return false;
     };
     let rest = &core[prefix.len()..];
     matching_close(rest).is_some_and(|len| prefix.len() + len == core.len())
+}
+
+/// The argument of a Swift ARC runtime call (`Swift.release(x)`,
+/// `Swift.retain(x)`, `Swift.retainAutoreleasedReturnValue(x)`,
+/// `Swift.bridgeObjectRetain(x)`, `Swift.bridgeObjectRelease(x)`): the
+/// call that spans all of `text` and takes one simple identifier or chain
+/// (`v140`, `v3.field`, `self.window`). `None` for any other call.
+fn swift_arc_call_argument(text: &str) -> Option<&str> {
+    const CALLS: [&str; 7] = [
+        "Swift.release(",
+        "Swift.release_n(",
+        "Swift.retain(",
+        "Swift.retain_n(",
+        "Swift.retainAutoreleasedReturnValue(",
+        "Swift.bridgeObjectRetain(",
+        "Swift.bridgeObjectRelease(",
+    ];
+    let text = text.trim();
+    let prefix = CALLS.iter().find(|call| text.starts_with(**call))?;
+    let open = prefix.len() - 1;
+    let close = open + 1 + matching_close(&text[open + 1..])?;
+    if close != text.len() {
+        return None;
+    }
+    let arg = text[open + 1..close - 1].trim();
+    (!arg.is_empty() && is_simple_chain(arg)).then_some(arg)
+}
+
+/// Whether a rewritten statement is a bare `Swift.release(x)` /
+/// `Swift.retain(x)` / `Swift.retainAutoreleasedReturnValue(x)` call with
+/// a simple value argument: compiler ARC bookkeeping, not a Swift
+/// statement (a self-assignment `v3 = Swift.release(v3)` drops too). An
+/// assigned declaration (`let v2 = Swift.retain(v3)`) and an expression
+/// the value is used in (`Swift.foo(Swift.release(v140))`, `x = wrapper`)
+/// keep their shape with the wrapper unwrapped.
+fn is_bare_swift_arc_statement(text: &str) -> bool {
+    if swift_arc_call_argument(text).is_some() {
+        return true;
+    }
+    if let Some((lhs, rhs)) = split_top_level_assign(text) {
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        return is_simple_chain(lhs) && swift_arc_call_argument(rhs) == Some(lhs);
+    }
+    false
+}
+
+/// Unwrap `Swift.release(x)` / `Swift.retain(x)` /
+/// `Swift.retainAutoreleasedReturnValue(x)` around a simple identifier or
+/// chain wherever it appears as a complete call inside `text`:
+/// `Self.foo(Swift.release(v140))` → `Self.foo(v140)`. A call whose
+/// argument is a compound expression, or whose parentheses do not close,
+/// is kept.
+fn unwrap_swift_arc_calls(text: &str) -> String {
+    if text.len() > MAX_LINE || !text.contains("Swift.") {
+        return text.to_owned();
+    }
+    // A bare ARC statement (or a self-assignment `v3 = Swift.release(v3)`)
+    // is dropped by the caller, not unwrapped into `v3 = v3`.
+    if is_bare_swift_arc_statement(text) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(offset) = text[cursor..].find("Swift.") {
+        let start = cursor + offset;
+        // The call must start at a token boundary (not inside another
+        // identifier).
+        let boundary = start == 0
+            || !(text.as_bytes()[start - 1].is_ascii_alphanumeric()
+                || text.as_bytes()[start - 1] == b'_'
+                || text.as_bytes()[start - 1] == b'.');
+        if !boundary {
+            out.push_str(&text[cursor..start + "Swift.".len()]);
+            cursor = start + "Swift.".len();
+            continue;
+        }
+        let rest = &text[start..];
+        let Some(open_at) = rest.find('(') else {
+            break;
+        };
+        let call_name = &rest[..open_at];
+        let is_wrapper = matches!(
+            call_name,
+            "Swift.release"
+                | "Swift.retain"
+                | "Swift.retainAutoreleasedReturnValue"
+        );
+        if !is_wrapper {
+            out.push_str(&text[cursor..start + "Swift.".len()]);
+            cursor = start + "Swift.".len();
+            continue;
+        }
+        let Some(len) = matching_close(&rest[open_at + 1..]) else {
+            out.push_str(&text[cursor..start + "Swift.".len()]);
+            cursor = start + "Swift.".len();
+            continue;
+        };
+        let close = open_at + 1 + len;
+        let arg = rest[open_at + 1..close - 1].trim();
+        if arg.is_empty() || !is_simple_chain(arg) {
+            out.push_str(&text[cursor..start + "Swift.".len()]);
+            cursor = start + "Swift.".len();
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(arg);
+        cursor = start + close;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// A printed outlined value-witness operation (`Representation_consume`,
@@ -2286,6 +2613,12 @@ fn rewrite_expression(text: &str, facts: &Facts<'_>) -> String {
     let out = collapse_string_bridges(&out);
     let out = collapse_initializer_calls(&out);
     let out = collapse_metadata_casts(&out);
+    // A remaining retain/release wrapper around a value inside an
+    // expression (`Self.foo(Swift.retain(v1))`, `Swift.retain(v1)` alone):
+    // the pass-through wrappers hide ownership, so the value is shown.
+    // `Swift.release` is dropped only around a simple value (the call is
+    // implicit); the wrapper itself is stripped.
+    let out = unwrap_swift_arc_calls(&out);
     collapse_text(&out)
 }
 
@@ -2998,13 +3331,13 @@ fn rewrite_names_and_fields(text: &str, facts: &Facts<'_>) -> String {
 /// text stays in place and keeps being processed).
 fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> {
     let args: Vec<String> = split_args(args_text);
-    if !facts.module_name.is_empty() && name == facts.module_name {
+    if is_instantiate_concrete_type_name(name, facts) {
+        let rewritten = mangled_name_call_arguments(&args, facts).unwrap_or_else(|| {
+            args.iter().map(|arg| rewrite_names_and_fields(arg, facts)).collect()
+        });
         return Some(format!(
             "Swift.instantiateConcreteTypeFromMangledName({})",
-            args.iter()
-                .map(|arg| rewrite_names_and_fields(arg, facts))
-                .collect::<Vec<_>>()
-                .join(", ")
+            rewritten.join(", ")
         ));
     }
     // Objective-C runtime calls on a class: the class object is the Swift
@@ -3082,6 +3415,149 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
     runtime_call(name, &rewritten).or_else(|| raw_callee_call(name, &rewritten, facts))
 }
 
+/// Whether `name` is the Swift runtime helper that instantiates a
+/// concrete type from a mangled type name: the module-name alias the
+/// emitter printed for it (`FixtureApp(...)`), the plain Swift spelling
+/// (`instantiateConcreteTypeFromMangledNameV2`) or the lowering symbol
+/// (`__swift_instantiateConcreteTypeFromMangledNameV2`, `_swift_...`).
+fn is_instantiate_concrete_type_name(name: &str, facts: &Facts<'_>) -> bool {
+    if !facts.module_name.is_empty() && name == facts.module_name {
+        return true;
+    }
+    let bare = name.trim_start_matches('_');
+    let bare = bare.strip_prefix("swift_").unwrap_or(bare);
+    matches!(
+        bare,
+        "instantiateConcreteTypeFromMangledName"
+            | "instantiateConcreteTypeFromMangledNameV2"
+            | "instantiateConcreteTypeFromMangledNameAbstract"
+            | "instantiateConcreteTypeFromMangledNameAbstractV2"
+    )
+}
+
+/// The arguments of a `Swift.instantiateConcreteTypeFromMangledName` call
+/// (the runtime helper the emitter prints under the module's own name).
+/// The call instantiates one concrete type from its metadata:
+///
+/// * when the first argument names a type's metadata — a printed mangled
+///   metadata record (`&_sShySSGMd` from `_$sShySSGMd`, the demangling
+///   cache variable for the type metadata of `Set<String>`) or a named
+///   type path (`&NSView`) — and the remaining arguments are metadata
+///   addresses (the mangled-name reference and the context address), the
+///   call takes the metatype (`Set<String>.self`, `NSView.self`) and those
+///   address arguments are dropped;
+/// * when the argument is the module name the emitter printed for a
+///   nominal type (`&Dispatch`, the function's own module), the call is
+///   left as printed (arguments rewritten by the caller's pass).
+///
+/// Returns the call's argument list, or `None` when the arguments keep
+/// their per-argument rewrite.
+fn mangled_name_call_arguments(args: &[String], facts: &Facts<'_>) -> Option<Vec<String>> {
+    let first = args.first()?;
+    // The first argument as the local tables spell it: a printed mangled
+    // metadata record becomes `<Type>.self` (the `&` of a reference is
+    // dropped with the metatype).
+    let rewritten_first = rewrite_names_and_fields(first, facts);
+    let rewritten_first = rewritten_first.trim();
+    let tail_is_metadata_address = args[1..].iter().all(|arg| metadata_address_argument(arg));
+    let is_metatype = |text: &str| {
+        let Some(base) = text.strip_suffix(".self") else {
+            return false;
+        };
+        let mut depth = 0i32;
+        for byte in base.bytes() {
+            match byte {
+                b'<' => depth += 1,
+                b'>' => depth -= 1,
+                _ => {}
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+        depth == 0
+            && !base.is_empty()
+            && !text.contains(['(', ')', '{', '}', '\n', '\t'])
+            && text.len() <= 160
+    };
+    if tail_is_metadata_address && is_metatype(rewritten_first) {
+        return Some(vec![rewritten_first.to_owned()]);
+    }
+    // A named type path (`&NSView`) the local tables do not spell: its
+    // metatype. The module name the emitter prints for a nominal type
+    // (`&Dispatch`, the function's own module) is not a type and keeps the
+    // printed call.
+    let trimmed = strip_emitter_notes(first);
+    let trimmed = trimmed.trim().trim_start_matches('&').trim_start();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || !trimmed.starts_with(|c: char| c.is_ascii_uppercase())
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || facts.module_name == trimmed
+        || swift_runtime_module_name(trimmed)
+    {
+        return None;
+    }
+    if !tail_is_metadata_address {
+        return None;
+    }
+    Some(vec![format!("{trimmed}.self")])
+}
+
+/// Whether `arg` is a metadata address argument of a mangled-name
+/// instantiation: a constant (`0x...`), its unsigned cast
+/// (`UInt64(0x...)`), or a synthetic global (`g_<hex>`), optionally with
+/// the emitter's symbol comment (`/* _s...MR */`).
+fn metadata_address_argument(arg: &str) -> bool {
+    let text = strip_emitter_notes(arg);
+    let text = without_comments(&text);
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix("UInt64(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let inner = inner.trim_start_matches('&').trim_start();
+    if let Some(hex) = inner.strip_prefix("0x").or_else(|| inner.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(rest) = inner.strip_prefix("g_") {
+        return rest.len() >= 6 && rest.len() <= 16 && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+/// Whether `name` is a standard-library or framework module name the
+/// runtime table names as a module (`Dispatch`, `Foundation`, `Swift`,
+/// ...): such an argument is not a type.
+fn swift_runtime_module_name(name: &str) -> bool {
+    // System module names a nominal type's mangled name can be printed as
+    // (the emitter names the module descriptor by the module, not a type).
+    const MODULES: [&str; 20] = [
+        "Swift",
+        "Foundation",
+        "Dispatch",
+        "CoreGraphics",
+        "CoreFoundation",
+        "CoreAnimation",
+        "CoreData",
+        "CoreImage",
+        "CoreText",
+        "QuartzCore",
+        "ObjectiveC",
+        "Darwin",
+        "_Concurrency",
+        "AppKit",
+        "UIKit",
+        "Cocoa",
+        "Combine",
+        "Observation",
+        "UserNotifications",
+        "AVFoundation",
+    ];
+    MODULES.contains(&name)
+}
+
 /// The runtime table's Swift call name for a callee the local tables do
 /// not know (`_extension_in_Foundation_...`, `static_Foundation_...`,
 /// generic stdlib specializations): its readable path with the labels the
@@ -3107,7 +3583,16 @@ fn runtime_call(name: &str, args: &[String]) -> Option<String> {
 fn runtime_call_path(call: &super::swift_runtime::SwiftCallName) -> String {
     let mut path = call.path.clone();
     if let Some(base) = path.strip_suffix(".self") {
-        path = format!("{}.self", short_type_path(base));
+        // A collection sugar spelling (`[Swift.String : Swift.Int]`,
+        // `(Swift.Int, Swift.Int)`) holds dots inside its brackets: its
+        // type path is not module-qualified and stays as the table
+        // spells it.
+        let shortened = if base.starts_with('[') || base.starts_with('(') {
+            base.to_owned()
+        } else {
+            short_type_path(base)
+        };
+        path = format!("{shortened}.self");
     }
     if !call.module.is_empty()
         && let Some(rest) = path.strip_prefix(&format!("{}.", call.module))
@@ -3799,6 +4284,21 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
             return Some(path);
         }
     }
+    // A printed mangled metadata record (`_s...Md` / `_s...MR`) has the
+    // `_s` shape: the runtime table reads it before the generic witness /
+    // reconstructed-name paths, whatever the name's last letters are.
+    if name.starts_with("_s") && name.len() > 3 {
+        let raw = format!("_${}", &name[1..]);
+        let core = name.strip_suffix("Tm").unwrap_or(name);
+        if core.ends_with("Md") || core.ends_with("MR") {
+            if let Some(call) = super::swift_runtime::swift_call_name(&raw) {
+                let path = runtime_call_path(&call);
+                if !path.is_empty() && path.len() <= 160 && !path.contains(['\n', '\t']) {
+                    return Some(path);
+                }
+            }
+        }
+    }
     if name.starts_with("_s")
         && name.len() > 3
         && name.as_bytes()[2].is_ascii_alphanumeric()
@@ -3823,6 +4323,19 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
                     && path.len() <= 120
                     && !path.contains(['(', ')', ' ', '\t', '\n'])
                 {
+                    return Some(path);
+                }
+            }
+        }
+        // A printed mangled metadata record (`...Md` for the metadata
+        // cache variable, `...MR` for its mangled-name reference, `...Tm`
+        // merged forms): the runtime table reads the record back to the
+        // type's metadata (`Set<String>.self`).
+        if core.ends_with("Md") || core.ends_with("MR") {
+            let raw = format!("_${}", &name[1..]);
+            if let Some(call) = super::swift_runtime::swift_call_name(&raw) {
+                let path = runtime_call_path(&call);
+                if !path.is_empty() && path.len() <= 160 && !path.contains(['\n', '\t']) {
                     return Some(path);
                 }
             }

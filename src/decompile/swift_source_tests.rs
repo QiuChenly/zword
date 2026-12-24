@@ -937,10 +937,12 @@ fn arc_retainer_wrappers_cover_nested_and_assigned_expressions() {
         rewrite_expression("_objc_retainAutoreleasedReturnValue(v9)", &facts),
         "v9"
     );
-    // A wrapper inside a larger expression does not cover it and stays.
+    // A pass-through wrapper around a simple value inside a larger
+    // expression is unwrapped to the value (`Swift.retain` renames the C
+    // call and the ARC wrapper pass shows the object it passes through).
     assert_eq!(
         rewrite_expression("objc_retain(v1) + v2", &facts),
-        "Swift.retain(v1) + v2"
+        "v1 + v2"
     );
     // `lhs = wrapper(...)`: the wrapper covers the whole right-hand side.
     assert_eq!(
@@ -985,9 +987,11 @@ fn implicit_runtime_statements_are_dropped_only_as_whole_statements() {
     ] {
         assert_eq!(rewrite(statement), "<dropped>", "{statement}");
     }
-    // A used or assigned result is not a bare statement: it stays.
-    assert_eq!(rewrite("Swift.retain(v3) + v4;"), "Swift.retain(v3) + v4");
-    assert_eq!(rewrite("x = Swift.retain(v3);"), "x = Swift.retain(v3)");
+    // A used or assigned result is not a bare statement: the statement is
+    // kept, and a retain wrapper around a simple value unwraps to the
+    // value (the pass-through ARC wrapper hides ownership).
+    assert_eq!(rewrite("Swift.retain(v3) + v4;"), "v3 + v4");
+    assert_eq!(rewrite("x = Swift.retain(v3);"), "x = v3");
     // A declaration keeps the assigned call until result-assigned forms are
     // handled.
     assert_eq!(
@@ -1307,3 +1311,260 @@ fn void_functions_drop_simple_return_values() {
         LineOutcome::Drop => panic!("non-Void return dropped"),
     }
 }
+
+#[test]
+fn dead_selector_bindings_are_dropped_with_origins_kept() {
+    let mut function = hir(ENTRY, 6);
+    let calls = CallTable::default();
+    let o = |instruction: u32| instruction + 1;
+    let globals = SelectorGlobals;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod(struct s_1000_2 *rdi) {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        // Dead selector-ref global load: rewritten to
+        // `Selector("addSubview:")` and never used again, so the binding
+        // is dropped.
+        source_line(
+            "    uint64_t v12 = g_100050000;",
+            &[("g_100050000", TokenKind::Global, o(1))],
+        ),
+        // A selector-ref binding a later line uses stays.
+        source_line(
+            "    uint64_t v3 = g_100050010;",
+            &[("g_100050010", TokenKind::Global, o(2))],
+        ),
+        source_line(
+            "    objc_msgSend(v1, \"setAction:\", v3);",
+            &[("objc_msgSend", TokenKind::Function, o(3))],
+        ),
+        source_line("    return 0;", &[("return", TokenKind::Keyword, o(4))]),
+        source_line("}", &[("}", TokenKind::Punct, o(5))]),
+    ];
+    let mut out = decompilation(lines);
+    // The fixture's own symbol name is the readable identifier; the
+    // selector globals answer through the callee source.
+    assert!(render(&mut function, &calls, &globals, &mut out));
+    let rendered = out.text();
+    let texts: Vec<&str> = out.lines.iter().map(|line| line.text.trim()).collect();
+    assert!(
+        texts.iter().any(|text| *text == "let v3 = Selector(\"setAction:\")"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("addSubview"),
+        "dead selector binding kept:\n{rendered}"
+    );
+    // Every instruction the C text cited stays cited by the Swift lines,
+    // including the dropped selector-binding line's instruction.
+    let mut cited = vec![false; 6];
+    for token in out.lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in function.origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for instruction in 0..6 {
+        assert!(
+            cited[instruction],
+            "instruction {instruction} uncited:\n{rendered}"
+        );
+    }
+}
+
+/// A callee source naming the function's own readable entry and
+/// selector-reference globals.
+struct SelectorGlobals;
+
+impl CalleeSource for SelectorGlobals {
+    fn defined_name(&self, address: u64) -> Option<String> {
+        (address == ENTRY).then(|| "AppDelegate_demoMethod".to_owned())
+    }
+
+    fn name(&self, address: u64) -> Option<String> {
+        self.defined_name(address)
+    }
+
+    fn objc_selector(&self, address: u64) -> Option<String> {
+        match address {
+            0x100050000 => Some("addSubview:".to_owned()),
+            0x100050010 => Some("setAction:".to_owned()),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn arc_noise_statements_and_wrappers() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let rewrite = |text: &str| -> String {
+        let line = source_line(text, &[]);
+        let trimmed = text.trim();
+        match rewrite_line_text(&line, trimmed, "", &facts) {
+            LineOutcome::Drop => "<dropped>".to_owned(),
+            LineOutcome::Keep(text) => text,
+        }
+    };
+    // A self-assignment release is ARC bookkeeping: dropped.
+    assert_eq!(rewrite("v3 = Swift.release(v3);"), "<dropped>");
+    assert_eq!(rewrite("swift_release(v3);"), "<dropped>");
+    assert_eq!(rewrite("Swift.retain(v3);"), "<dropped>");
+    assert_eq!(rewrite("Swift.retainAutoreleasedReturnValue(v3);"), "<dropped>");
+    // A release through a call dropped completely: the statement is gone.
+    assert_eq!(rewrite("Swift.bridgeObjectRelease(v3);"), "<dropped>");
+    // A wrapper around a simple value inside an expression unwraps to the
+    // value (the pass-through ARC wrapper hides ownership).
+    assert_eq!(
+        rewrite("return Self.foo(Swift.release(v140));"),
+        "return Self.foo(v140)"
+    );
+    assert_eq!(
+        rewrite("let v10 = Double._bridgeToObjectiveC(Swift.release(v7));"),
+        "let v10 = Double._bridgeToObjectiveC(v7)"
+    );
+    // A wrapper around a compound argument or in the middle of an
+    // expression keeps its shape when the argument is not simple.
+    assert_eq!(
+        rewrite_expression("Self.foo(Swift.release(v1 + v2))", &facts),
+        "Self.foo(Swift.release(v1 + v2))"
+    );
+    assert_eq!(
+        rewrite_expression("Self.foo(Swift.release(v140), v2)", &facts),
+        "Self.foo(v140, v2)"
+    );
+    assert_eq!(rewrite_expression("Swift.retain(v1) + v2", &facts), "v1 + v2");
+    // A release of an object inside a call argument: the ownership call is
+    // stripped, the object stays.
+    assert_eq!(
+        rewrite_expression("Self.foo(Swift.release(v140))", &facts),
+        "Self.foo(v140)"
+    );
+}
+
+#[test]
+fn throwing_functions_render_throws_in_the_header() {
+    // A throwing method from its raw symbol (`() throws -> Swift.Int`).
+    let render_header = |raw: &'static str, abi: &'static str| -> String {
+        let names = Names { entry: ENTRY, name: raw };
+        let calls = CallTable::default();
+        let header = format!("uint64_t Entry_{abi}(uint64_t rdi, uint64_t rsi) {{");
+        let lines = vec![
+            source_line(&header, &[("Entry_", TokenKind::Function, 1)]),
+            source_line("    return 0;", &[("return", TokenKind::Keyword, 2)]),
+            source_line("}", &[]),
+        ];
+        let mut function = hir(ENTRY, 2);
+        let mut out = decompilation(lines);
+        assert!(render(&mut function, &calls, &names, &mut out));
+        out.lines[0].text.clone()
+    };
+    assert_eq!(
+        render_header("_$s10FixtureApp0A7ScannerC10throwsOnlySiyKF", "throwsOnly"),
+        "func FixtureScanner.throwsOnly() throws -> Int {"
+    );
+    // An async throwing function prints its `throws` clause (async
+    // scheduling is not otherwise rendered).
+    assert_eq!(
+        render_header("_$s10FixtureApp0A7ScannerC11asyncThrowsSiyYaKF", "asyncThrows"),
+        "func FixtureScanner.asyncThrows() async throws -> Int {"
+    );
+    // The effect clause keeps `async` on its own.
+    assert_eq!(
+        render_header("_$s10FixtureKit5PanelC7compute1x1ySbSi_SitYaKF", "compute"),
+        "func Panel.compute(x: Int, y: Int) async throws -> Bool {"
+    );
+    // A closure-typed parameter is typed from the symbol (label and type).
+    assert_eq!(
+        render_header(
+            "_$s10FixtureApp0A7ScannerC8scanApps10completionyySayAA0B4ItemVGXE_tF",
+            "scanApps"
+        ),
+        "func FixtureScanner.scanApps(completion: ([FixtureApp.AppItem]) -> ()) {"
+    );
+}
+
+#[test]
+fn mangled_metadata_records_spell_the_type() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // A printed mangled metadata record (`_s...Md` cache variable,
+    // `_s...MR` mangled-name reference, merged `Tm`): the type's metatype;
+    // a reference's `&` drops with it.
+    assert_eq!(
+        rewrite_expression("&_sShySSGMd", &facts),
+        "Set<String>.self"
+    );
+    assert_eq!(rewrite_expression("_sShySSGMR", &facts), "Set<String>.self");
+    assert_eq!(
+        rewrite_expression("&_sShySSGMdTm", &facts),
+        "Set<String>.self"
+    );
+    assert_eq!(
+        rewrite_expression("&_sSDySSSiGMd", &facts),
+        "Dictionary<String, Int>.self"
+    );
+    assert_eq!(
+        rewrite_expression("&_s10Foundation4DataVMd", &facts),
+        "Data.self"
+    );
+}
+
+#[test]
+fn mangled_name_instantiation_spells_the_metatype() {
+    let entry = fixture_entry();
+    let mut facts = facts(&entry);
+    facts.module_name = "FixtureApp".to_owned();
+    // A printed mangled metadata record (`&_s...Md`): the call takes the
+    // type's metatype and the metadata-record arguments are dropped.
+    assert_eq!(
+        rewrite_expression(
+            "FixtureApp(&_sShySSGMd, UInt64(0x100046220) /* _sShySSGMR */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(Set<String>.self)"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "FixtureApp(&_sSDySSSiGMd, UInt64(0x100046228) /* _sSDySSSiGMR */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(Dictionary<String, Int>.self)"
+    );
+    // The plain runtime spelling the emitter prints (no module alias):
+    // the metadata record is still read from its mangling.
+    assert_eq!(
+        rewrite_expression(
+            "instantiateConcreteTypeFromMangledNameV2(&_sShySSGMd, UInt64(0x100046220) /* _sShySSGMR */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(Set<String>.self)"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "__swift_instantiateConcreteTypeFromMangledNameV2(&NSView, UInt64(0x100047390) /* NSView */)",
+            &facts
+        ),
+        "Swift.instantiateConcreteTypeFromMangledName(NSView.self)"
+    );
+    // A named type path: its metatype, the context address dropped.
+    assert_eq!(
+        rewrite_expression("FixtureApp(&NSView, UInt64(0x100047390) /* NSView */)", &facts),
+        "Swift.instantiateConcreteTypeFromMangledName(NSView.self)"
+    );
+    // The module name the emitter prints for a nominal type (`&FixtureApp`,
+    // `&Dispatch`) is not a Swift type: the call stays as printed.
+    assert_eq!(
+        rewrite_expression("FixtureApp(&Dispatch, UInt64(0x100046cc0) /* Dispatch */)", &facts),
+        "Swift.instantiateConcreteTypeFromMangledName(&Dispatch, UInt64(0x100046cc0) /* Dispatch */)"
+    );
+    // An argument the tables do not name keeps the call as printed.
+    assert_eq!(
+        rewrite_expression("FixtureApp(&_sBogusMd, UInt64(0x1000))", &facts),
+        "Swift.instantiateConcreteTypeFromMangledName(&_sBogusMd, UInt64(0x1000))"
+    );
+}
+
+
