@@ -65,7 +65,7 @@ use super::objc_api;
 use super::objc_messages::{Receiver, sends};
 use super::origin::{Basis, OriginId, OriginTable};
 use super::swift_expr::{self, SwiftSelectorForm};
-use super::tokens::{Token, TokenKind};
+use super::tokens::{EntityRef, Token, TokenKind};
 use super::{Decompilation, SourceLine};
 use crate::swift_names::{self, SwiftNameKind, SwiftSymbol};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2253,10 +2253,10 @@ fn rewrite_names_and_fields(text: &str, facts: &Facts<'_>) -> String {
                 // A whole call whose spelling needs its arguments (labels,
                 // metadata accessor's numeric argument, a runtime table
                 // entry).
-                if let Some(close) = matching_close(&text[look + 1..]) {
+                if let Some(len) = matching_close(&text[look + 1..]) {
                     let open = look + 1;
-                    let close = open + close;
-                    if let Some(rendered) = spell_call(name, &text[open + 1..close - 1], facts) {
+                    let close = open + len;
+                    if let Some(rendered) = spell_call(name, &text[open..close - 1], facts) {
                         out.push_str(&rendered);
                         index = close;
                         continue;
@@ -3968,17 +3968,33 @@ fn build_line(line: &SourceLine, new_text: &str, origins: &mut OriginTable) -> S
 fn map_tokens(line: &SourceLine, new_text: &str, line_origin: OriginId) -> Vec<Token> {
     // The C tokens by their printed text, in line order.
     let c_text = line.text.as_str();
-    let mut by_name: BTreeMap<&str, Vec<&Token>> = BTreeMap::new();
-    for token in &line.tokens {
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, token) in line.tokens.iter().enumerate() {
         if token.len == 0 {
             continue;
         }
         let start = token.start as usize;
         let end = start + usize::from(token.len);
         if let Some(text) = c_text.get(start..end) {
-            by_name.entry(text).or_default().push(token);
+            by_name.entry(text).or_default().push(index);
         }
     }
+    let mut consumed = vec![false; line.tokens.len()];
+    // Direct callee tokens carrying a target address: when the Swift
+    // renderer renames the call (`_objc_merged_...` →
+    // `AppDelegate.applicationDidFinishLaunching`), the new call's token
+    // takes the old target address so the line still links to the callee.
+    let mut call_entities: Vec<usize> = line
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| {
+            token.kind == TokenKind::Function
+                && matches!(token.entity, Some(EntityRef::Address { .. }))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    call_entities.sort_by_key(|&index| line.tokens[index].start);
     let mut out: Vec<Token> = Vec::new();
     let bytes = new_text.as_bytes();
     let mut index = 0usize;
@@ -4028,10 +4044,14 @@ fn map_tokens(line: &SourceLine, new_text: &str, line_origin: OriginId) -> Vec<T
         let mut assumption = None;
         let mut basis = Basis::Derived;
         let mut kind = class.kind();
+        let word_keyword = class == LexClass::Word
+            && matches!(classify(text, TokenKind::Unknown), TokenKind::Keyword);
         if let Some(candidates) = by_name.get_mut(text)
             && !candidates.is_empty()
         {
-            let token = candidates.remove(0);
+            let index = candidates.remove(0);
+            consumed[index] = true;
+            let token = &line.tokens[index];
             origin = if token.origin != 0 { token.origin } else { line_origin };
             entity = token.entity;
             assumption = token.assumption;
@@ -4039,6 +4059,24 @@ fn map_tokens(line: &SourceLine, new_text: &str, line_origin: OriginId) -> Vec<T
             if class == LexClass::Word {
                 kind = classify(text, token.kind);
             }
+        } else if class == LexClass::Word
+            && !word_keyword
+            && bytes[index..]
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                == Some(&b'(')
+            && let Some(position) = call_entities
+                .iter()
+                .position(|&index| !consumed[index])
+        {
+            let index = call_entities[position];
+            consumed[index] = true;
+            let token = &line.tokens[index];
+            origin = if token.origin != 0 { token.origin } else { line_origin };
+            entity = token.entity;
+            assumption = token.assumption;
+            basis = token.basis;
+            kind = classify(text, token.kind);
         } else {
             kind = classify(text, kind);
         }
