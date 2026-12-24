@@ -1915,12 +1915,47 @@ fn type_metadata_call(name: &str) -> Option<SwiftCallName> {
 }
 
 fn witness_table_call(name: &str) -> Option<SwiftCallName> {
+    // The emitter prints three spellings of a witness table symbol:
+    // `lazy_protocol_witness_table_accessor_for_type_X_and_conformance_Y`,
+    // `protocol_witness_table_accessor_for_type_X_and_conformance_Y`, and
+    // the value form `protocol_witness_table_for_X_in_conformance_Y_in_Z`
+    // (the table itself, not the accessor). All are the type's witness
+    // table in Swift (`Type.witnessTable`).
     let (lazy, rest) = match name.strip_prefix("lazy_protocol_witness_table_accessor_for_type_") {
         Some(rest) => (true, rest),
-        None => (
-            false,
-            name.strip_prefix("protocol_witness_table_accessor_for_type_")?,
-        ),
+        None => match name.strip_prefix("protocol_witness_table_accessor_for_type_") {
+            Some(rest) => (false, rest),
+            None => {
+                let rest = name
+                    .strip_prefix("protocol_witness_table_for_")
+                    .or_else(|| name.strip_prefix("generic_protocol_witness_table_for_"))?;
+                let type_part = rest
+                    .split_once("_in_conformance_")
+                    .or_else(|| rest.split_once("_in_"))
+                    .map_or(rest, |(head, _)| head);
+                let type_path = printed_type_path(type_part)?;
+                let module = type_path.split('.').next().unwrap_or("").to_owned();
+                let path = format!("{type_path}.witnessTable");
+                let evidence = format!(
+                    "printed protocol witness table `{name}`: type `{type_path}`"
+                );
+                return Some(SwiftCallName {
+                    receiver_kind: ReceiverKind::Static,
+                    call_display: path.clone(),
+                    path,
+                    evidence,
+                    module,
+                    extension_module: None,
+                    owner: Some(type_path),
+                    member: "witnessTable".to_owned(),
+                    labels: Vec::new(),
+                    kind: SwiftCallKind::WitnessTableAccessor,
+                    is_static: true,
+                    is_thunk: false,
+                    demangled: None,
+                });
+            }
+        },
     };
     let (type_part, conformance_part) = rest.split_once("_and_conformance_")?;
     let type_path = printed_type_path(type_part)?;

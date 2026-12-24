@@ -120,8 +120,13 @@ fn rewrite(
     let self_copies = self_copies(&working, &self_spills);
     let import_vars = import_variables(&working, callees);
     let instance_vars = instance_variables(lines, callees);
-    let (param_decls, param_names) =
+    let (param_decls, mut param_names) =
         swift_parameter_mapping(&entry, &entry.symbol, &params);
+    // The self register names `self` in the body of a method (it is not a
+    // parameter but the receiver).
+    param_names
+        .entry(self_register.to_owned())
+        .or_insert_with(|| "self".to_owned());
     let facts = Facts {
         entry: &entry,
         printed_name: &printed_name,
@@ -2275,6 +2280,19 @@ fn simplify_pointee(text: &str) -> String {
     let mut index = 0usize;
     while index < bytes.len() {
         if text[index..].starts_with(".pointee") {
+            // `self.field.pointee` is the field itself: the offset or r13 +
+            // offset load already dereferences the object.
+            if out.ends_with("field") {
+                if let Some(start) = out.rfind("self.") {
+                    let tail = &out[start..];
+                    if tail.starts_with("self.")
+                        && tail[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        index += ".pointee".len();
+                        continue;
+                    }
+                }
+            }
             if let Some((start, replacement)) = simplify_operand_before(&out) {
                 out.truncate(start);
                 out.push_str(&replacement);
@@ -3039,8 +3057,24 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
             return Some(format!("{short}.self"));
         }
     }
-    if let Some(table) = name.strip_prefix("lazy_protocol_witness_table_accessor_for_type_") {
+    if let Some(table) = name
+        .strip_prefix("lazy_protocol_witness_table_accessor_for_type_")
+        .or_else(|| name.strip_prefix("protocol_witness_table_accessor_for_type_"))
+    {
         let type_part = table.split("_and_").next().unwrap_or(table);
+        let short = type_part.rsplit('_').next().unwrap_or(type_part);
+        if !short.is_empty() && short.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Some(format!("{short}.witnessTable"));
+        }
+    }
+    if let Some(table) = name
+        .strip_prefix("protocol_witness_table_for_")
+        .or_else(|| name.strip_prefix("generic_protocol_witness_table_for_"))
+    {
+        let type_part = table
+            .split_once("_in_conformance_")
+            .or_else(|| table.split_once("_in_"))
+            .map_or(table, |(head, _)| head);
         let short = type_part.rsplit('_').next().unwrap_or(type_part);
         if !short.is_empty() && short.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Some(format!("{short}.witnessTable"));
@@ -3657,6 +3691,20 @@ fn rewrite_messages(text: &str, facts: &Facts<'_>) -> String {
 
 fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> {
     let args = split_args(args_text);
+    // A super send (`objc_msgSendSuper2(&super_struct, "sel", ...)`) is a
+    // Swift `super.method(...)` call: the super struct is not printed.
+    let super_send = matches!(name, "objc_msgSendSuper2" | "objc_msgSendSuper");
+    if super_send {
+        let selector = args.get(1).and_then(|arg| string_literal(arg));
+        let call_args: Vec<&String> = args.iter().skip(2).collect();
+        if let Some(selector) = selector {
+            let known = true;
+            if let Some(rendered) = mechanical_send("super", &selector, &call_args, known) {
+                return Some(rendered);
+            }
+        }
+        return None;
+    }
     let (candidates, receiver_index, first_arg) = if matches!(
         name,
         "objc_msgSend_stret" | "objc_msgSend_fpret" | "objc_msgSend_fp2ret"
@@ -3693,11 +3741,14 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
     // global's name in the Swift call; a class-reference global with its
     // class comment (`g_100053318 /* NSMenu */`) is the metatype
     // `NSMenu.self`; a local holding a class object (`let v12 =
-    // objc_opt_self(...)`) is that class's metatype.
+    // objc_opt_self(...)`) is that class's metatype; and the self register
+    // (`r13` / `x20`) is `self`.
     let receiver = if let Some((global, _class)) = receiver_global(printed_receiver) {
         global
     } else if let Some(class) = class_reference_name(printed_receiver) {
         format!("{class}.self")
+    } else if printed_receiver == facts.self_register {
+        "self".to_owned()
     } else {
         printed_receiver.to_owned()
     };
@@ -3775,13 +3826,22 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
     }
     // The SDK table or receiver analysis did not settle this send: the
     // selector's own pieces still give Swift member-call syntax
-    // (`setAlphaValue:` → `.set(alphaValue: ...)`), and a plain selector on
-    // a known receiver is its member (`v.layer`). A send with no known
-    // receiver and no arguments stays as printed.
-    let known_receiver = facts.instance_vars.contains_key(printed_receiver)
+    // (`setAlphaValue:` → `.set(alphaValue: ...)`), and a plain selector
+    // is its member (`v.layer`, `with.locationInWindow`). A receiver that
+    // is a parameter name (`with`) is a known local.
+    let known_receiver = printed_receiver == facts.self_register
+        || printed_receiver == "self"
+        || printed_receiver.starts_with("self.")
+        || facts.param_names.values().any(|name| name == printed_receiver)
+        || facts.instance_vars.contains_key(printed_receiver)
         || facts.instance_vars.contains_key(receiver.as_str())
         || facts.class_vars.contains_key(printed_receiver)
         || facts.import_vars.contains_key(receiver.as_str())
+        || facts.param_names.contains_key(printed_receiver)
+        || facts.param_names.contains_key(receiver.as_str())
+        || facts.param_names.values().any(|name| name == receiver.as_str())
+        || facts.locals.contains_key(printed_receiver)
+        || facts.locals.contains_key(receiver.as_str())
         || line_fact.as_ref().is_some_and(|fact| fact.class.is_some());
     for selector in &candidates {
         if let Some(rendered) = mechanical_send(&receiver, selector, &call_args, known_receiver) {
@@ -3848,7 +3908,10 @@ fn mechanical_send(
         return None;
     }
     if !selector.contains(':') {
-        return (call_args.is_empty() && known_receiver).then(|| format!("{receiver}.{selector}"));
+        let simple = receiver.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '(')
+            || receiver == "self"
+            || receiver == "super";
+        return (call_args.is_empty() && (known_receiver || simple)).then(|| format!("{receiver}.{selector}"));
     }
     let name = swift_expr::swift_base_name(selector);
     let labels = swift_expr::swift_labels(selector);
