@@ -4451,12 +4451,16 @@ impl Printer<'_> {
     /// account for it, so that list is never quieted. A selector stub
     /// (`objc_msgSend_<selector>`, the arm64 `objc_msgSend_<selector as
     /// identifier>` form) prints no selector argument: its list is the
-    /// receiver followed by the selector's arguments (the recovered
-    /// receiver alone when the stub hides arguments, `calls::describe`).
-    /// Its explicit count therefore leaves out the receiver only; a
-    /// `-init`-like selector (no arguments) is quieted at the receiver
-    /// alone, and any other keeps its note until the printed list accounts
-    /// for its colons.
+    /// receiver followed by the selector's arguments recovered from the
+    /// call site, or nothing when no receiver was recovered
+    /// (`calls::describe`). Its explicit count therefore leaves out the
+    /// receiver only; a `-init`-like selector (no arguments) is quieted at
+    /// the receiver alone, and any other keeps its note until the printed
+    /// list accounts for its colons. A hidden stub whose printed receiver
+    /// is the entry value of `x0`
+    /// (`objc_msgSend_<sel>(x0 /* inferred receiver */ ...)`) keeps its
+    /// note: the operand is the sender's register, a dataflow hint rather
+    /// than a recovered receiver value, so no SDK row is rested on it.
     fn send_signature(&mut self, call: &RecoveredCall) -> Option<&'static super::objc_api::Method> {
         if !self.quiet_send_arguments || !self.valid_c {
             return None;
@@ -4476,13 +4480,27 @@ impl Printer<'_> {
             _ => call.selector.clone()?,
         };
         let args = call.displayed_arguments();
+        // A hidden stub whose printed receiver is the entry value of x0
+        // (`x0 /* inferred receiver */`, never written by the function):
+        // the list shows the sender's register, a dataflow hint rather
+        // than a recovered receiver value, so no SDK row is rested on it
+        // and the note stays.
+        if matches!(entry, super::objc_messages::Entry::Stub(_))
+            && call.show_objc_receiver
+            && args.first().is_some_and(|arg| {
+                matches!(
+                    self.function.value(arg.value).op,
+                    Op::LiveIn(var) if self.function.var_is(var, "x0")
+                )
+            })
+        {
+            return None;
+        }
         // The arguments printed after the receiver and the selector: a
         // stub prints no selector argument (its name carries the selector,
         // `Entry::Stub`), so its list holds the receiver followed by the
-        // selector's arguments, and with hidden arguments
-        // (`call.hide_arguments`) the recovered receiver alone (its
-        // selector's count is zero then, unless the selector wants no
-        // argument). An empty list proves nothing and keeps the note.
+        // selector's arguments (or nothing when no receiver was
+        // recovered). An empty list proves nothing and keeps the note.
         let explicit = match entry {
             super::objc_messages::Entry::Stub(_) => args.len().checked_sub(1)?,
             _ => args.len().checked_sub(2)?,

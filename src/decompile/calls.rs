@@ -2164,7 +2164,8 @@ pub struct RecoveredCall {
     #[serde(skip)]
     pub(super) hide_arguments: bool,
     /// The selector stub does not prove the method's full arity, but x0 is
-    /// still its receiver. Keep that one observed input in the text.
+    /// still its receiver. Keep the receiver and the method arguments
+    /// recovered from the call site in the text.
     #[serde(skip)]
     pub(super) show_objc_receiver: bool,
     /// The value holding the integer result, when the convention names one
@@ -2233,13 +2234,13 @@ pub struct RecoveredCall {
 }
 
 impl RecoveredCall {
+    /// The arguments the printed call shows. A hidden selector stub
+    /// (`hide_arguments`) shows the receiver and the method arguments
+    /// recovered from the call site, and nothing when no receiver was
+    /// recovered (`show_objc_receiver`).
     pub(super) fn displayed_arguments(&self) -> &[RecoveredArg] {
-        if self.hide_arguments {
-            if self.show_objc_receiver {
-                &self.args[..1]
-            } else {
-                &[]
-            }
+        if self.hide_arguments && !self.show_objc_receiver {
+            &[]
         } else {
             &self.args
         }
@@ -3716,6 +3717,72 @@ fn forwarded_arguments(
             value: arg.value,
             confidence: Confidence::Low,
         });
+    }
+    Some(args)
+}
+
+/// The arguments of a call to an Objective-C selector stub (`objc_msgSend_<sel>`),
+/// rebuilt from the call site's argument registers.
+///
+/// The stub loads the selector itself into the ABI's selector register
+/// (`x1` on AAPCS64, `rsi` on System V AMD64), so the caller sets the
+/// receiver in the first register (`x0` / `rdi`) and the method's integer
+/// arguments in the registers after that slot (`x2..x7` / `rdx..r9`). The
+/// generic scan walks the registers in order and stops at the selector
+/// register when the caller did not set it, or takes an untouched entry
+/// value there as an argument; this list skips the selector slot: the
+/// receiver when it is known (set or entry), then each method argument
+/// register the caller set, stopping at the first one it did not set (a gap
+/// or an entry value is not evidence of an argument). `None` when the
+/// convention is not one of those two or the receiver is not known, leaving
+/// the generic list.
+fn selector_stub_arguments(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    calls_at: &BTreeSet<InsnIx>,
+) -> Option<Vec<RecoveredArg>> {
+    if !matches!(
+        convention,
+        CallConvention::Aapcs64 | CallConvention::SysvAmd64
+    ) {
+        return None;
+    }
+    let roots = argument_registers(convention);
+    let (receiver, rest) = roots.split_first()?;
+    // The register after the receiver is the selector slot (x1 / rsi); the
+    // method's integer arguments follow it.
+    let (_selector, method_args) = rest.split_first()?;
+    let receiver_var = register(function, receiver)?;
+    let receiver_arg = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(receiver_var))?;
+    if held(function, receiver_arg) == Held::Unknown {
+        return None;
+    }
+    let recovered = |var: VarId, arg: &Arg| RecoveredArg {
+        place: ArgPlace::Register(var),
+        float: None,
+        value: narrow_argument(function, arg.value, calls_at),
+        confidence: Confidence::Medium,
+    };
+    let mut args = vec![recovered(receiver_var, receiver_arg)];
+    for root in method_args {
+        let Some(var) = register(function, root) else {
+            break;
+        };
+        let Some(arg) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+        else {
+            break;
+        };
+        if held(function, arg) != Held::Set {
+            break;
+        }
+        args.push(recovered(var, arg));
     }
     Some(args)
 }
@@ -5202,13 +5269,14 @@ fn describe(
         && (arity == Source::Summary
             || (arity == Source::Heuristic && !args.is_empty())
             || no_register_arguments);
-    // Keep the candidate ABI inputs for use analysis and the recovered
-    // caller signature. The selector stub does not establish the argument
-    // list of the dynamically dispatched method.
-    let hide_arguments = explicit_call_arguments
+    // A selector stub carries the selector in its own name: the stub loads
+    // it into the ABI's selector register, so the caller's argument
+    // registers are the receiver and the method arguments after that
+    // selector slot. The stub does not establish the argument list of the
+    // dynamically dispatched method.
+    let selector_stub = explicit_call_arguments
         && contract_arg.is_none()
         && objc_arc.is_none()
-        && site.convention == Some(CallConvention::Aapcs64)
         && kind == CalleeKind::Symbol
         && prototype.is_none_or(|prototype| prototype.variadic)
         && name.as_deref().is_some_and(|name| {
@@ -5218,45 +5286,34 @@ fn describe(
                     "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
                 )
         });
+    // Keep the candidate ABI inputs for use analysis and the recovered
+    // caller signature. On AAPCS64 the selector stub's list hides the
+    // method's argument count (its receiver, x0, stays observed); System V
+    // AMD64 prints the list recovered here.
+    let hide_arguments = selector_stub && site.convention == Some(CallConvention::Aapcs64);
     if hide_arguments {
         arity = Source::Heuristic;
         for argument in &mut args {
             argument.confidence = argument.confidence.min(Confidence::Medium);
         }
-        // A selector stub carries the selector in its own name, so the
-        // sender's x0 (and any register arguments the caller placed) may
-        // be unset in the computed list: take them from the call site's
-        // argument registers up to the last one the caller set.
-        if let Some(convention) = site.convention {
-            let roots = argument_registers(convention);
-            let mut candidates: Vec<RecoveredArg> = Vec::new();
-            for root in roots {
-                let Some(var) = register(function, root) else {
-                    break;
-                };
-                let Some(arg) = site.args.iter().find(|arg| arg.loc == ArgLoc::Register(var)) else {
-                    break;
-                };
-                if held(function, arg) == Held::Unknown {
-                    break;
-                }
-                candidates.push(RecoveredArg {
-                    place: ArgPlace::Register(var),
-                    float: None,
-                    value: narrow_argument(function, arg.value, calls_at),
-                    confidence: Confidence::Medium,
-                });
-                // x0 is the receiver; x1.. are the method's arguments,
-                // shown only when the caller set them.
-                if held(function, arg) == Held::Entry && candidates.len() > 1 {
-                    candidates.pop();
-                    break;
-                }
-            }
-            if args.len() < candidates.len() {
-                args = candidates;
-            }
-        }
+    }
+    // The candidate scan walks the registers in order and stops at the
+    // selector register when the caller did not set it (an earlier call
+    // clobbered it) or prints its untouched entry value, losing the method
+    // arguments after it. Rebuild the stub's list from the call site,
+    // skipping the selector slot.
+    if selector_stub
+        && let Some(convention) = site.convention
+        && let Some(mut recovered) = selector_stub_arguments(function, site, convention, calls_at)
+    {
+        // Stack arguments the generic scan placed past the registers follow
+        // the rebuilt register list.
+        recovered.extend(
+            args.iter()
+                .filter(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+                .copied(),
+        );
+        args = recovered;
     }
     // The use-types layer: a variadic function whose documentation gives
     // its variable part one argument at most takes no more, whatever else

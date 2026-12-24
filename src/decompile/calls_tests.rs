@@ -2711,6 +2711,224 @@ fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
     );
 }
 
+/// A callee source naming only the selector stub at 0x9000.
+struct NamedStub(&'static str);
+
+impl CalleeSource for NamedStub {
+    fn name(&self, address: u64) -> Option<String> {
+        (address == 0x9000).then(|| self.0.to_owned())
+    }
+}
+
+/// Output of a straight-line function calling the selector stub `name` at
+/// 0x9000 under the explicit-call-argument twin of the native profile.
+fn stub_output(
+    effects: Vec<Effect>,
+    format: &str,
+    architecture: &str,
+    name: &'static str,
+) -> crate::decompile::pipeline::Output {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    pipeline::native(
+        program(effects),
+        Some(side(format, architecture)),
+        profile::with_explicit_call_arguments(profile::native()),
+        &BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        },
+        &NamedStub(name),
+    )
+}
+
+#[test]
+fn explicit_call_arguments_recover_selector_stub_arguments_after_the_selector_slot() {
+    // x0 is the receiver and x2..x4 the method's arguments; x1 is the
+    // selector slot the stub fills itself (an untouched entry value on the
+    // first call, clobbered after an earlier call). Neither is an argument.
+    for (label, effects) in [
+        (
+            "first call",
+            vec![
+                write("x0", read("x20")),
+                write("x2", read("x21")),
+                write("x3", read("x20")),
+                write("x4", read("x24")),
+                call(CallConvention::Aapcs64, None),
+                register_return(),
+            ],
+        ),
+        (
+            "after a call clobbered the selector register",
+            vec![
+                call(CallConvention::Aapcs64, None),
+                write("x0", read("x20")),
+                write("x2", read("x21")),
+                write("x3", read("x20")),
+                write("x4", read("x24")),
+                call(CallConvention::Aapcs64, None),
+                register_return(),
+            ],
+        ),
+    ] {
+        let output = stub_output(
+            effects,
+            "macho",
+            "aarch64",
+            "objc_msgSend$doThing:with:and:",
+        );
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let function = output.ssa.hir().unwrap();
+        let call = emitted.calls.calls.last().expect("a call");
+        assert_eq!(places(function, call), ["x0", "x2", "x3", "x4"], "{label}");
+        assert!(call.hide_arguments, "{label}");
+        assert!(call.show_objc_receiver, "{label}");
+        assert!(call.selector.is_none(), "{label}");
+        assert_eq!(call.arity, Source::Heuristic, "{label}");
+        let printed = text(&output);
+        assert!(
+            printed.contains(
+                "objc_msgSend_doThing_with_and(x20 /* inferred receiver */, x21, x20, x24"
+            ),
+            "{label}: {printed}"
+        );
+    }
+}
+
+#[test]
+fn explicit_call_arguments_keep_an_untouched_stub_receiver_and_its_set_argument() {
+    let output = stub_output(
+        vec![
+            write("x2", constant(7)),
+            call(CallConvention::Aapcs64, None),
+            register_return(),
+        ],
+        "macho",
+        "aarch64",
+        "objc_msgSend$doThing:with:and:",
+    );
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let [call] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(places(function, call), ["x0", "x2"]);
+    assert!(call.hide_arguments);
+    assert!(call.show_objc_receiver);
+    assert!(call.selector.is_none());
+    let printed = text(&output);
+    assert!(
+        printed.contains("objc_msgSend_doThing_with_and(x0 /* inferred receiver */, 7"),
+        "{printed}"
+    );
+    assert!(!printed.contains(", x1"), "{printed}");
+}
+
+#[test]
+fn explicit_call_arguments_do_not_add_stub_arguments_the_caller_did_not_set() {
+    let output = stub_output(
+        vec![
+            write("x0", read("x2")),
+            call(CallConvention::Aapcs64, None),
+            register_return(),
+        ],
+        "macho",
+        "aarch64",
+        "objc_msgSend$doThing:with:and:",
+    );
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let [call] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(places(function, call), ["x0"]);
+    assert!(call.hide_arguments);
+    assert!(call.show_objc_receiver);
+    let printed = text(&output);
+    assert_eq!(
+        printed
+            .matches(
+                "objc_msgSend_doThing_with_and(x2 /* inferred receiver */, ... /* argument count unknown */)"
+            )
+            .count(),
+        1,
+        "{printed}"
+    );
+}
+
+#[test]
+fn explicit_call_arguments_skip_the_x86_64_selector_slot_of_a_stub() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    // rdi is the receiver and rdx the method's argument; rsi is the
+    // selector slot the stub fills itself, whether the caller set it or
+    // left its entry value.
+    for (label, effects) in [
+        (
+            "selector slot set",
+            vec![
+                set("rdi", 1),
+                set("rsi", 2),
+                set("rdx", 9),
+                call(CallConvention::SysvAmd64, None),
+                ret(),
+            ],
+        ),
+        (
+            "selector slot untouched",
+            vec![
+                set("rdi", 1),
+                set("rdx", 9),
+                call(CallConvention::SysvAmd64, None),
+                ret(),
+            ],
+        ),
+    ] {
+        let output = stub_output(effects, "macho", "x86_64", "objc_msgSend$doThing:with:and:");
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let function = output.ssa.hir().unwrap();
+        let [call] = emitted.calls.calls.as_slice() else {
+            panic!("one call expected");
+        };
+        assert_eq!(places(function, call), ["rdi", "rdx"], "{label}");
+        assert!(!call.hide_arguments, "{label}");
+        assert!(!call.show_objc_receiver, "{label}");
+        assert!(call.selector.is_none(), "{label}");
+        let printed = text(&output);
+        let line = printed
+            .lines()
+            .find(|line| line.contains("objc_msgSend_doThing_with_and("))
+            .unwrap_or_else(|| panic!("{label}: no call line in {printed}"));
+        assert!(line.contains("(1, 9)"), "{label}: {printed}");
+        assert!(!line.contains("rsi"), "{label}: {printed}");
+    }
+    // A profile without explicit call arguments keeps the generic list:
+    // every register the caller set, the selector slot included.
+    let old = pipeline::native(
+        program(vec![
+            set("rdi", 1),
+            set("rsi", 2),
+            set("rdx", 9),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]),
+        Some(side("macho", "x86_64")),
+        profile::native(),
+        &BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        },
+        &NamedStub("objc_msgSend$doThing:with:and:"),
+    );
+    let emitted = old.emitted.as_ref().expect("emitted");
+    let function = old.ssa.hir().unwrap();
+    let [old_call] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(places(function, old_call), ["rdi", "rsi", "rdx"]);
+}
+
 /// An ARM32 graph of a verified mode has AAPCS32 from IR schema 61, so its
 /// tail calls are converted under it too; earlier schemas, and a graph
 /// without a mode, name no convention.
