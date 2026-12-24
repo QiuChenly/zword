@@ -1469,8 +1469,10 @@ fn rewrite_deref_cast_after(
 ///   comments, operators, unknown casts such as `(struct s_0_1 *)x` — is
 ///   copied through token for token.
 ///
-/// Text longer than the bound, or with more tokens than the bound, is
-/// returned unchanged.
+/// Text longer than the bound, or with more tokens than the bound, or whose
+/// parentheses, brackets and braces are unbalanced (a truncated or already
+/// damaged line), is returned unchanged: a rewrite that drops the closing
+/// parenthesis of a leading cast must never add to an imbalance.
 pub fn swift_expr(text: &str) -> String {
     if text.len() > MAX_TEXT {
         return text.to_owned();
@@ -1478,7 +1480,34 @@ pub fn swift_expr(text: &str) -> String {
     let Some(tokens) = lex(text) else {
         return text.to_owned();
     };
+    if !groups_balanced(&tokens) {
+        return text.to_owned();
+    }
     join_tokens(&rewrite_tokens(&tokens))
+}
+
+/// Whether every `(`/`[`/`{` in `tokens` has its matching closer, in order.
+/// Closers inside string/char literals and comments are not tokens, so they
+/// do not count.
+fn groups_balanced(tokens: &[Token]) -> bool {
+    let mut stack: Vec<&str> = Vec::new();
+    for token in tokens {
+        if token.kind != TokenKind::Punct {
+            continue;
+        }
+        match token.text.as_str() {
+            "(" => stack.push(")"),
+            "[" => stack.push("]"),
+            "{" => stack.push("}"),
+            ")" | "]" | "}" => {
+                if stack.pop() != Some(token.text.as_str()) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -1555,7 +1584,6 @@ pub fn swift_decl_local(line: &str, assigned_later: bool) -> String {
     }
 }
 
-/// Position of the first top-level assignment `=` in `tokens`.
 fn find_assignment(tokens: &[Token]) -> Option<usize> {
     let mut depth = 0i32;
     for (index, token) in tokens.iter().enumerate() {
@@ -1679,9 +1707,54 @@ pub fn swift_call_labeled(
     out
 }
 
-// ---------------------------------------------------------------------------
-// Swift argument labels and selector mapping
-// ---------------------------------------------------------------------------
+
+/// The Swift argument labels of `selector` padded to `arg_count`: an
+/// argument the selector does not name is `None` (so a truncated call does
+/// not invent labels and an extra argument stays unlabelled).
+///
+/// A selector whose first segment is empty (`:atIndex:`) has no base name
+/// in [`swift_labels`] (empty segments are dropped), but the leading colon
+/// is an unlabelled first argument and the first named segment takes the
+/// bridging rule: its labels are `_` followed by the labels of the
+/// remainder taken as a first segment (`x:atIndex:` → `["_", "atIndex"]`).
+fn padded_selector_labels(selector: &str, arg_count: usize) -> Vec<Option<String>> {
+    let trimmed = selector.trim();
+    let labels: Vec<String> = if trimmed.starts_with(':') && trimmed.contains(':') {
+        let mut labels = vec!["_".to_owned()];
+        let rest = trimmed.trim_start_matches(':');
+        if rest.is_empty() {
+            for _ in 1..trimmed.matches(':').count() {
+                labels.push("_".to_owned());
+            }
+        } else {
+            labels.extend(swift_labels(&format!("x:{rest}")));
+        }
+        labels
+    } else {
+        swift_labels(trimmed)
+    };
+    let mut padded: Vec<Option<String>> = labels
+        .into_iter()
+        .map(|label| (label != "_" && !label.is_empty()).then_some(label))
+        .collect();
+    padded.resize(arg_count, None);
+    padded
+}
+
+/// Format a call to the Objective-C selector `selector`, using its Swift
+/// base name ([`swift_base_name`]) and argument labels ([`swift_labels`]):
+/// `buttonWithTitle:target:action:` → `button(title: t, target: target,
+/// action: action)`, `setDelegate:` → `set(delegate: d)`,
+/// `initWithFrame:` → `init(frame: frame)`, `run` → `run()`.
+///
+/// Labels apply positionally: an argument the selector does not name, or
+/// past the selector's label count, is printed unlabelled.
+pub fn swift_selector_call(receiver: Option<&str>, selector: &str, args: &[String]) -> String {
+    let name = swift_base_name(selector);
+    let padded = padded_selector_labels(selector, args.len());
+    let borrowed: Vec<Option<&str>> = padded.iter().map(|label| label.as_deref()).collect();
+    swift_call_labeled(receiver, &name, args, &borrowed)
+}
 
 /// Split an Objective-C selector at its colons into its segments
 /// (`indexPathForRow:inSection:` → `["indexPathForRow", "inSection"]`).

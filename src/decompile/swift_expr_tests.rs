@@ -7,8 +7,8 @@
 
 use super::swift_expr::{
     MAX_TEXT, SwiftSelectorForm, camel_words, objc_selector_swift, swift_binary_op, swift_call,
-    swift_call_labeled, swift_decl, swift_decl_local, swift_expr, swift_labels, swift_type,
-    swift_type_from_metadata,
+    swift_call_labeled, swift_decl, swift_decl_local, swift_expr, swift_labels,
+    swift_selector_call, swift_type, swift_type_from_metadata,
 };
 
 #[test]
@@ -516,6 +516,20 @@ fn calls_format_with_and_without_receiver() {
         ),
         "app.move(to: x, y)"
     );
+    // A label that is empty, `_` or not an identifier prints nothing.
+    assert_eq!(
+        swift_call_labeled(
+            None,
+            "f",
+            &["a".to_owned(), "b".to_owned()],
+            &[None, Some("")]
+        ),
+        "f(a, b)"
+    );
+    assert_eq!(
+        swift_call_labeled(None, "f", &["a".to_owned()], &[Some("not a label")]),
+        "f(a)"
+    );
 }
 
 #[test]
@@ -594,6 +608,18 @@ fn swift_labels_follow_the_bridging_rule() {
     );
     assert_eq!(swift_labels("application:openFile:"), vec!["_", "openFile"]);
     assert_eq!(swift_labels(""), Vec::<String>::new());
+    assert_eq!(
+        swift_labels("setTitle:forState:"),
+        vec!["title", "forState"]
+    );
+    assert_eq!(swift_labels("setNeedsDisplay"), Vec::<String>::new());
+    assert_eq!(swift_labels("initWith:"), vec!["_"]);
+    assert_eq!(swift_labels("indexPathForRow:inSection:").len(), 2);
+    assert_eq!(
+        super::swift_expr::swift_base_name("buttonWithTitle:target:action:"),
+        "button"
+    );
+    assert_eq!(super::swift_expr::swift_base_name("run"), "run");
     assert_eq!(camel_words("URLString"), vec!["URL", "String"]);
     assert_eq!(camel_words("initWithFrame"), vec!["init", "With", "Frame"]);
 }
@@ -611,4 +637,143 @@ fn casts_and_dereferences_after_keywords_are_rewritten() {
     );
     // `sizeof` with a parenthesised type has no operand: not a cast.
     assert_eq!(swift_expr("sizeof (uint64_t)"), "sizeof (uint64_t)");
+}
+
+#[test]
+fn unbalanced_input_is_returned_unchanged() {
+    // A leading cast whose closing parenthesis is already missing upstream:
+    // rewriting it must not consume the `)` that belongs to an outer group.
+    assert_eq!(swift_expr("(uint64_t *)(v1 + 8"), "(uint64_t *)(v1 + 8");
+    assert_eq!(swift_expr("(int64_t(x"), "(int64_t(x");
+    assert_eq!(swift_expr("(self.settings"), "(self.settings");
+    assert_eq!(swift_expr("((v1).pointee"), "((v1).pointee");
+    assert_eq!(swift_expr("a + (int64_t)b"), "a + Int64(b)");
+    // A pointer cast is not a scalar cast: balanced text stays as printed.
+    assert_eq!(swift_expr("(uint64_t *)(v1 + 8)"), "(uint64_t *)(v1 + 8)");
+    assert_eq!(swift_expr("(uint64_t)(v1 + 8)"), "UInt64(v1 + 8)");
+    // Closing parentheses inside strings and comments do not balance a group.
+    assert_eq!(swift_expr("foo(\")\""), "foo(\")\"");
+    assert_eq!(swift_expr("foo(/* ) */"), "foo(/* ) */");
+}
+
+#[test]
+fn declarations_with_balanced_casts_stay_balanced() {
+    assert_eq!(
+        swift_decl("uint64_t *v4 = (uint64_t *)(v1 + 8);"),
+        "let v4: UnsafeMutablePointer<UInt64> = (uint64_t *)(v1 + 8)"
+    );
+    assert_eq!(
+        swift_decl("uint64_t v4 = (uint64_t)(v1 + 8);"),
+        "let v4: UInt64 = UInt64(v1 + 8)"
+    );
+    // Unbalanced right-hand side: the initializer is left verbatim.
+    assert_eq!(
+        swift_decl("uint64_t v4 = (uint64_t)(v1 + 8;"),
+        "let v4: UInt64 = (uint64_t)(v1 + 8"
+    );
+}
+
+#[test]
+fn pointee_chains_keep_parenthesised_bases() {
+    assert_eq!(
+        swift_expr("*(uint64_t*)(rsp - 0x68)"),
+        "(rsp - 0x68).pointee"
+    );
+    assert_eq!(
+        swift_expr("*(uint64_t*)(rsp - 0x68) + *(uint64_t*)(r13 + 0x10)"),
+        "(rsp - 0x68).pointee + (r13 + 0x10).pointee"
+    );
+    assert_eq!(
+        swift_expr("*(uint64_t*)(*(uint64_t*)(*v1 + 0x20) + 0x8)"),
+        "((*v1 + 0x20).pointee + 0x8).pointee"
+    );
+    assert_eq!(swift_expr("*(uint64_t*)v1 + 8"), "v1.pointee + 8");
+    assert_eq!(
+        swift_expr("(int64_t)*(uint64_t*)(self.settings)"),
+        "Int64((self.settings).pointee)"
+    );
+}
+
+#[test]
+fn selector_literals_pass_through_expressions() {
+    // A selector literal inside a call argument is left byte-identical.
+    assert_eq!(
+        swift_expr("foo(Selector(\"setDelegate:\"))"),
+        "foo(Selector(\"setDelegate:\"))"
+    );
+    assert_eq!(
+        swift_expr("foo(#selector(NSApplication.run))"),
+        "foo(#selector(NSApplication.run))"
+    );
+    assert_eq!(
+        swift_expr("Selector(\"setDelegate:\")"),
+        "Selector(\"setDelegate:\")"
+    );
+    assert_eq!(swift_expr("Selector(\"run\")"), "Selector(\"run\")");
+    assert_eq!(
+        swift_expr("Selector(\"initWithFrame:title:\")"),
+        "Selector(\"initWithFrame:title:\")"
+    );
+    assert_eq!(swift_expr("Selector(\"::\")"), "Selector(\"::\")");
+    assert_eq!(
+        swift_expr("Selector(\"has space:\")"),
+        "Selector(\"has space:\")"
+    );
+    assert_eq!(swift_expr("#selector(openSettings)"), "#selector(openSettings)");
+}
+
+#[test]
+fn selector_calls_use_base_name_and_labels() {
+    let args = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        swift_selector_call(
+            Some("view"),
+            "buttonWithTitle:target:action:",
+            &args(&["t", "target", "action"])
+        ),
+        "view.button(title: t, target: target, action: action)"
+    );
+    assert_eq!(
+        swift_selector_call(Some("app"), "setDelegate:", &args(&["d"])),
+        "app.set(delegate: d)"
+    );
+    assert_eq!(
+        swift_selector_call(Some("layer"), "initWithFrame:", &args(&["frame"])),
+        "layer.init(frame: frame)"
+    );
+    assert_eq!(
+        swift_selector_call(
+            Some("view"),
+            "insertSublayer:atIndex:",
+            &args(&["sub", "0"])
+        ),
+        "view.insert(sublayer: sub, atIndex: 0)"
+    );
+    assert_eq!(
+        swift_selector_call(
+            Some("app"),
+            "application:openFile:",
+            &args(&["app", "path"])
+        ),
+        "app.application(app, openFile: path)"
+    );
+    assert_eq!(
+        swift_selector_call(Some("app"), "run", &args(&[])),
+        "app.run()"
+    );
+    assert_eq!(swift_selector_call(None, "run", &args(&[])), "run()");
+    assert_eq!(
+        swift_selector_call(Some("app"), "setDelegate:", &args(&["a", "b"])),
+        "app.set(delegate: a, b)"
+    );
+    assert_eq!(
+        swift_selector_call(Some("app"), "setDelegate:", &args(&[])),
+        "app.set(delegate: )".replace("delegate: ", "")
+    );
+    assert_eq!(swift_selector_call(Some("app"), "", &args(&[])), "app.()");
 }
