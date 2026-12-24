@@ -1809,7 +1809,7 @@ pub fn swift_labels(selector: &str) -> Vec<String> {
 /// (`initWithFrame:` → `init`, `indexPathForRow:inSection:` → `index`,
 /// `application:openFile:` → `application`); a selector without colons
 /// keeps its whole name (`run`, `init`).
-fn swift_base_name(selector: &str) -> String {
+pub(crate) fn swift_base_name(selector: &str) -> String {
     if !selector.contains(':') {
         // A selector without colons takes no arguments: its name is the
         // whole selector (`run`, `init`).

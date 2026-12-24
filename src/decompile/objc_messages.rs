@@ -1130,7 +1130,12 @@ pub fn send_facts(
                 };
                 match selector_arg.and_then(|value| selector_of(function, value, callees)) {
                     Some((selector, _)) => selector,
-                    None => continue,
+                    // A selector reference the SSA value no longer names:
+                    // the recovered call's own selector still states it.
+                    None => match call.selector.clone() {
+                        Some(selector) => selector,
+                        None => continue,
+                    },
                 }
             }
         };

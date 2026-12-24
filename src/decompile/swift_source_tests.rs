@@ -152,6 +152,8 @@ fn facts<'a>(entry: &'a Entry) -> Facts<'a> {
         instance_vars: BTreeMap::new(),
         locals: BTreeMap::new(),
         line_sends: std::cell::RefCell::new(Vec::new()),
+        param_decls: Vec::new(),
+        param_names: BTreeMap::new(),
     }
 }
 
@@ -172,6 +174,8 @@ fn facts_with<'a>(entry: &'a Entry, callees: &'a dyn CalleeSource) -> Facts<'a> 
         instance_vars: BTreeMap::new(),
         locals: BTreeMap::new(),
         line_sends: std::cell::RefCell::new(Vec::new()),
+        param_decls: Vec::new(),
+        param_names: BTreeMap::new(),
     }
 }
 
@@ -680,7 +684,7 @@ fn typed_parameters_and_results_from_the_symbol() {
     assert_eq!(
         swift_parameters(&symbol, &abi),
         vec![
-            "_ rdi: Notification".to_owned(),
+            "_ arg0: Notification".to_owned(),
             "animated: Bool".to_owned()
         ]
     );
@@ -760,5 +764,7 @@ fn facts_unknown<'a>(entry: &'a Entry) -> Facts<'a> {
         instance_vars: BTreeMap::new(),
         locals: BTreeMap::new(),
         line_sends: std::cell::RefCell::new(Vec::new()),
+        param_decls: Vec::new(),
+        param_names: BTreeMap::new(),
     }
 }
