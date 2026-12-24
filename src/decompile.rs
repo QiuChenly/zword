@@ -77,6 +77,8 @@ pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
 #[cfg(test)]
+mod emit_text_send_tests;
+#[cfg(test)]
 mod entry_spill_types_tests;
 pub mod eval;
 pub(crate) mod explicit_returns;
@@ -118,9 +120,16 @@ pub mod macho_cleanup;
 mod named_objects_tests;
 pub mod names;
 pub mod narrow_args;
+pub mod objc_api;
+#[cfg(test)]
+mod objc_api_tests;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
+pub mod objc_source;
+#[cfg(test)]
+mod objc_source_tests;
+pub(crate) mod swift_names_layer;
 pub mod origin;
 pub mod pac;
 pub mod pair_results;

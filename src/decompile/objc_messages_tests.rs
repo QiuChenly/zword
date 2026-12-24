@@ -21,15 +21,54 @@ const SUPER2: u64 = 0x9100;
 const STUB: u64 = 0x9200;
 const ALLOC: u64 = 0x9300;
 const STRET: u64 = 0x9400;
+const OPT_SELF: u64 = 0x9500;
+const OPT_CLASS: u64 = 0x9504;
+const META_APPDEL: u64 = 0x9600;
+const ALLOC_ZONE: u64 = 0x9700;
+const RETAIN_AUTO: u64 = 0x9800;
 const SEL_DO: u64 = 0x6000;
 const SEL_CREATE: u64 = 0x6008;
 const SEL_DO_AGAIN: u64 = 0x6010;
+const SEL_SHARED: u64 = 0x6020;
+const SEL_INIT: u64 = 0x6028;
+const SEL_SET_DELEGATE: u64 = 0x6030;
+const SEL_RUN: u64 = 0x6038;
 const CLASS_BAR: u64 = 0x6800;
+const CLASS_NSAPP: u64 = 0x6900;
+const SWIFT_APP: u64 = 0x8800;
+const SWIFT_APP_AGAIN: u64 = 0x8808;
 
 /// The names and Objective-C tables of a small image. `method` names the
 /// function at entry 0.
 struct Image {
     method: Option<&'static str>,
+    /// Swift globals: `(address, static display type, printed data name)`.
+    swift_globals: &'static [(u64, &'static str, &'static str)],
+    /// Swift metadata accessor functions: `(function address, type path)`.
+    metadata: &'static [(u64, &'static str)],
+    /// Import pointer slots bound to SDK globals: `(slot, import name,
+    /// declared pointer type)`.
+    imports: &'static [(u64, &'static str)],
+}
+
+impl Default for Image {
+    fn default() -> Self {
+        Self {
+            method: None,
+            swift_globals: &[],
+            metadata: &[],
+            imports: &[],
+        }
+    }
+}
+
+impl Image {
+    fn with_method(method: &'static str) -> Self {
+        Self {
+            method: Some(method),
+            ..Self::default()
+        }
+    }
 }
 
 impl CalleeSource for Image {
@@ -40,14 +79,26 @@ impl CalleeSource for Image {
             // As `callees::display_name` prints the stub.
             STUB => Some("objc_msgSend_doThing_with".to_owned()),
             ALLOC => Some("objc_alloc".to_owned()),
+            ALLOC_ZONE => Some("objc_allocWithZone".to_owned()),
+            OPT_SELF => Some("objc_opt_self".to_owned()),
+            OPT_CLASS => Some("objc_opt_class".to_owned()),
+            RETAIN_AUTO => Some("objc_retainAutoreleasedReturnValue".to_owned()),
+            META_APPDEL => Some("type_metadata_accessor_for_Fixture_Delegate".to_owned()),
             STRET => Some("objc_msgSend_stret".to_owned()),
             _ => None,
         }
     }
 
     fn prototype(&self, callee: &super::calls::Callee<'_>) -> Option<Prototype> {
-        // objc_alloc(Class): one parameter.
-        matches!(callee, super::calls::Callee::Address(ALLOC)).then_some(Prototype {
+        // One-parameter runtime helpers and the metadata accessor's
+        // metadata request argument.
+        matches!(
+            callee,
+            super::calls::Callee::Address(
+                ALLOC | ALLOC_ZONE | OPT_SELF | OPT_CLASS | RETAIN_AUTO | META_APPDEL
+            )
+        )
+        .then_some(Prototype {
             parameters: 1,
             variadic: false,
             row: 1,
@@ -59,6 +110,10 @@ impl CalleeSource for Image {
             // The stub's address answers its selector (callees::Builder::objc).
             SEL_DO | SEL_DO_AGAIN | STUB => Some("doThing:with:".to_owned()),
             SEL_CREATE => Some("create".to_owned()),
+            SEL_SHARED => Some("sharedApplication".to_owned()),
+            SEL_INIT => Some("init".to_owned()),
+            SEL_SET_DELEGATE => Some("setDelegate:".to_owned()),
+            SEL_RUN => Some("run".to_owned()),
             // A hostile selector that would end a C comment.
             0x6018 => Some("evil*/ x = 1; /*:".to_owned()),
             _ => None,
@@ -68,10 +123,39 @@ impl CalleeSource for Image {
     fn objc_class_ref(&self, slot: u64) -> Option<String> {
         match slot {
             CLASS_BAR => Some("Bar".to_owned()),
+            CLASS_NSAPP => Some("NSApplication".to_owned()),
             // The function's entry answers the method it implements.
             0 => self.method.map(str::to_owned),
             _ => None,
         }
+    }
+
+    fn data_name(&self, address: u64) -> Option<String> {
+        self.swift_globals
+            .iter()
+            .find(|row| row.0 == address)
+            .map(|row| row.2.to_owned())
+    }
+
+    fn data_swift_type(&self, address: u64) -> Option<String> {
+        self.swift_globals
+            .iter()
+            .find(|row| row.0 == address)
+            .map(|row| row.1.to_owned())
+    }
+
+    fn swift_type_metadata(&self, function: u64) -> Option<String> {
+        self.metadata
+            .iter()
+            .find(|row| row.0 == function)
+            .map(|row| row.1.to_owned())
+    }
+
+    fn import_pointer_class(&self, slot: u64) -> Option<String> {
+        self.imports
+            .iter()
+            .find(|row| row.0 == slot)
+            .map(|row| row.1.to_owned())
     }
 }
 
@@ -114,9 +198,13 @@ fn emit(
     super::pipeline::native(ir, Some(side("macho", arch)), profile, &options, image)
 }
 
-/// Today's annotating profile over the native row with call-site evidence.
+/// Today's annotating profile over the native row with call-site evidence:
+/// the Objective-C source layer is the one that carries the extended
+/// receiver facts.
 fn annotating() -> &'static profile::SemanticProfile {
-    profile::with_objc_messages(profile::with_call_site_evidence(profile::native()))
+    profile::with_objc_source(profile::with_objc_messages(
+        profile::with_call_site_evidence(profile::native()),
+    ))
 }
 
 fn sends(output: &Output, image: &Image) -> Vec<objc_messages::MessageSend> {
@@ -129,7 +217,7 @@ fn sends(output: &Output, image: &Image) -> Vec<objc_messages::MessageSend> {
 
 #[test]
 fn x86_64_selector_from_a_selector_reference_and_receiver_from_a_class_reference() {
-    let image = Image { method: None };
+    let image = Image::default();
     let ir = line(vec![
         write("rdi", load(absolute(CLASS_BAR))),
         write("rsi", load(absolute(SEL_CREATE))),
@@ -163,14 +251,16 @@ fn x86_64_selector_from_a_selector_reference_and_receiver_from_a_class_reference
 /// finds the call's line by the callee name token's origin.
 #[test]
 fn sends_are_annotated_without_call_site_evidence() {
-    let image = Image { method: None };
+    let image = Image::default();
     let ir = line(vec![
         write("rdi", load(absolute(CLASS_BAR))),
         write("rsi", load(absolute(SEL_CREATE))),
         call(SEND, CallConvention::SysvAmd64),
         Effect::Return { stack_pop_bytes: 0 },
     ]);
-    let plain = profile::with_objc_messages(profile::with_readable(profile::native()));
+    let plain = profile::with_objc_source(profile::with_objc_messages(profile::with_readable(
+        profile::native(),
+    )));
     assert!(plain.renders_objc_messages() && !plain.has_call_site_evidence());
     let printed = text(&emit(ir, "x86_64", &image, plain));
     let line = printed
@@ -182,9 +272,7 @@ fn sends_are_annotated_without_call_site_evidence() {
 
 #[test]
 fn arm64_selector_stub_names_the_selector_and_self_is_the_methods_class() {
-    let image = Image {
-        method: Some("-[Foo run]"),
-    };
+    let image = Image::with_method("-[Foo run]");
     // x0 still holds self at the stub call.
     let ir = line(vec![
         call(STUB, CallConvention::Aapcs64),
@@ -219,14 +307,14 @@ fn arm64_selector_stub_names_the_selector_and_self_is_the_methods_class() {
 #[test]
 fn self_is_unknown_outside_a_method_and_after_it_is_replaced() {
     // Not an IMP: the entry value of x0 is not known to be any class.
-    let image = Image { method: None };
+    let image = Image::default();
     let ir = line(vec![
         write("x1", load(absolute(SEL_DO))),
         call(SEND, CallConvention::Aapcs64),
         Effect::Return { stack_pop_bytes: 0 },
     ]);
     let output = emit(ir, "aarch64", &image, annotating());
-    let found = sends(&output, &image);
+    let found = sends(&output, &unbound);
     assert_eq!(found[0].receiver, Receiver::Unknown);
     assert!(
         text(&output).contains("/* objc: [? doThing:with:] receiver class unknown */"),
@@ -235,9 +323,7 @@ fn self_is_unknown_outside_a_method_and_after_it_is_replaced() {
     );
     // In a method, a receiver that is not the entry value of x0 (here a
     // constant) is unknown too: no class is guessed.
-    let image = Image {
-        method: Some("-[Foo run]"),
-    };
+    let image = Image::with_method("-[Foo run]");
     let ir = line(vec![
         write("x0", constant(0x7000)),
         write("x1", load(absolute(SEL_DO))),
@@ -250,9 +336,7 @@ fn self_is_unknown_outside_a_method_and_after_it_is_replaced() {
 
 #[test]
 fn super2_looks_up_from_the_superclass_of_the_methods_class() {
-    let image = Image {
-        method: Some("+[Foo make]"),
-    };
+    let image = Image::with_method("+[Foo make]");
     let ir = line(vec![
         write("x0", read("sp")),
         write("x1", load(absolute(SEL_CREATE))),
@@ -275,7 +359,7 @@ fn super2_looks_up_from_the_superclass_of_the_methods_class() {
         text(&output)
     );
     // Outside a method the super struct's class is not known.
-    let image = Image { method: None };
+    let image = Image::default();
     let output = emit(
         line(vec![
             write("x0", read("sp")),
@@ -292,7 +376,7 @@ fn super2_looks_up_from_the_superclass_of_the_methods_class() {
 
 #[test]
 fn an_allocated_instance_has_the_class_it_was_allocated_from() {
-    let image = Image { method: None };
+    let image = Image::default();
     let ir = line(vec![
         write("x0", load(absolute(CLASS_BAR))),
         call(ALLOC, CallConvention::Aapcs64),
@@ -320,8 +404,258 @@ fn an_allocated_instance_has_the_class_it_was_allocated_from() {
 }
 
 #[test]
+fn opt_self_class_and_retain_autoreleased_chain_shared_application() {
+    let image = Image::default();
+    let ir = line(vec![
+        write("x0", load(absolute(CLASS_NSAPP))),
+        call(OPT_SELF, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_SHARED))),
+        call(SEND, CallConvention::Aapcs64),
+        call(RETAIN_AUTO, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_RUN))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let output = emit(ir, "aarch64", &image, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found.len(), 2, "{found:?}\n{}", text(&output));
+    assert_eq!(found[0].selector, "sharedApplication");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::ClassObject {
+            class: "NSApplication".to_owned(),
+            slot: CLASS_NSAPP
+        }
+    );
+    assert_eq!(found[1].selector, "run");
+    assert_eq!(
+        found[1].receiver,
+        Receiver::MessageInstance {
+            class: "NSApplication".to_owned(),
+            selector: "sharedApplication".to_owned(),
+            class_method: true,
+            receiver_class: "NSApplication".to_owned()
+        }
+    );
+    assert!(!found[1].receiver.is_class_object());
+    assert_eq!(found[1].receiver.class(), Some("NSApplication"));
+    let printed = text(&output);
+    assert!(
+        printed.contains("/* objc: [NSApplication sharedApplication] */"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "/* objc: [NSApplication run] receiver class from +[NSApplication sharedApplication] */"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn x86_64_opt_self_result_in_rax_is_the_send_receiver() {
+    let image = Image::default();
+    let ir = line(vec![
+        write("rdi", load(absolute(CLASS_NSAPP))),
+        call(OPT_SELF, CallConvention::SysvAmd64),
+        write("rdi", read("rax")),
+        write("rsi", load(absolute(SEL_SHARED))),
+        call(SEND, CallConvention::SysvAmd64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let output = emit(ir, "x86_64", &image, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found.len(), 1, "{found:?}\n{}", text(&output));
+    assert_eq!(found[0].selector, "sharedApplication");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::ClassObject {
+            class: "NSApplication".to_owned(),
+            slot: CLASS_NSAPP
+        }
+    );
+    assert!(
+        text(&output).contains("/* objc: [NSApplication sharedApplication] */"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn alloc_with_zone_of_swift_metadata_allocates_the_metadata_class() {
+    let image = Image {
+        metadata: &[(META_APPDEL, "Fixture.Delegate")],
+        ..Image::default()
+    };
+    let ir = line(vec![
+        write("x0", constant(0)),
+        call(META_APPDEL, CallConvention::Aapcs64),
+        call(ALLOC_ZONE, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_INIT))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x1", load(absolute(SEL_SET_DELEGATE))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let output = emit(ir, "aarch64", &image, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found.len(), 2, "{found:?}\n{}", text(&output));
+    assert_eq!(found[0].selector, "init");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::AllocatedFromMetadata {
+            class: "Fixture.Delegate".to_owned(),
+            accessor: META_APPDEL,
+            allocator: "objc_allocWithZone".to_owned()
+        }
+    );
+    assert_eq!(found[1].selector, "setDelegate:");
+    assert_eq!(
+        found[1].receiver,
+        Receiver::MessageInstance {
+            class: "Fixture.Delegate".to_owned(),
+            selector: "init".to_owned(),
+            class_method: false,
+            receiver_class: "Fixture.Delegate".to_owned()
+        }
+    );
+    let printed = text(&output);
+    assert!(
+        printed.contains(
+            "/* objc: [(Fixture.Delegate instance) init] receiver from objc_allocWithZone of Swift metadata accessor at 0x9600 */"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "/* objc: [Fixture.Delegate setDelegate:] receiver class from -[Fixture.Delegate init] */"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_load_from_a_swift_global_is_an_instance_of_its_static_type() {
+    let image = Image {
+        swift_globals: &[(SWIFT_APP, "NSApplication", "Fixture_app")],
+        ..Image::default()
+    };
+    let ir = line(vec![
+        write("x0", load(absolute(SWIFT_APP))),
+        write("x1", load(absolute(SEL_SET_DELEGATE))),
+        call(SEND, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let output = emit(ir, "aarch64", &image, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found.len(), 1, "{found:?}\n{}", text(&output));
+    assert_eq!(found[0].selector, "setDelegate:");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::SwiftGlobal {
+            class: "NSApplication".to_owned(),
+            address: SWIFT_APP,
+            global: Some("Fixture_app".to_owned())
+        }
+    );
+    assert_eq!(found[0].receiver.global_name(), Some("Fixture_app"));
+    assert!(!found[0].receiver.is_class_object());
+    assert!(
+        text(&output).contains(
+            "/* objc: [NSApplication setDelegate:] receiver class from Swift global Fixture_app */"
+        ),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn a_join_of_swift_global_loads_of_one_type_keeps_the_class() {
+    let image = Image {
+        swift_globals: &[
+            (SWIFT_APP, "NSApplication", "Fixture_app"),
+            (SWIFT_APP_AGAIN, "NSApplication", "Fixture_app2"),
+        ],
+        ..Image::default()
+    };
+    let ir = function(vec![
+        IrBlock {
+            start: 0,
+            successors: vec![0x20, 0x10],
+            instructions: vec![
+                instruction(
+                    0,
+                    LiftStatus::Exact,
+                    vec![compare(read("rcx"), constant(0))],
+                ),
+                instruction(1, LiftStatus::Exact, vec![branch(0x20, Some("e"))]),
+            ],
+        },
+        IrBlock {
+            start: 0x10,
+            successors: vec![0x30],
+            instructions: vec![
+                instruction(
+                    0x10,
+                    LiftStatus::Exact,
+                    vec![write("rdi", load(absolute(SWIFT_APP)))],
+                ),
+                instruction(0x11, LiftStatus::Exact, vec![branch(0x30, None)]),
+            ],
+        },
+        block(
+            0x20,
+            &[0x30],
+            vec![write("rdi", load(absolute(SWIFT_APP_AGAIN)))],
+        ),
+        IrBlock {
+            start: 0x30,
+            successors: Vec::new(),
+            instructions: vec![
+                instruction(
+                    0x30,
+                    LiftStatus::Exact,
+                    vec![write("rsi", load(absolute(SEL_RUN)))],
+                ),
+                instruction(
+                    0x31,
+                    LiftStatus::Partial,
+                    vec![call(SEND, CallConvention::SysvAmd64)],
+                ),
+                instruction(
+                    0x32,
+                    LiftStatus::Exact,
+                    vec![Effect::Return { stack_pop_bytes: 0 }],
+                ),
+            ],
+        },
+    ]);
+    let output = emit(ir, "x86_64", &image, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found.len(), 1, "{found:?}\n{}", text(&output));
+    assert_eq!(found[0].selector, "run");
+    // The first input's provenance is kept; the class is the one both
+    // inputs prove.
+    assert_eq!(found[0].receiver.class(), Some("NSApplication"));
+    assert!(
+        matches!(
+            found[0].receiver.global_name(),
+            Some("Fixture_app" | "Fixture_app2")
+        ),
+        "{:?}",
+        found[0].receiver
+    );
+    let printed = text(&output);
+    assert!(
+        printed.contains("receiver class from Swift global Fixture_app")
+            && printed.contains("[NSApplication run]"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn x86_64_struct_return_sends_take_the_selector_from_rdx() {
-    let image = Image { method: None };
+    let image = Image::default();
     let ir = line(vec![
         write("rdi", constant(0x7100)),
         write("rsi", load(absolute(CLASS_BAR))),
@@ -339,7 +673,7 @@ fn x86_64_struct_return_sends_take_the_selector_from_rdx() {
 
 #[test]
 fn a_join_of_loads_of_one_selector_is_an_inferred_selector() {
-    let image = Image { method: None };
+    let image = Image::default();
     // if (rcx == 0) rsi = sel_ref_a else rsi = sel_ref_b; both hold
     // doThing:with:.
     let ir = function(vec![
@@ -412,7 +746,7 @@ fn a_join_of_loads_of_one_selector_is_an_inferred_selector() {
 
 #[test]
 fn names_from_the_image_cannot_end_the_comment() {
-    let image = Image { method: None };
+    let image = Image::default();
     let ir = line(vec![
         write("rdi", constant(0x7000)),
         write("rsi", load(absolute(0x6018))),
@@ -430,10 +764,58 @@ fn names_from_the_image_cannot_end_the_comment() {
 }
 
 #[test]
-fn profiles_without_the_annotation_keep_their_text() {
+fn extended_receiver_rules_apply_only_under_the_objc_source_layer() {
+    // The same IR under the frozen message-only profile keeps the
+    // original rules' comments; the Objective-C source layer adds the
+    // Swift global and SDK factory facts.
     let image = Image {
-        method: Some("-[Foo run]"),
+        swift_globals: &[(SWIFT_APP, "NSApplication", "Fixture_app")],
+        metadata: &[(META_APPDEL, "Fixture.Delegate")],
+        ..Image::default()
     };
+    let ir = || {
+        line(vec![
+            write("x0", load(absolute(SWIFT_APP))),
+            write("x1", load(absolute(SEL_RUN))),
+            call(SEND, CallConvention::Aapcs64),
+            write("x0", constant(0)),
+            call(META_APPDEL, CallConvention::Aapcs64),
+            call(ALLOC_ZONE, CallConvention::Aapcs64),
+            write("x1", load(absolute(SEL_INIT))),
+            call(SEND, CallConvention::Aapcs64),
+            Effect::Return { stack_pop_bytes: 0 },
+        ])
+    };
+    let frozen = profile::with_objc_messages(profile::with_call_site_evidence(profile::native()));
+    assert!(frozen.renders_objc_messages() && !frozen.renders_objc_source());
+    let legacy = text(&emit(ir(), "aarch64", &image, frozen));
+    assert!(
+        legacy.contains("/* objc: [? run] receiver class unknown */"),
+        "{legacy}"
+    );
+    assert!(
+        legacy.contains("/* objc: [?.init] receiver class unknown */")
+            || legacy.contains("/* objc: [? init] receiver class unknown */"),
+        "{legacy}"
+    );
+    let extended = text(&emit(ir(), "aarch64", &image, annotating()));
+    assert!(
+        extended.contains(
+            "/* objc: [NSApplication run] receiver class from Swift global Fixture_app */"
+        ),
+        "{extended}"
+    );
+    assert!(
+        extended.contains(
+            "/* objc: [(Fixture.Delegate instance) init] receiver from objc_allocWithZone of Swift metadata accessor at 0x9600 */"
+        ),
+        "{extended}"
+    );
+}
+
+#[test]
+fn profiles_without_the_annotation_keep_their_text() {
+    let image = Image::with_method("-[Foo run]");
     let ir = || {
         line(vec![
             write("rdi", load(absolute(CLASS_BAR))),
@@ -553,3 +935,94 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
         assert_eq!(row.id, id);
     }
 }
+
+#[test]
+fn a_load_from_an_sdk_global_import_is_an_instance_of_its_declared_class() {
+    // `NSApp` is the AppKit global `NSApplication *` (objc_api::global); a
+    // load from its import pointer is an NSApplication instance, also
+    // through the null check's block value and a signed extension.
+    const NSAPP: u64 = 0x7000;
+    const IMPORTS: &[(u64, &str, &str)] = &[(NSAPP, "NSApp", "NSApplication *")];
+    let nsapp = NSAPP;
+    let image = Image {
+        imports: IMPORTS,
+        ..Image::default()
+    };
+    let ir = || {
+        line(vec![
+            write("rdi", load(absolute(nsapp))),
+            write("rsi", load(absolute(SEL_SET_DELEGATE))),
+            call(SEND, CallConvention::SysvAmd64),
+            Effect::Return { stack_pop_bytes: 0 },
+        ])
+    };
+    let output = emit(ir(), "x86_64", &image, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found.len(), 1, "{found:?}\n{}", text(&output));
+    assert_eq!(found[0].selector, "setDelegate:");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::GlobalInstance {
+            class: "NSApplication".to_owned(),
+            slot: nsapp,
+            global: "NSApp".to_owned()
+        }
+    );
+    assert_eq!(found[0].receiver.label(), "sdk_global_instance");
+    assert_eq!(found[0].receiver.global_name(), None);
+    assert!(!found[0].receiver.is_class_object());
+    let printed = text(&output);
+    // The send comment names the imported global and its slot.
+    assert!(
+        printed.contains(
+            "/* objc: [NSApplication setDelegate:] receiver class from imported global NSApp (0x7000) */"
+        ),
+        "{printed}"
+    );
+    // Without the import binding the same load proves nothing: a slot the
+    // table does not name as a global keeps `receiver class unknown`.
+    let unbound = Image::default();
+    let output = emit(ir(), "x86_64", &unbound, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found[0].receiver, Receiver::Unknown);
+    assert!(
+        text(&output).contains("receiver class unknown"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn sdk_global_import_receiver_applies_only_under_the_objc_source_layer() {
+    const NSAPP: u64 = 0x7000;
+    const IMPORTS: &[(u64, &str, &str)] = &[(NSAPP, "NSApp", "NSApplication *")];
+    let nsapp = NSAPP;
+    let image = Image {
+        imports: IMPORTS,
+        ..Image::default()
+    };
+    let ir = || {
+        line(vec![
+            write("rdi", load(absolute(nsapp))),
+            write("rsi", load(absolute(SEL_RUN))),
+            call(SEND, CallConvention::SysvAmd64),
+            Effect::Return { stack_pop_bytes: 0 },
+        ])
+    };
+    // The frozen message-annotated profile keeps `receiver class unknown`.
+    let frozen = profile::with_objc_messages(profile::with_call_site_evidence(profile::native()));
+    assert!(!frozen.renders_objc_source());
+    let legacy = text(&emit(ir(), "x86_64", &image, frozen));
+    assert!(
+        legacy.contains("/* objc: [? run] receiver class unknown */"),
+        "{legacy}"
+    );
+    let extended = text(&emit(ir(), "x86_64", &image, annotating()));
+    assert!(
+        extended.contains(
+            "/* objc: [NSApplication run] receiver class from imported global NSApp (0x7000) */"
+        ),
+        "{extended}"
+    );
+}
+

@@ -238,6 +238,7 @@ pub mod strings;
 pub mod sweep;
 mod sweep_results;
 pub mod swift;
+pub mod swift_names;
 pub mod symbols;
 pub mod thread_starts;
 mod thumb_it;

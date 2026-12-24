@@ -579,6 +579,83 @@ pub trait CalleeSource {
         None
     }
 
+    /// The SDK-declared class of the global object pointer an imported
+    /// variable names at the import pointer `slot` (built-in
+    /// `super::objc_api::global` table: `NSApp` is `NSApplication *`).
+    /// Only names the table declares as globals answer; an import that is
+    /// not an SDK global object pointer (a function, a constant, an
+    /// arbitrary symbol) gives `None`. Asked by the Objective-C source
+    /// layer's receiver analysis only.
+    fn import_pointer_class(&self, _slot: u64) -> Option<String> {
+        None
+    }
+
+    /// The Swift static type of the data symbol at `address`, read from
+    /// the symbol's raw Swift mangling (a global variable's type, e.g.
+    /// `NSApplication` or `Fixture.Delegate`). Only Swift globals have
+    /// one; other data symbols and Swift symbols without a static type
+    /// give `None`.
+    fn data_swift_type(&self, _address: u64) -> Option<String> {
+        None
+    }
+
+    /// The Swift type whose metadata accessor is the function at
+    /// `function` (`$s...CMa`, e.g. `Fixture.Delegate`). Only metadata
+    /// accessor symbols have one.
+    fn swift_type_metadata(&self, _function: u64) -> Option<String> {
+        None
+    }
+
+    /// The parsed Swift global at `address` (module, member, static type
+    /// and C identifier), for printing a Swift global's member name. Only
+    /// Swift global data symbols have one.
+    fn data_swift_global(&self, _address: u64) -> Option<crate::swift_names::SwiftGlobal> {
+        None
+    }
+
+    /// The stored-property offset symbol at `address` (a Swift `vpWvd` data
+    /// symbol), for printing `self.field` in a Swift method. Only the
+    /// Objective-C source layer asks; every other source and the default
+    /// answer `None`.
+    fn data_swift_field(&self, _address: u64) -> Option<crate::swift_names::SwiftFieldOffset> {
+        None
+    }
+
+    /// The address of the data symbol whose raw (table) spelling is `name`,
+    /// or `None` when the table holds no such data symbol or the name is
+    /// ambiguous. Asked by the Objective-C source layer's dynamic
+    /// reference lookup (`Names::Address`); a source without a symbol table
+    /// answers `None`.
+    fn data_address_named(&self, _name: &str) -> Option<u64> {
+        None
+    }
+
+    /// The Objective-C source layer only (`swift_names`). `shown` is the
+    /// name this source printed for `which`, whose entry is a Swift
+    /// callable symbol: the answer is its readable Swift C identifier
+    /// (`AppDelegate_showPanel`, `AppDelegate_applicationDidFinishLaunching`).
+    /// `None` when the entry is not a Swift callable, when `shown` is not
+    /// what this source prints there, and from every other source.
+    fn swift_name(&self, _which: TableName, _shown: &str) -> Option<String> {
+        None
+    }
+
+    /// The readable identifier of the Swift record at `which` that the
+    /// tables print by value, not as a callable (`swift_names::record_display_name`):
+    /// a type metadata accessor (`AppDelegate_typeMetadata`) or a partial
+    /// apply forwarder (`AppDelegate_setupPanel_closure1_forwarder`).
+    /// `shown` must be the name this source prints for the entry, as for
+    /// [`swift_name`](Self::swift_name).
+    fn swift_record_name(&self, _which: TableName, _shown: &str) -> Option<String> {
+        None
+    }
+
+    /// The demangled spelling the tables print at `slot` (a slot name, not
+    /// an import), for a layer that recognises a record by its text.
+    fn slot_entry(&self, _slot: u64) -> Option<(String, bool)> {
+        None
+    }
+
     /// The argument registers of `convention` that the function of the
     /// image at `address` reads before writing them, as a mask over
     /// [`argument_registers`] (bit `i` for the `i`th register), read from
@@ -5727,8 +5804,80 @@ fn objc_send_selector(
     ) {
         return None;
     }
-    let selector = args.get(1)?;
+    // An x86-64 `objc_msgSend_stret(struct *, id self, SEL op, ...)` puts
+    // the return pointer first, so the selector is its third argument.
+    let position = if matches!(name, "objc_msgSend_stret" | "objc_msgSendSuper2_stret" | "objc_msgSendSuper_stret") {
+        2
+    } else {
+        1
+    };
+    let selector = args.get(position)?;
     callees.objc_selector(loaded_slot(function, selector.value)?)
+}
+
+/// The recovered form of the one call `ValueId` of `function`, as
+/// `calls::recover` would give it under the Objective-C source profile's
+/// call recovery (`explicit_call_arguments`, `arc_contracts`, `valid_c`,
+/// `call_boundaries`). Tests only: a synthetic call table for a printer
+/// that is given its table instead of recovering one.
+#[cfg(test)]
+pub(crate) fn recover_call_for_test(
+    function: &Function,
+    call: ValueId,
+    callees: &dyn CalleeSource,
+) -> Option<RecoveredCall> {
+    let mut calls_at: BTreeSet<InsnIx> = BTreeSet::new();
+    let mut found = None;
+    for block in &function.blocks {
+        for &id in &block.body {
+            let value = function.value(id);
+            if !matches!(value.op, Op::Call(_)) {
+                continue;
+            }
+            let Some(&instruction) = function.origins.members(value.origin).first() else {
+                continue;
+            };
+            calls_at.insert(instruction);
+            if id == call {
+                found = Some(instruction);
+            }
+        }
+    }
+    let instruction = found?;
+    let Op::Call(site) = &function.value(call).op else {
+        return None;
+    };
+    Some(describe(
+        function,
+        site,
+        instruction,
+        callees,
+        None,
+        false,
+        0,
+        &calls_at,
+        None,
+        true,
+        true,
+        false,
+        None,
+        true,
+        true,
+        true,
+        true,
+        false,
+    ))
+}
+
+/// A call table holding only `call` (as `recover_call_for_test` recovers
+/// it), for a printer test that takes the table as given.
+#[cfg(test)]
+pub(crate) fn table_for_test(function: &Function, call: ValueId, callees: &dyn CalleeSource) -> Option<CallTable> {
+    let recovered = recover_call_for_test(function, call, callees)?;
+    let mut table = CallTable::default();
+    table.by_value.insert(call, 0);
+    table.calls.push(recovered);
+    Some(table)
 }
 
 /// Decide how every call of a simplified function is shown.

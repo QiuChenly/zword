@@ -1,0 +1,3477 @@
+//! Names and types carried by Swift symbol manglings.
+//!
+//! The decompiler and the source renderer read Swift symbols in three
+//! shapes:
+//!
+//! * a global variable demangles to `Module.member : Type` (or
+//!   `static Module.Type.member : Type`), for example
+//!   `FixtureApp.app : __C.NSApplication`, from which [`global`] gives the
+//!   module, member, declared type and a short C identifier;
+//! * a type metadata accessor (`Ma`) demangles to
+//!   `type metadata accessor for Module.Type`, for example
+//!   `type metadata accessor for FixtureApp.AppDelegate`, from which
+//!   [`metadata_accessor`] gives the type path;
+//! * callable and metadata entities, for which [`function`] and [`symbol`]
+//!   give a readable Swift-like name and a C identifier
+//!   (`AppDelegate.showPanel()`, `AppDelegate.applicationDidFinishLaunching`,
+//!   `Panel.typeMetadata`).
+//!
+//! Demangled text comes from [`crate::demangle_swift::demangle`]; this
+//! module parses and normalizes that text. It also reads the runtime class
+//! names Swift puts in Objective-C metadata (`_TtC...`) and the
+//! Objective-C method names (`-[Class selector]`) of the same metadata.
+//! File-private discriminators (`33_<hash>LL`) are dropped from readable
+//! names and kept only in the raw demangled text.
+//!
+//! A printed callee display name is the demangled text passed through the
+//! decompiler's C identifier rules, which turns every non-identifier run
+//! into `_`. That loses the distinction between `.`, spaces and `_`, so
+//! [`metadata_accessor_display`] documents the heuristic it needs for
+//! names that only exist in printed form; [`metadata_accessor`] on the raw
+//! symbol is exact.
+//!
+//! Every parser is total: arbitrary, truncated or overlong input returns
+//! `None` and never panics.
+
+use crate::demangle_swift::{self, Demangled};
+
+/// Longest printed display name parsed by [`metadata_accessor_display`].
+const MAX_DISPLAY_BYTES: usize = 1_024;
+/// Longest module, member, type path or declared type kept in a result.
+const MAX_TEXT_BYTES: usize = 1_024;
+/// Longest C identifier written, matching `decompile::callees::MAX_NAME_BYTES`.
+const MAX_NAME_BYTES: usize = 160;
+/// Longest raw runtime class name parsed.
+const MAX_RUNTIME_NAME: usize = 512;
+
+/// Printed prefix of a type metadata accessor display name: the demangled
+/// text `type metadata accessor for X` through `c_identifier`, followed by
+/// the identifier-safe type path.
+pub const METADATA_DISPLAY_PREFIX: &str = "type_metadata_accessor_for_";
+
+/// Demangled prefix of a type metadata accessor (`Ma`, `type metadata
+/// accessor for ...`).
+const METADATA_DEMANGLED_PREFIX: &str = "type metadata accessor for ";
+
+/// Swift's demangler spells Clang-imported Objective-C nominal types with
+/// the pseudo-module `__C` (`__C.NSApplication`).
+const OBJC_MODULE_PREFIX: &str = "__C.";
+
+/// A Swift global variable read from its mangled symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftGlobal {
+    /// The leading component of the qualified entity path: the Swift
+    /// module name (`FixtureApp`).
+    pub module: String,
+    /// The entity path after the module as written: the variable name for
+    /// a module global (`app`), or the remaining dotted path for a static
+    /// member or an accessor (`Foo.bar`, `Foo.bar.getter`).
+    pub member: String,
+    /// The declared type with the `__C.` Objective-C module prefix
+    /// removed: `NSApplication`, `FixtureApp.AppDelegate`,
+    /// `Swift.Optional<Swift.Int>`.
+    pub display_type: String,
+    /// A C identifier for the global, built from `module` and `member`
+    /// with the decompiler's identifier rules (`FixtureApp_app`,
+    /// `main_Foo_bar`). It never spells the type, so no `___C_` run.
+    pub c_name: String,
+}
+
+/// The nominal type a type metadata accessor describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftMetadata {
+    /// Qualified type path with `__C.` removed: `FixtureApp.AppDelegate`,
+    /// `FixtureApp.Outer.Inner`, `FixtureApp.Holder<FixtureApp.Thing>`.
+    pub type_path: String,
+    /// Unqualified last path component, generic arguments kept:
+    /// `AppDelegate`, `Inner`, `Holder<FixtureApp.Thing>`.
+    pub short_name: String,
+}
+
+/// Parse the declared type and name of a Swift global from its raw mangled
+/// symbol (any of the `$s`, `_$s`, `$S`, `_$S` or `_T0` forms accepted by
+/// [`crate::demangle_swift`]).
+///
+/// Accepted demangled shapes are variables (`Module.name : Type`,
+/// `static Module.Type.name : Type`) and their accessor symbols
+/// (`Module.Type.name.getter : Type`, whose `member` keeps the accessor
+/// suffix). Metadata, field-offset and witness descriptors also contain
+/// `" : "` in their demangled text but are rejected: their first component
+/// is not an identifier.
+///
+/// Returns `None` for non-Swift names, partially decoded names, and
+/// non-variable entities.
+pub fn global(raw_symbol: &str) -> Option<SwiftGlobal> {
+    if raw_symbol.is_empty() || raw_symbol.len() > demangle_swift::MAX_SYMBOL_BYTES {
+        return None;
+    }
+    let Demangled::Full(text) = demangle_swift::demangle(raw_symbol) else {
+        return None;
+    };
+    parse_global_text(strip_unmangled_suffix(&text))
+}
+
+/// The demangler appends ` with unmangled suffix "..."` when bytes follow
+/// the mangled name. That note is not part of the declared type or path.
+fn strip_unmangled_suffix(text: &str) -> &str {
+    match text.split_once(" with unmangled suffix ") {
+        Some((head, suffix)) if suffix.starts_with('"') => head,
+        _ => text,
+    }
+}
+
+/// Parse a Swift global from the already demangled text
+/// (`FixtureApp.app : __C.NSApplication`).
+fn parse_global_text(text: &str) -> Option<SwiftGlobal> {
+    let text = text.strip_prefix("static ").unwrap_or(text).trim();
+    let (entity, declared) = text.split_once(" : ")?;
+    let declared = declared.trim();
+    if declared.is_empty() || declared.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let display_type = strip_objc_module(declared);
+    if display_type.is_empty() || display_type.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let entity = entity.trim();
+    if entity.is_empty() || entity.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let parts = split_top_level(entity, &['.'], false)?;
+    if parts.len() < 2 {
+        return None;
+    }
+    let module = parts[0];
+    if !is_module_name(module) {
+        return None;
+    }
+    let member = parts[1..].join(".");
+    if member.is_empty() || member.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    // Identifier spelling of the qualified entity, with the same rules the
+    // decompiler uses for every printed name. The type is not part of it.
+    let c_name = c_identifier(&format!("{module}.{member}"));
+    Some(SwiftGlobal {
+        module: module.to_owned(),
+        member,
+        display_type,
+        c_name,
+    })
+}
+
+/// Whether `module` can be the first component of a Swift entity path: a
+/// non-empty run of identifier characters. Printed descriptors such as
+/// `direct field offset for main.Foo` have spaces in their first
+/// component and are rejected here.
+fn is_module_name(module: &str) -> bool {
+    !module.is_empty()
+        && module.len() <= MAX_TEXT_BYTES
+        && module.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Parse the type described by a type metadata accessor symbol
+/// (`_$s10FixtureApp11AppDelegateCMa`).
+///
+/// Only `type metadata accessor for ...` symbols are accepted; nominal
+/// descriptors (`Mn`), metaclasses (`Mm`), value witness tables and other
+/// metadata records return `None`.
+pub fn metadata_accessor(raw_symbol: &str) -> Option<SwiftMetadata> {
+    if raw_symbol.is_empty() || raw_symbol.len() > demangle_swift::MAX_SYMBOL_BYTES {
+        return None;
+    }
+    let Demangled::Full(text) = demangle_swift::demangle(raw_symbol) else {
+        return None;
+    };
+    let text = strip_unmangled_suffix(&text);
+    let path = text.strip_prefix(METADATA_DEMANGLED_PREFIX)?;
+    metadata_from_type_path(path)
+}
+
+/// Parse a type metadata accessor from a printed display name such as
+/// `type_metadata_accessor_for_FixtureApp_AppDelegate` or
+/// `type_metadata_accessor_for_AppDelegate`.
+///
+/// The printed form was produced by running `c_identifier` over the
+/// demangled text, which cannot be reversed exactly. The heuristic, in
+/// order:
+///
+/// 1. A leading run of `_` before the prefix is ignored; both the
+///    underscore prefix [`METADATA_DISPLAY_PREFIX`] and the demangled
+///    `type metadata accessor for ...` prefix are accepted.
+/// 2. A suffix starting with `__C_` names a Clang-imported Objective-C
+///    class; the marker is dropped and the rest is kept as one class name
+///    (underscores in class names are not separators).
+/// 3. Otherwise the suffix is split at `_` outside `<...>`, `(...)` and
+///    `[...]`. With two or more components the first is taken to be the
+///    module and the components are joined with `.` (`FixtureApp_AppDelegate`
+///    becomes `FixtureApp.AppDelegate`); a single component is the type path
+///    itself (`AppDelegate`). `short_name` is the last `.`-component.
+/// 4. Unbalanced brackets, top-level whitespace or characters that cannot
+///    appear in a Swift identifier path make the parse fail (`None`).
+///
+/// Ambiguity is real: `_` in the printed name could have been a separator
+/// or part of an identifier, and a generic type printed without brackets
+/// (`FixtureApp_Holder_FixtureApp_Thing`) is indistinguishable from a nested
+/// type path. The heuristic follows the common shape; callers that need
+/// the exact path should use [`metadata_accessor`] on the raw symbol.
+pub fn metadata_accessor_display(display_name: &str) -> Option<SwiftMetadata> {
+    if display_name.is_empty() || display_name.len() > MAX_DISPLAY_BYTES {
+        return None;
+    }
+    let name = display_name.trim().trim_start_matches('_');
+    if let Some(path) = name.strip_prefix(METADATA_DEMANGLED_PREFIX) {
+        return metadata_from_type_path(path);
+    }
+    let suffix = name.strip_prefix(METADATA_DISPLAY_PREFIX)?;
+    if suffix.is_empty() || suffix.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    if let Some(class) = suffix.strip_prefix("__C_") {
+        return metadata_from_type_path(class);
+    }
+    // Split at `_` outside brackets. Empty runs are lossy output of the
+    // display sanitizer (for example `FixtureApp__Private`), not components.
+    let parts: Vec<&str> = split_top_level(suffix, &['_'], true)?
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() == 1 {
+        return metadata_from_type_path(parts[0]);
+    }
+    let joined = parts.join(".");
+    metadata_from_type_path(&joined)
+}
+
+/// The canonical printed display name for `meta`: the underscore prefix
+/// followed by [`c_identifier`] of the type path. For paths that did not
+/// carry the `__C.` prefix this is the spelling the symbol table prints.
+pub fn metadata_accessor_display_name(meta: &SwiftMetadata) -> String {
+    format!("{METADATA_DISPLAY_PREFIX}{}", c_identifier(&meta.type_path))
+}
+
+/// Parse and validate a qualified type path from demangled or display
+/// form, removing the `__C.` module prefix.
+fn metadata_from_type_path(path: &str) -> Option<SwiftMetadata> {
+    let path = strip_objc_module(path.trim());
+    if path.is_empty() || path.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let parts = split_top_level(&path, &['.'], false)?;
+    let short_name = (*parts.last()?).to_owned();
+    if short_name.is_empty() || short_name.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    Some(SwiftMetadata {
+        type_path: path,
+        short_name,
+    })
+}
+
+/// Remove the demangler's `__C.` Objective-C module prefix wherever it
+/// qualifies a nominal type (`__C.NSApplication` becomes `NSApplication`,
+/// `Swift.Optional<__C.NSWindow>` becomes `Swift.Optional<NSWindow>`).
+/// The marker is only stripped where a type name can begin (start of the
+/// text or after a non-identifier character), so a module whose own name
+/// ends in `__C` keeps its text.
+fn strip_objc_module(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut previous_is_identifier = false;
+    let mut index = 0;
+    while index < text.len() {
+        if text[index..].starts_with(OBJC_MODULE_PREFIX) && !previous_is_identifier {
+            index += OBJC_MODULE_PREFIX.len();
+            previous_is_identifier = false;
+            continue;
+        }
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("index is a char boundary");
+        out.push(ch);
+        previous_is_identifier = ch.is_alphanumeric() || ch == '_';
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// Split `text` at characters in `separators` outside `<...>`, `(...)`
+/// and `[...]`. Rejects unbalanced or mismatched brackets, control
+/// characters, top-level whitespace and top-level characters that cannot
+/// be part of a Swift qualified name. With `allow_empty` false, empty
+/// components are rejected too.
+fn split_top_level<'a>(
+    text: &'a str,
+    separators: &[char],
+    allow_empty: bool,
+) -> Option<Vec<&'a str>> {
+    if text.len() > MAX_TEXT_BYTES.max(MAX_DISPLAY_BYTES) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut stack: Vec<char> = Vec::new();
+    let mut start = 0usize;
+    let mut previous: Option<char> = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => stack.push('>'),
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            // `->` is a function-type arrow, never a closing `>`.
+            '>' if previous == Some('-') => {}
+            '>' | ')' | ']' => {
+                if stack.pop() != Some(ch) {
+                    return None;
+                }
+            }
+            c if c.is_control() => return None,
+            c if stack.is_empty() && separators.contains(&c) => {
+                let part = &text[start..index];
+                if !allow_empty && part.is_empty() {
+                    return None;
+                }
+                parts.push(part);
+                start = index + c.len_utf8();
+            }
+            c if stack.is_empty() && c.is_whitespace() => return None,
+            c if stack.is_empty()
+                && !(c.is_alphanumeric() || c == '_' || c == '.' || c == '?' || c == '!') =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    let last = &text[start..];
+    if !allow_empty && last.is_empty() {
+        return None;
+    }
+    parts.push(last);
+    Some(parts)
+}
+
+/// A name as a C-like identifier: characters of C identifiers, `::` between
+/// the parts of a qualified name and `~` that starts a destructor's part.
+/// Every other run of bytes becomes one `_`, trailing `_` added by the
+/// rewrite is dropped, and an empty or digit-leading result gets a leading
+/// `_`. The result is at most 160 bytes, the decompiler's name bound.
+/// Matches `decompile::callees::c_identifier` without depending on it.
+pub fn c_identifier(name: &str) -> String {
+    c_identifier_of(name, MAX_NAME_BYTES)
+}
+
+fn c_identifier_of(name: &str, max: usize) -> String {
+    let mut out = String::new();
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && out.len() < max {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            out.push(byte as char);
+        } else if byte == b':'
+            && bytes.get(index + 1) == Some(&b':')
+            && !out.is_empty()
+            && !out.ends_with(':')
+            && index + 2 < bytes.len()
+        {
+            out.push_str("::");
+            index += 1;
+        } else if byte == b'~' && (out.is_empty() || out.ends_with("::")) {
+            out.push('~');
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+        index += 1;
+    }
+    while out.ends_with(':') {
+        out.pop();
+    }
+    while out.len() > 1 && out.ends_with('_') && !name.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// The kind of Swift entity a raw symbol names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwiftNameKind {
+    /// A global variable or static property.
+    Global,
+    /// A free function or method.
+    Function,
+    /// A property accessor (`getter`, `setter`, `modify`, ...).
+    Accessor,
+    /// An initializer (`init` or `__allocating_init`).
+    Initializer,
+    /// A deinitializer (`deinit` or `__deallocating_deinit`).
+    Deinitializer,
+    /// A closure nested in a function.
+    Closure,
+    /// A thunk (`@objc`, dispatch, partial apply, specialized, ...).
+    Thunk,
+    /// A field offset descriptor.
+    FieldOffset,
+    /// A type metadata accessor (`Ma`).
+    TypeMetadataAccessor,
+    /// A nominal type descriptor or other type metadata record.
+    TypeDescriptor,
+    /// Another metadata, witness or descriptor record.
+    Metadata,
+    /// An Objective-C method name (`-[Class selector]`).
+    ObjCMethod,
+    /// A runtime class or protocol name (`_TtC...`).
+    Class,
+}
+
+/// One parameter of a demangled Swift signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftParameter {
+    /// The argument label (`x`), or `None` for an unlabeled parameter (`_`).
+    pub label: Option<String>,
+    /// The parameter type with `__C.` stripped.
+    pub ty: String,
+}
+
+impl SwiftParameter {
+    /// The label as Swift writes it: the label, or `_` when unlabeled.
+    pub fn label_text(&self) -> &str {
+        self.label.as_deref().unwrap_or("_")
+    }
+}
+
+/// A parsed Swift entity: callable, global, field or metadata record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftSymbol {
+    /// What the symbol names.
+    pub kind: SwiftNameKind,
+    /// The leading module component, empty for an Objective-C class or a
+    /// symbol with no readable module.
+    pub module: String,
+    /// Type and member context after the module, without generic arguments
+    /// or private discriminators (`["Outer", "AppDelegate"]`).
+    pub context: Vec<String>,
+    /// The final entity name (`showPanel`, `settings.getter`, `app`),
+    /// carrying a `.forwarder`, `.methodDescriptor` or `.merged` suffix
+    /// where a thunk must stay distinct from its target.
+    pub name: String,
+    /// The readable qualified path without the module and without a
+    /// parameter list (`AppDelegate.showPanel`, `AppDelegate.settings.getter`).
+    pub path: String,
+    /// The readable Swift-like name used in source text: for a function it
+    /// carries the parameter labels (`AppDelegate.showPanel()`,
+    /// `AppDelegate.applicationDidFinishLaunching(_:)`); for other entities
+    /// it is [`Self::path`].
+    pub display: String,
+    /// A C identifier for the entity, built with the decompiler's rules and
+    /// bounded to 160 bytes (`AppDelegate_showPanel`). For Swift functions
+    /// the module is omitted so long module-qualified spellings do not
+    /// appear in calls and definitions.
+    pub c_name: String,
+    /// Parameters with labels and types, empty when the symbol has none.
+    pub parameters: Vec<SwiftParameter>,
+    /// Return or declared type with `__C.` stripped.
+    pub result: Option<String>,
+    /// Whether the demangled text began with `static`.
+    pub is_static: bool,
+    /// The printed signature tail: `(types) -> result` for a function,
+    /// ` : type` for a variable or accessor, empty otherwise.
+    pub signature: String,
+}
+
+impl SwiftSymbol {
+    /// The readable typed spelling `path(ParamType, ...)` for a function or
+    /// closure, and [`Self::path`] for other entities
+    /// (`AppDelegate.applicationDidFinishLaunching(Foundation.Notification)`).
+    pub fn typed_display(&self) -> String {
+        if matches!(
+            self.kind,
+            SwiftNameKind::Function
+                | SwiftNameKind::Closure
+                | SwiftNameKind::Thunk
+                | SwiftNameKind::Initializer
+        ) {
+            format!(
+                "{}({})",
+                self.path,
+                normalized_param_types(&self.parameters)
+            )
+        } else {
+            self.path.clone()
+        }
+    }
+
+    /// [`Self::typed_display`] with the result (` -> Result`) when known.
+    pub fn full_signature(&self) -> String {
+        let typed = self.typed_display();
+        match &self.result {
+            Some(result) if typed != self.path => format!("{typed} -> {result}"),
+            _ => typed,
+        }
+    }
+}
+
+/// Alias for callers that read functions rather than arbitrary symbols.
+pub type SwiftFunction = SwiftSymbol;
+
+/// The readable typed spelling of a callable symbol
+/// (`AppDelegate.applicationDidFinishLaunching(Foundation.Notification)`,
+/// `AppDelegate.showPanel()`), or `None` for non-callables.
+pub fn function_signature(raw_symbol: &str) -> Option<String> {
+    function(raw_symbol).map(|symbol| symbol.typed_display())
+}
+
+/// Parse a callable Swift symbol (function, method, initializer,
+/// deinitializer, property accessor, closure or thunk) into a readable name.
+///
+/// The input is the raw symbol (`_$s...`, `$S...`, `_T0...`) or a printed
+/// Objective-C method name (`-[Class selector]`). Metadata records, type
+/// records, field offsets and global variables return `None`; use
+/// [`symbol`] for those.
+pub fn function(raw_symbol: &str) -> Option<SwiftSymbol> {
+    let symbol = symbol(raw_symbol)?;
+    matches!(
+        symbol.kind,
+        SwiftNameKind::Function
+            | SwiftNameKind::Accessor
+            | SwiftNameKind::Initializer
+            | SwiftNameKind::Deinitializer
+            | SwiftNameKind::Closure
+            | SwiftNameKind::Thunk
+            | SwiftNameKind::ObjCMethod
+    )
+    .then_some(symbol)
+}
+
+/// Parse any Swift entity this module understands: callables, globals,
+/// field offsets, type metadata accessors and descriptors, witness records
+/// and runtime class names.
+///
+/// The readable forms are:
+/// * function or method: `AppDelegate.showPanel()`,
+///   `AppDelegate.applicationDidFinishLaunching(_:)`,
+///   `Panel.compute(x:y:)`; the module is omitted;
+/// * file-private names: the `33_<hash>LL` discriminator is dropped
+///   (`AppDelegate.setupPanel()`, `AppDelegate_showPanel`);
+/// * `@objc` / `dispatch thunk of` / `merged` thunks: the name of the
+///   method they forward to; partial apply forwarders and method
+///   descriptors get a `.forwarder` or `.methodDescriptor` suffix so they
+///   remain distinct;
+/// * accessors: `AppDelegate.settings.getter`, `AppDelegate.settings.setter`;
+/// * globals: `FixtureApp.app`, with `c_name` `FixtureApp_app`;
+/// * metadata accessors and descriptors: `FixtureApp.AppDelegate.typeMetadata`,
+///   `FixtureApp.AppDelegate.typeDescriptor`, and the other metadata tags;
+/// * field offsets: `AppDelegate.settings`, with the field type in
+///   `result`;
+/// * runtime class names (`_TtC...`): `FixtureApp.Panel`.
+pub fn symbol(raw_symbol: &str) -> Option<SwiftSymbol> {
+    if raw_symbol.is_empty() || raw_symbol.len() > demangle_swift::MAX_SYMBOL_BYTES {
+        return None;
+    }
+    if raw_symbol.starts_with("-[") || raw_symbol.starts_with("+[") {
+        return objc_method(raw_symbol);
+    }
+    if let Some(class) = runtime_class(raw_symbol) {
+        return Some(class_symbol(class));
+    }
+    match demangle_swift::demangle(raw_symbol) {
+        Demangled::Full(text) => parse_symbol_text(strip_unmangled_suffix(&text)),
+        Demangled::Partial { .. } => partial_symbol(raw_symbol),
+        Demangled::NotSwift => None,
+    }
+}
+
+/// The C identifier a decompiler should print for a Swift symbol, or
+/// `None` when the symbol is not Swift or has no readable name.
+///
+/// Globals keep their module-qualified identifier (`FixtureApp_app`);
+/// functions, methods, accessors and metadata records use the readable
+/// path without the module (`AppDelegate_showPanel`, `Panel_typeMetadata`).
+pub fn display_name(raw_symbol: &str) -> Option<String> {
+    symbol(raw_symbol).map(|symbol| symbol.c_name)
+}
+
+/// The readable Swift-like display name of a callable, or `None`.
+pub fn function_display(raw_symbol: &str) -> Option<String> {
+    function(raw_symbol).map(|symbol| symbol.display)
+}
+
+/// The readable C identifier of a Swift *callable* symbol (function,
+/// method, initializer, deinitializer, accessor, closure or thunk), or
+/// `None` for globals, metadata, field offsets, Objective-C method names
+/// and runtime class names.
+///
+/// This is the entry point a decompiler's call-name and definition-name
+/// paths should use when replacing the released spelling of Swift
+/// functions (`AppDelegate_showPanel`, `AppDelegate_applicationDidFinishLaunching`,
+/// `AppDelegate_setupPanel_closure1`) under a profile-gated layer; globals
+/// keep their `crate::swift_names::global` answer and other symbols keep
+/// their existing spelling.
+pub fn function_display_name(raw_symbol: &str) -> Option<String> {
+    let symbol = symbol(raw_symbol)?;
+    matches!(
+        symbol.kind,
+        SwiftNameKind::Function
+            | SwiftNameKind::Accessor
+            | SwiftNameKind::Initializer
+            | SwiftNameKind::Deinitializer
+            | SwiftNameKind::Closure
+            | SwiftNameKind::Thunk
+    )
+    .then_some(symbol.c_name)
+}
+
+/// The readable C identifier of the Swift record at `raw_symbol` when the
+/// decompiler prints that record by value rather than as a callable: a type
+/// metadata accessor (`AppDelegate_typeMetadata`) or a partial apply
+/// forwarder (`AppDelegate_setupPanel_closure1_forwarder`). Everything else
+/// (functions, metadata descriptors, data symbols, non-Swift symbols) gives
+/// `None`.
+///
+/// The answer comes from the symbol's own raw mangling through
+/// [`symbol`]; a forwarder keeps only its parent's module-less identifier
+/// plus `_closure<N>_forwarder`, so nested closure forwarders still name
+/// the method that owns them.
+pub fn record_display_name(raw_symbol: &str) -> Option<String> {
+    let symbol = symbol(raw_symbol)?;
+    match symbol.kind {
+        SwiftNameKind::TypeMetadataAccessor => Some(metadata_record_identifier(&symbol.c_name)),
+        SwiftNameKind::Thunk => forwarder_display(&symbol.display),
+        _ => None,
+    }
+}
+
+/// A metadata accessor's identifier without the printed-name prefix:
+/// `type_metadata_accessor_for_FixtureApp_AppDelegate` ->
+/// `FixtureApp_AppDelegate_typeMetadata`. The module is kept: the printed
+/// name does not separate it from a nested type, so dropping it could make
+/// two types' accessors collide.
+fn metadata_record_identifier(c_name: &str) -> String {
+    c_name
+        .strip_prefix(METADATA_DISPLAY_PREFIX)
+        .map(|path| format!("{path}_typeMetadata"))
+        .unwrap_or_else(|| c_name.to_owned())
+}
+
+/// The readable identifier of a partial apply forwarder from its demangled
+/// display (`partial apply forwarder for closure #2 (...) in
+/// LaunchOS.AppDelegate.(setupPanel in _HASH)() -> ()` becomes
+/// `AppDelegate_setupPanel_closure2_forwarder`), or `None` when `display`
+/// is not a partial apply forwarder.
+pub fn forwarder_display(display: &str) -> Option<String> {
+    let mut rest = display.trim();
+    let mut forwarder = false;
+    loop {
+        if let Some(next) = rest.strip_prefix("partial apply forwarder for ") {
+            forwarder = true;
+            rest = next.trim();
+        } else if let Some(next) = rest.strip_prefix("partial apply ObjC forwarder for ") {
+            forwarder = true;
+            rest = next.trim();
+        } else if let Some(next) = rest
+            .strip_prefix("@objc ")
+            .or_else(|| rest.strip_prefix("@nonobjc "))
+            .or_else(|| rest.strip_prefix("merged "))
+        {
+            rest = next.trim();
+        } else {
+            break;
+        }
+    }
+    if !forwarder {
+        return None;
+    }
+    let symbol = parse_function_text(strip_unmangled_suffix(rest))?;
+    let name = symbol.name.strip_suffix(".forwarder")?;
+    // Only a closure forwarder (`closure<N>`) has a stable owner-qualified
+    // spelling; a forwarder of a plain function keeps its symbol's name.
+    if !name.starts_with("closure") || symbol.c_name.is_empty() {
+        return None;
+    }
+    Some(symbol.c_name)
+}
+
+/// Recognise the runtime class name Swift puts in Objective-C metadata:
+/// `_TtC10FixtureKit5Panel`, `_TtCC10FixtureKit5Outer5Inner`,
+/// `_TtCV10FixtureKit4Host6Nested`, `_TtCs12_SwiftObject`, and the
+/// protocol form `_TtP...`. Returns the qualified path and short name.
+pub fn runtime_class(raw: &str) -> Option<SwiftMetadata> {
+    if raw.is_empty() || raw.len() > MAX_RUNTIME_NAME {
+        return None;
+    }
+    let mut name = raw;
+    for prefix in [
+        "_OBJC_CLASS_$_",
+        "OBJC_CLASS_$_",
+        "_OBJC_CLASS_$",
+        "OBJC_CLASS_$",
+    ] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            name = rest;
+            break;
+        }
+    }
+    let name = name.strip_prefix('_').unwrap_or(name);
+    let rest = name.strip_prefix("Tt")?;
+    let bytes = rest.as_bytes();
+    let mut index = 0usize;
+    let mut kinds = 0usize;
+    while index < bytes.len() && matches!(bytes[index], b'C' | b'V' | b'O' | b'P' | b'A') {
+        index += 1;
+        kinds += 1;
+        if kinds > 8 {
+            return None;
+        }
+    }
+    if kinds == 0 {
+        return None;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let module = if bytes.get(index) == Some(&b's') {
+        index += 1;
+        "Swift".to_owned()
+    } else {
+        parse_swift_identifier(rest, &mut index, &mut words)?
+    };
+    let mut components = Vec::with_capacity(kinds);
+    for _ in 0..kinds {
+        components.push(parse_swift_identifier(rest, &mut index, &mut words)?);
+    }
+    if index != bytes.len() {
+        return None;
+    }
+    let short_name = components.last()?.clone();
+    let mut path = module;
+    if path.is_empty() {
+        return None;
+    }
+    for component in &components {
+        path.push('.');
+        path.push_str(component);
+    }
+    (path.len() <= MAX_TEXT_BYTES).then_some(SwiftMetadata {
+        type_path: path,
+        short_name,
+    })
+}
+
+/// Parse an Objective-C method name `-[Class selector]`,
+/// `+[Class selector]` or `-[Class(Category) selector]` into a readable
+/// name. A runtime Swift class (`_TtC...`) is resolved to its Swift path.
+pub fn objc_method(name: &str) -> Option<SwiftSymbol> {
+    if name.is_empty() || name.len() > MAX_DISPLAY_BYTES {
+        return None;
+    }
+    let name = name.trim();
+    let class_method = match name.as_bytes().first()? {
+        b'-' => false,
+        b'+' => true,
+        _ => return None,
+    };
+    let inner = name.get(1..)?.strip_prefix('[')?.strip_suffix(']')?;
+    let (owner, selector) = inner.split_once(' ')?;
+    let owner = owner
+        .split_once('(')
+        .map_or(owner, |(class, _)| class)
+        .trim();
+    let selector = selector.trim();
+    if owner.is_empty() || selector.is_empty() || selector.contains(char::is_control) {
+        return None;
+    }
+    let (module, context) = match runtime_class(owner) {
+        Some(meta) => split_type_path(&meta.type_path),
+        None => {
+            let parts = split_qualified(owner)?;
+            let parts: Vec<String> = parts
+                .into_iter()
+                .map(|part| clean_component(&part))
+                .collect::<Option<Vec<_>>>()?;
+            if parts.len() > 1 {
+                if parts[0] == "__C" {
+                    (String::new(), parts[1..].to_vec())
+                } else {
+                    (parts[0].clone(), parts[1..].to_vec())
+                }
+            } else {
+                (String::new(), parts)
+            }
+        }
+    };
+    if context.is_empty() {
+        return None;
+    }
+    let (base, labels) = objc_selector_parts(selector)?;
+    let mut path_parts = context.clone();
+    path_parts.push(base.clone());
+    let path = path_parts.join(".");
+    let parameters: Vec<SwiftParameter> = labels
+        .into_iter()
+        .map(|label| SwiftParameter {
+            label,
+            ty: String::new(),
+        })
+        .collect();
+    let label_sig = label_signature(&parameters);
+    let display = format!("{path}{label_sig}");
+    let c_name = sanitized_name(&format!(
+        "{}.{}",
+        context.join("."),
+        selector_ident(selector)
+    ));
+    Some(SwiftSymbol {
+        kind: SwiftNameKind::ObjCMethod,
+        module,
+        context,
+        name: base,
+        path,
+        display,
+        c_name,
+        parameters,
+        result: None,
+        is_static: class_method,
+        signature: label_sig,
+    })
+}
+
+/// The base identifier of an Objective-C selector: the part before the
+/// first colon (`setDelegate:` -> `setDelegate`, `init` -> `init`).
+fn selector_ident(selector: &str) -> &str {
+    selector.split(':').next().unwrap_or(selector)
+}
+
+/// Split `Class` or `Module.Class` into module and context, resolving a
+/// Swift runtime class name.
+fn split_type_path(path: &str) -> (String, Vec<String>) {
+    let path = strip_objc_module(path);
+    let parts: Vec<String> = split_qualified(&path).unwrap_or_default();
+    match parts.split_first() {
+        Some((module, rest)) if !rest.is_empty() => (module.clone(), rest.to_vec()),
+        _ => (String::new(), parts),
+    }
+}
+
+/// Selector `foo:bar:` -> base `foo` and one label per colon (`None` for an
+/// unlabeled argument, `Some("bar")` for a named following part).
+fn objc_selector_parts(selector: &str) -> Option<(String, Vec<Option<String>>)> {
+    if selector.is_empty() || selector.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let mut segments = selector.split(':');
+    let base = segments.next()?.trim();
+    if base.is_empty() || base.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut rest: Vec<&str> = segments.collect();
+    if rest.is_empty() {
+        return Some((base.to_owned(), Vec::new()));
+    }
+    // A trailing empty segment is the empty label after the last colon
+    // (`setDelegate:` has one unlabeled argument; `application:openFile:`
+    // has an unlabeled first argument and a labeled second argument).
+    if rest.last().is_some_and(|segment| segment.trim().is_empty()) {
+        rest.pop();
+    }
+    let labeled = |segment: &&str| {
+        let segment = segment.trim();
+        (!segment.is_empty()).then(|| segment.to_owned())
+    };
+    let mut labels = Vec::with_capacity(rest.len() + 1);
+    labels.push(None);
+    labels.extend(rest.iter().map(labeled));
+    Some((base.to_owned(), labels))
+}
+
+/// Parse demangled text into a symbol at the first shape that fits.
+fn parse_symbol_text(text: &str) -> Option<SwiftSymbol> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    // Descriptors and entities with a declared type contain ` : ` and are
+    // not callables; check them before functions so `name : Type` is never
+    // read as a parameter signature.
+    if let Some(symbol) = parse_metadata_text(text) {
+        return Some(symbol);
+    }
+    if let Some(symbol) = parse_entity_text(text) {
+        return Some(symbol);
+    }
+    if let Some(function) = parse_function_text(text) {
+        return Some(function);
+    }
+    let global = parse_global_text(text)?;
+    let parts: Vec<&str> = global.member.split('.').collect();
+    let name = parts.last()?.to_string();
+    let context: Vec<String> = parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .map(|part| (*part).to_owned())
+        .collect();
+    let path = global.member.clone();
+    Some(SwiftSymbol {
+        kind: SwiftNameKind::Global,
+        module: global.module.clone(),
+        context,
+        name,
+        path: path.clone(),
+        display: format!("{}.{}", global.module, global.member),
+        c_name: global.c_name,
+        parameters: Vec::new(),
+        result: Some(global.display_type),
+        is_static: text.starts_with("static "),
+        signature: text
+            .split_once(" : ")
+            .map(|(_, ty)| format!(" : {}", ty.trim()))
+            .unwrap_or_default(),
+    })
+}
+
+/// Parse a variable or property accessor from `Module.Type.name : Type`
+/// text (after the normal module prefix and any `static`). Returns `None`
+/// when the text is a function or a descriptor.
+fn parse_entity_text(text: &str) -> Option<SwiftSymbol> {
+    let (is_static, text) = match text.strip_prefix("static ") {
+        Some(rest) => (true, rest.trim()),
+        None => (false, text),
+    };
+    let (entity, declared) = text.split_once(" : ")?;
+    let declared = strip_objc_module(declared.trim());
+    if declared.is_empty() || declared.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let parts = split_qualified(entity)?;
+    if parts.len() < 2 || !is_module_name(&parts[0]) {
+        return None;
+    }
+    let module = parts[0].clone();
+    let cleaned: Vec<String> = parts[1..]
+        .iter()
+        .map(|part| clean_component(part))
+        .collect::<Option<Vec<_>>>()?;
+    let accessor = matches!(
+        cleaned.last().map(String::as_str),
+        Some(
+            "getter"
+                | "setter"
+                | "modify"
+                | "materializeForSet"
+                | "willset"
+                | "didset"
+                | "read"
+                | "unsafeMutableAddressor"
+                | "owningMutableAddressor"
+                | "nativeOwningMutableAddressor"
+                | "unsafeAddressor"
+                | "owningAddressor"
+                | "nativeOwningAddressor"
+        )
+    );
+    let name = if accessor && cleaned.len() >= 2 {
+        format!(
+            "{}.{}",
+            cleaned[cleaned.len() - 2],
+            cleaned[cleaned.len() - 1]
+        )
+    } else {
+        cleaned.last()?.clone()
+    };
+    let context = if accessor && cleaned.len() >= 2 {
+        cleaned[..cleaned.len() - 2].to_vec()
+    } else {
+        cleaned[..cleaned.len() - 1].to_vec()
+    };
+    let path = if context.is_empty() {
+        name.clone()
+    } else {
+        format!("{}.{}", context.join("."), name)
+    };
+    let c_name = c_identifier(&format!("{module}.{path}"));
+    let display = format!("{module}.{path}");
+    Some(SwiftSymbol {
+        kind: if accessor {
+            SwiftNameKind::Accessor
+        } else {
+            SwiftNameKind::Global
+        },
+        module,
+        context,
+        name,
+        path: path.clone(),
+        display,
+        c_name,
+        parameters: Vec::new(),
+        result: Some(declared.clone()),
+        is_static,
+        signature: format!(" : {declared}"),
+    })
+}
+
+/// Parse a callable function, method, initializer, closure or thunk from
+/// demangled text.
+fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
+    let mut text = text.trim();
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let mut is_static = false;
+    let mut forwarder = false;
+    let mut method_descriptor = false;
+    let mut merged = false;
+    let mut thunk = false;
+    let mut closure_prefix = None;
+    loop {
+        if let Some(rest) = text.strip_prefix("static ") {
+            is_static = true;
+            text = rest.trim();
+        } else if let Some(rest) = text
+            .strip_prefix("@objc ")
+            .or_else(|| text.strip_prefix("@nonobjc "))
+            .or_else(|| text.strip_prefix("dynamic "))
+            .or_else(|| text.strip_prefix("super "))
+        {
+            thunk = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("merged ") {
+            merged = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("dispatch thunk of ") {
+            thunk = true;
+            text = rest.trim();
+        } else if let Some(rest) = text
+            .strip_prefix("partial apply forwarder for ")
+            .or_else(|| text.strip_prefix("partial apply ObjC forwarder for "))
+        {
+            forwarder = true;
+            thunk = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("method descriptor for ") {
+            method_descriptor = true;
+            thunk = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("closure #") {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            let number = rest[..digits].parse::<u32>().ok()?;
+            closure_prefix = Some((number, rest[digits..].trim().to_owned()));
+            break;
+        } else {
+            break;
+        }
+    }
+    if let Some((number, header)) = closure_prefix {
+        return parse_closure_text(
+            number,
+            &header,
+            ClosureFlags {
+                is_static,
+                forwarder,
+                merged,
+                thunk,
+            },
+        );
+    }
+    // A no-argument function (`foo() -> ()`) can be confused with a
+    // context parenthesized as `(name in _HASH)`; only a parameter list
+    // opening after a complete qualified name is the signature.
+    let (qual, params, tail) =
+        split_signature(text).or_else(|| parse_qualified_entity(text).map(|_| (text, "", "")))?;
+    let (module, context, base_name) = parse_qualified_entity(qual)?;
+    let (parameters, raw_signature) = parse_parameters(params, &tail)?;
+    let label_sig = label_signature(&parameters);
+    let result = parse_result(&tail);
+    let suffix = if forwarder {
+        ".forwarder"
+    } else if method_descriptor {
+        ".methodDescriptor"
+    } else if merged {
+        ".merged"
+    } else {
+        ""
+    };
+    let path_name = format!("{base_name}{suffix}");
+    let path = if context.is_empty() {
+        path_name.clone()
+    } else {
+        format!("{}.{path_name}", context.join("."))
+    };
+    let display = format!("{path}{label_sig}");
+    let kind = if !suffix.is_empty() || thunk {
+        SwiftNameKind::Thunk
+    } else if base_name == "init" || base_name == "__allocating_init" {
+        SwiftNameKind::Initializer
+    } else if base_name == "deinit" || base_name == "__deallocating_deinit" {
+        SwiftNameKind::Deinitializer
+    } else {
+        SwiftNameKind::Function
+    };
+    let c_base = if context.is_empty() {
+        path_name.clone()
+    } else {
+        format!("{}.{path_name}", context.join("."))
+    };
+    Some(SwiftSymbol {
+        kind,
+        module,
+        context,
+        name: format!("{base_name}{suffix}"),
+        path,
+        display,
+        c_name: sanitized_name(&c_base),
+        parameters,
+        result,
+        is_static,
+        signature: raw_signature,
+    })
+}
+
+struct ClosureFlags {
+    is_static: bool,
+    forwarder: bool,
+    merged: bool,
+    thunk: bool,
+}
+
+fn parse_closure_text(number: u32, header: &str, flags: ClosureFlags) -> Option<SwiftSymbol> {
+    let (header, parent_text) = split_top_level_word(header, " in ")?;
+    let parent = parse_function_text(parent_text.trim())?;
+    let (params, tail) = split_closure_header(header.trim())?;
+    let closure_name = format!("closure{number}");
+    let (parameters, _) = parse_parameters(&params, &tail)?;
+    let label_sig = label_signature(&parameters);
+    let result = parse_result(&tail);
+    let mut suffix = String::new();
+    if flags.forwarder {
+        suffix.push_str(".forwarder");
+    } else if flags.merged {
+        suffix.push_str(".merged");
+    }
+    let base_path = format!("{}.{closure_name}{suffix}", parent.path);
+    let base_c = format!("{}_{closure_name}{suffix}", parent.c_name);
+    let c_name = c_name_from_path(&base_c);
+    let display = format!("{base_path}{label_sig}");
+    let signature = format!(
+        "({}){}",
+        normalized_param_types(&parameters),
+        tail.trim_end()
+    );
+    Some(SwiftSymbol {
+        kind: if flags.forwarder || flags.merged || flags.thunk {
+            SwiftNameKind::Thunk
+        } else {
+            SwiftNameKind::Closure
+        },
+        module: parent.module.clone(),
+        context: {
+            let mut context = parent.context.clone();
+            context.push(parent.name.clone());
+            context
+        },
+        name: format!("{closure_name}{suffix}"),
+        path: base_path,
+        display,
+        c_name,
+        parameters,
+        result,
+        is_static: parent.is_static || flags.is_static,
+        signature,
+    })
+}
+
+fn c_name_from_path(path: &str) -> String {
+    c_identifier(path)
+}
+
+fn sanitized_name(path: &str) -> String {
+    c_identifier(path)
+}
+
+/// Split a demangled function body into `(qualified name, parameter text,
+/// tail)` at the parameter list parentheses. Parenthesized context
+/// components such as private names `(setupPanel in _HASH)` contain a
+/// top-level ` in ` and are kept as part of the qualified name.
+fn split_signature<'a>(text: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b'<' => {
+                stack.push(b'>');
+                index += 1;
+            }
+            b'(' if stack.is_empty() => {
+                let close = matching_close(text, index)?;
+                let inner = &text[index + 1..close];
+                if top_level_word(inner, " in ").is_some() {
+                    // Private or extension context: part of the qualified
+                    // name; continue looking for the parameter list.
+                    index = close + 1;
+                    continue;
+                }
+                let prefix = text[..index].trim();
+                let tail = text[close + 1..].trim();
+                if prefix.is_empty() {
+                    return None;
+                }
+                return Some((prefix, inner, tail));
+            }
+            b'(' | b'[' => {
+                stack.push(if byte == b'(' { b')' } else { b']' });
+                index += 1;
+            }
+            b'>' | b')' | b']' => {
+                if stack.pop() != Some(byte) {
+                    return None;
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn matching_close(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut index = open;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b'<' => stack.push(b'>'),
+            b'(' | b'[' => stack.push(if byte == b'(' { b')' } else { b']' }),
+            b'>' | b')' | b']' => {
+                if stack.pop() != Some(byte) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Split `text` at a top-level keyword such as `" in "` outside brackets.
+fn split_top_level_word<'a>(text: &'a str, word: &str) -> Option<(&'a str, &'a str)> {
+    let index = top_level_word(text, word)?;
+    Some((&text[..index], &text[index + word.len()..]))
+}
+
+fn top_level_word(text: &str, word: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b'<' => {
+                stack.push(b'>');
+                index += 1;
+            }
+            b'(' | b'[' => {
+                stack.push(if byte == b'(' { b')' } else { b']' });
+                index += 1;
+            }
+            // `->` is a function-type arrow, never a closing `>`.
+            b'>' if index > 0 && bytes[index - 1] == b'-' => index += 1,
+            b'>' | b')' | b']' => {
+                if stack.pop() != Some(byte) {
+                    return None;
+                }
+                index += 1;
+            }
+            _ if stack.is_empty() && text[index..].starts_with(word) => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Split `text` at the first top-level occurrence of a multi-character
+/// separator (outside `<>`, `()`, `[]`; `->` is never a bracket).
+fn split_top_level_sep<'a>(text: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
+    let index = top_level_word(text, sep)?;
+    Some((&text[..index], &text[index + sep.len()..]))
+}
+
+/// Lexical helper: take a non-empty delimited identifier at the start of
+/// `bytes`. Used by runtime class names (`10FixtureKit5Panel`).
+fn parse_qualified_entity(qual: &str) -> Option<(String, Vec<String>, String)> {
+    let parts = split_qualified(qual)?;
+    if parts.is_empty() {
+        return None;
+    }
+    let mut cleaned = Vec::with_capacity(parts.len());
+    for part in &parts {
+        cleaned.push(clean_component(part)?);
+    }
+    if cleaned.len() == 1 {
+        return Some((String::new(), Vec::new(), cleaned.pop()?));
+    }
+    let module = cleaned.remove(0);
+    if module.is_empty() {
+        return None;
+    }
+    let name = cleaned.pop()?;
+    Some((module, cleaned, name))
+}
+
+/// Split a qualified entity path at top-level `.`, allowing spaces and
+/// operator punctuation inside components (for example `+ infix`). Bracket
+/// groups stay inside their component.
+fn split_qualified(text: &str) -> Option<Vec<String>> {
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut stack: Vec<char> = Vec::new();
+    let mut start = 0usize;
+    let mut previous: Option<char> = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => stack.push('>'),
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '>' if previous == Some('-') => {}
+            '>' | ')' | ']' => {
+                if stack.pop() != Some(ch) {
+                    return None;
+                }
+            }
+            c if c.is_control() => return None,
+            '.' if stack.is_empty() => {
+                let part = text[start..index].trim();
+                if part.is_empty() {
+                    return None;
+                }
+                parts.push(part.to_owned());
+                start = index + 1;
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    let last = text[start..].trim();
+    if last.is_empty() {
+        return None;
+    }
+    parts.push(last.to_owned());
+    Some(parts)
+}
+
+/// A readable component: private and local declaration names keep the
+/// declared name, generic arguments are dropped, and long components are
+/// rejected.
+fn clean_component(component: &str) -> Option<String> {
+    let component = component.trim();
+    if component.is_empty() || component.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let base = if let Some(inner) = component
+        .strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        if let Some((name, _)) = inner.rsplit_once(" in ") {
+            name.trim()
+        } else if let Some((name, _)) = inner.rsplit_once(" #") {
+            name.trim()
+        } else {
+            return None;
+        }
+    } else {
+        component
+    };
+    let (base, suffix) = match base.find('<') {
+        Some(index) => {
+            let generic = &base[index..];
+            let close = generic.rfind('>')?;
+            let tail = generic[close + 1..].trim();
+            (&base[..index], tail)
+        }
+        None => (base, ""),
+    };
+    let base = base.trim();
+    if base.is_empty() || base.len() > MAX_TEXT_BYTES || base.contains(char::is_control) {
+        return None;
+    }
+    let mut clean = base.to_owned();
+    if suffix == "?" {
+        clean.push('?');
+    }
+    Some(clean)
+}
+
+/// Split a closure's own header, `[@Attr ...] (params) -> result`, into
+/// owned `(params, " -> result")`. The attribute prefixes the demangler
+/// prints (`@Sendable`, `@Swift.MainActor`) are not parameters.
+fn split_closure_header(header: &str) -> Option<(String, String)> {
+    let mut rest = header.trim();
+    while rest.starts_with('@') {
+        let end = rest.find(' ')?;
+        rest = rest[end..].trim_start();
+    }
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = matching_close(rest, 0)?;
+    let params = rest[1..close].to_owned();
+    let tail = rest[close + 1..].trim();
+    let tail = if let Some(result) = tail.strip_prefix("->") {
+        format!(" -> {}", result.trim())
+    } else if tail.is_empty() {
+        String::new()
+    } else {
+        format!(" {tail}")
+    };
+    Some((params, tail))
+}
+
+/// Split parameter text at top-level commas, parse each as `label: Type`
+/// or `Type`, and return the parameters and a normalized raw signature.
+fn parse_parameters(params: &str, tail: &str) -> Option<(Vec<SwiftParameter>, String)> {
+    let params = params.trim();
+    if params.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let mut parameters = Vec::new();
+    if !params.is_empty() {
+        let items = split_arguments(params, ',')?;
+        for item in items {
+            let item = item.trim();
+            if item.is_empty() {
+                return None;
+            }
+            let (label, ty) = split_parameter_label(item);
+            if ty.is_empty() || ty.len() > MAX_TEXT_BYTES {
+                return None;
+            }
+            parameters.push(SwiftParameter {
+                label: label.map(str::to_owned),
+                ty: strip_objc_module(ty.trim()),
+            });
+        }
+    }
+    let tail = normalized_tail(tail);
+    let signature = format!("({}){}", normalized_param_types(&parameters), tail);
+    Some((parameters, signature))
+}
+
+/// Split `label: Type` at the first top-level colon. A type that is only a
+/// type keeps no label.
+fn split_parameter_label(item: &str) -> (Option<&str>, &str) {
+    if let Some(colon) = top_level_char(item, ':') {
+        let label = item[..colon].trim();
+        let ty = item[colon + 1..].trim();
+        if !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            // `_: Type` is an explicitly unlabeled parameter; the demangler
+            // writes it this way when a later parameter has a label.
+            return ((label != "_").then_some(label), ty);
+        }
+    }
+    (None, item.trim())
+}
+
+fn top_level_char(text: &str, needle: char) -> Option<usize> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut previous: Option<char> = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => stack.push('>'),
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '>' if previous == Some('-') => {}
+            '>' | ')' | ']' => {
+                stack.pop()?;
+            }
+            c if c == needle && stack.is_empty() => return Some(index),
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    None
+}
+
+/// Split text at a top-level separator, preserving bracket groups.
+fn split_arguments(text: &str, separator: char) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut stack: Vec<char> = Vec::new();
+    let mut start = 0usize;
+    let mut previous: Option<char> = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => stack.push('>'),
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '>' if previous == Some('-') => {}
+            '>' | ')' | ']' => {
+                if stack.pop() != Some(ch) {
+                    return None;
+                }
+            }
+            c if c == separator && stack.is_empty() => {
+                parts.push(&text[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    parts.push(&text[start..]);
+    Some(parts)
+}
+
+fn normalized_param_types(parameters: &[SwiftParameter]) -> String {
+    parameters
+        .iter()
+        .map(|parameter| parameter.ty.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn normalized_tail(tail: &str) -> String {
+    let tail = tail.trim();
+    if let Some(arrow) = top_level_arrow(tail) {
+        let before = tail[..arrow].trim();
+        let after = strip_objc_module(tail[arrow + 2..].trim());
+        if before.is_empty() {
+            format!(" -> {after}")
+        } else {
+            format!(" {before} -> {after}")
+        }
+    } else if let Some(rest) = tail.strip_prefix(':') {
+        format!(" : {}", strip_objc_module(rest.trim()))
+    } else if tail.is_empty() {
+        String::new()
+    } else {
+        format!(" {tail}")
+    }
+}
+
+fn top_level_arrow(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut index = 0usize;
+    while index + 1 < bytes.len() {
+        match bytes[index] {
+            b'<' => stack.push(b'>'),
+            b'(' | b'[' => stack.push(if bytes[index] == b'(' { b')' } else { b']' }),
+            b'>' | b')' | b']' => {
+                stack.pop()?;
+            }
+            b'-' if stack.is_empty() && bytes[index + 1] == b'>' => return Some(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn parse_result(tail: &str) -> Option<String> {
+    let tail = tail.trim();
+    if let Some(arrow) = top_level_arrow(tail) {
+        let result = strip_objc_module(tail[arrow + 2..].trim());
+        return (!result.is_empty() && result.len() <= MAX_TEXT_BYTES).then_some(result);
+    }
+    if let Some(rest) = tail.strip_prefix(':') {
+        let result = strip_objc_module(rest.trim());
+        return (!result.is_empty() && result.len() <= MAX_TEXT_BYTES).then_some(result);
+    }
+    None
+}
+
+fn label_signature(parameters: &[SwiftParameter]) -> String {
+    if parameters.is_empty() {
+        return "()".to_owned();
+    }
+    let labels: Vec<String> = parameters
+        .iter()
+        .map(|parameter| format!("{}:", parameter.label_text()))
+        .collect();
+    format!("({})", labels.join(""))
+}
+
+/// Parse metadata and descriptor records that demangle to an English
+/// sentence (`type metadata accessor for ...`, `nominal type descriptor for
+/// ...`, `direct field offset for ...`, protocol witnesses, ...).
+fn parse_metadata_text(text: &str) -> Option<SwiftSymbol> {
+    let text = text.strip_prefix("static ").map(str::trim).unwrap_or(text);
+    if let Some(field) = text
+        .strip_prefix("direct field offset for ")
+        .or_else(|| text.strip_prefix("indirect field offset for "))
+    {
+        return parse_field_offset(field);
+    }
+    const TYPES: &[(&str, &str, SwiftNameKind)] = &[
+        (
+            "type metadata accessor for ",
+            "typeMetadata",
+            SwiftNameKind::TypeMetadataAccessor,
+        ),
+        (
+            "nominal type descriptor for ",
+            "typeDescriptor",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        ("metaclass for ", "metaclass", SwiftNameKind::TypeDescriptor),
+        (
+            "full type metadata for ",
+            "fullTypeMetadata",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "noncanonical specialized generic type metadata for ",
+            "specializedTypeMetadata",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "class metadata base offset for ",
+            "classMetadataBaseOffset",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "lazy cache variable for type metadata for ",
+            "lazyTypeMetadata",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "type metadata singleton initialization cache for ",
+            "typeMetadataCache",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "method lookup function for ",
+            "methodLookup",
+            SwiftNameKind::Metadata,
+        ),
+        (
+            "ObjC metadata update function for ",
+            "objcMetadataUpdate",
+            SwiftNameKind::Metadata,
+        ),
+        (
+            "type metadata instantiation function for ",
+            "typeMetadataInstantiation",
+            SwiftNameKind::Metadata,
+        ),
+        (
+            "type metadata instantiation cache for ",
+            "typeMetadataInstantiationCache",
+            SwiftNameKind::Metadata,
+        ),
+        (
+            "generic type metadata pattern for ",
+            "typeMetadataPattern",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "type metadata completion function for ",
+            "typeMetadataCompletion",
+            SwiftNameKind::Metadata,
+        ),
+        (
+            "type metadata for ",
+            "typeMetadata",
+            SwiftNameKind::TypeDescriptor,
+        ),
+        (
+            "property descriptor for ",
+            "propertyDescriptor",
+            SwiftNameKind::Metadata,
+        ),
+        (
+            "protocol descriptor for ",
+            "protocolDescriptor",
+            SwiftNameKind::Metadata,
+        ),
+    ];
+    for (prefix, tag, kind) in TYPES {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return metadata_symbol(rest, tag, *kind);
+        }
+    }
+    if let Some(rest) = text.strip_prefix("lazy protocol witness table accessor for type ") {
+        let type_text =
+            split_top_level_sep(rest, " and conformance ").map_or(rest, |(head, _)| head);
+        return metadata_symbol(
+            type_text,
+            "protocolWitnessTableAccessor",
+            SwiftNameKind::Metadata,
+        );
+    }
+    if let Some(rest) = text.strip_prefix("lazy protocol witness table cache variable for type ") {
+        let type_text =
+            split_top_level_sep(rest, " and conformance ").map_or(rest, |(head, _)| head);
+        return metadata_symbol(
+            type_text,
+            "protocolWitnessTableCache",
+            SwiftNameKind::Metadata,
+        );
+    }
+    if let Some(rest) = text.strip_prefix("protocol witness table pattern for ") {
+        let type_text =
+            split_top_level_sep(rest, " in conformance ").map_or(rest, |(head, _)| head);
+        return metadata_symbol(
+            type_text,
+            "protocolWitnessTablePattern",
+            SwiftNameKind::Metadata,
+        );
+    }
+    if let Some(rest) = text.strip_prefix("protocol witness table for ") {
+        let type_text =
+            split_top_level_sep(rest, " in conformance ").map_or(rest, |(head, _)| head);
+        return metadata_symbol(type_text, "protocolWitnessTable", SwiftNameKind::Metadata);
+    }
+    if let Some(rest) = text.strip_prefix("protocol conformance descriptor for ") {
+        let type_text = split_top_level_sep(rest, " : ").map_or(rest, |(head, _)| head);
+        return metadata_symbol(type_text, "protocolConformance", SwiftNameKind::Metadata);
+    }
+    if let Some(rest) = text.strip_prefix("protocol witness for ") {
+        let (entity, conformance) = split_top_level_sep(rest, " in conformance ")?;
+        let mut base = parse_function_text(entity.trim())
+            .or_else(|| parse_metadata_text(entity.trim()))
+            .or_else(|| {
+                parse_entity_text(entity.trim()).map(|mut symbol| {
+                    symbol.kind = SwiftNameKind::Metadata;
+                    symbol
+                })
+            })?;
+        let conformance = strip_objc_module(conformance.trim());
+        // A witness of a typed accessor (`hashValue.getter : Swift.Int`)
+        // was parsed by `parse_metadata_text` into two calls of that
+        // function (its typed tail holds a ` : `). Re-read the entity as
+        // an accessor when it has a declared type before the witness.
+        if base.kind == SwiftNameKind::Function
+            && let Some(entity_symbol) = parse_entity_text(entity.trim())
+        {
+            base = entity_symbol;
+            base.kind = SwiftNameKind::Metadata;
+        }
+        base.name = format!("{}.witness", base.name);
+        let callable_like = matches!(
+            base.kind,
+            SwiftNameKind::Function | SwiftNameKind::Thunk | SwiftNameKind::Metadata
+        ) && base.signature.ends_with(')')
+            && base.signature.contains("->");
+        base.display = if callable_like {
+            let path_prefix = base.display.strip_suffix("()").unwrap_or(&base.display);
+            format!("{path_prefix}.witness()")
+        } else {
+            format!("{}.witness", base.display)
+        };
+        base.path = format!("{}.witness", base.path);
+        base.c_name = c_identifier(&format!("{}_witness", base.c_name));
+        base.kind = SwiftNameKind::Metadata;
+        base.result = Some(conformance);
+        return Some(base);
+    }
+    if let Some((kind_text, rest)) = text.split_once(" value witness for ") {
+        let tag = format!("{}ValueWitness", pascal_words(kind_text));
+        return metadata_symbol(rest, &tag, SwiftNameKind::Metadata);
+    }
+    if let Some(rest) = text.strip_prefix("value witness table for ") {
+        return metadata_symbol(rest, "valueWitnessTable", SwiftNameKind::Metadata);
+    }
+    None
+}
+
+fn pascal_words(text: &str) -> String {
+    let mut out = String::new();
+    let mut upper = true;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if upper {
+                out.extend(ch.to_uppercase());
+                upper = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            upper = true;
+        }
+    }
+    out
+}
+
+fn metadata_symbol(type_text: &str, tag: &str, kind: SwiftNameKind) -> Option<SwiftSymbol> {
+    let type_text = type_text.trim();
+    // ` : ` and ` in ` also occur inside a private-name context
+    // `(CodingKeys in _HASH)`, so only a top-level separator ends the type.
+    let type_text = split_top_level_sep(type_text, " : ")
+        .map_or(type_text, |(head, _)| head)
+        .trim();
+    let type_text = split_top_level_sep(type_text, " in ")
+        .map_or(type_text, |(head, _)| head)
+        .trim();
+    if type_text.is_empty() || type_text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let full = strip_objc_module(type_text);
+    let parts = split_qualified(&full)?;
+    let mut cleaned = Vec::new();
+    for part in &parts {
+        cleaned.push(clean_component(part)?);
+    }
+    let (module, context) = if cleaned.len() > 1 {
+        (cleaned[0].clone(), cleaned[1..].to_vec())
+    } else {
+        (String::new(), cleaned.clone())
+    };
+    let path = if context.is_empty() {
+        tag.to_owned()
+    } else {
+        format!("{}.{tag}", context.join("."))
+    };
+    let c_name = sanitized_name(&path);
+    Some(SwiftSymbol {
+        kind,
+        module,
+        context,
+        name: tag.to_owned(),
+        path,
+        display: format!("{full}.{tag}"),
+        c_name,
+        parameters: Vec::new(),
+        result: Some(full),
+        is_static: false,
+        signature: String::new(),
+    })
+}
+
+/// A stored property read from the demangled `direct field offset` symbol
+/// of a Swift class (`direct field offset for FixtureApp.AppDelegate.panel
+/// : FixtureApp.Panel`).
+///
+/// The owner is the nominal type that declares the property: its module,
+/// its path without the module (`AppDelegate`, `Outer.Inner`), its
+/// unqualified last component (`AppDelegate`), the C identifier the
+/// decompiler prints for owner and property together
+/// (`AppDelegate_panel`) and the property's type with `__C.` removed.
+/// A field offset of a generic type keeps the type's generic arguments in
+/// `type_path`; `generic` says so, and a use site cannot compare such an
+/// owner by its short name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftFieldOffset {
+    pub module: String,
+    /// The owner type path with the `__C.` pseudo-module removed and file-
+    /// private discriminators dropped: `FixtureApp.AppDelegate`,
+    /// `FixtureApp.Box<T>`.
+    pub type_path: String,
+    /// The owner path without the module (`AppDelegate`, `Outer.Inner`).
+    pub owner: String,
+    /// The unqualified last component of the owner, generic arguments
+    /// dropped: `AppDelegate`, `Box`.
+    pub short_name: String,
+    /// The owner is a generic type (`Box<Item>`): its unqualified name is
+    /// not an identity.
+    pub generic: bool,
+    /// The stored property's name.
+    pub field: String,
+    /// The property type with `__C.` removed: `FixtureApp.Panel`,
+    /// `NSImageView`, `Swift.Optional<Swift.Int>`, `() -> ()`.
+    pub field_type: String,
+    /// The field offset symbol's own readable identifier, owner and
+    /// property with the decompiler's identifier rules (`AppDelegate_panel`).
+    pub c_name: String,
+}
+
+/// A field offset from the identifier the decompiler printed for an offset
+/// symbol: `direct_field_offset_for_Owner_property_in__HASH_Type`, the
+/// identifier rules run over the demangled
+/// `direct field offset for Module.Owner.property : Type` (ELFs and other
+/// images that keep only the mapped spelling of the `vpWvd` data).
+///
+/// The identifier is lossy: `_` runs, the module boundary and the end of a
+/// file-private discriminator all collapse. What can be read is the owner
+/// run after the prefix (every component but the last before the
+/// discriminator, or the whole run when there is none), the property name
+/// just before the discriminator, and the printed type after its 32 hex
+/// digits. The owner's exact type path is not recoverable from the identifier
+/// alone, so a caller matches `owner_run` against the demangled owner of the
+/// field offset symbols the image holds and only then uses the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftFieldOffsetDisplay {
+    /// The printed identifier, which is the symbol's `c_name`.
+    pub c_name: String,
+    /// The identifier run of the owner: the C identifier part of the
+    /// owner's type path, `Module` and the owner's components joined by `_`.
+    pub owner_run: String,
+    /// The unqualified owner: the last `_` component of `owner_run`.
+    pub short_name: String,
+    /// The property name.
+    pub field: String,
+    /// The printed type after the discriminator's hex hash, `_`-joined as
+    /// `c_identifier` wrote it, without the hash.
+    pub field_type: String,
+}
+
+impl SwiftFieldOffsetDisplay {
+    /// Readable names for the extern declaration of the offset symbol:
+    /// (type path with the module, C identifier of the field).
+    ///
+    /// The type path is everything in `owner_run` but the last `_`
+    /// component, joined by `.`, which is lossy for nested names
+    /// (`Outer_Inner` is either `Outer.Inner` or one type with an
+    /// underscore); the C identifier is the full printed alias
+    /// (`Module_Owner_field`), so two symbols never collide.
+    pub fn declaration(&self) -> (String, String) {
+        let module_path = self.owner_run.replace('_', ".");
+        (module_path, self.c_name.clone())
+    }
+}
+
+/// Read a printed field offset identifier (see [`SwiftFieldOffsetDisplay`]).
+///
+/// Returns `None` when the identifier is not one, when its discriminator is
+/// not followed by a 32-digit hash, or when it carries no owner run.
+pub fn field_offset_display(display: &str) -> Option<SwiftFieldOffsetDisplay> {
+    const PREFIX: &str = "direct_field_offset_for_";
+    if display.len() > MAX_DISPLAY_BYTES
+        || display.is_empty()
+        || display.starts_with(|c: char| c.is_ascii_digit())
+        || !display
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    let rest = display.strip_prefix(PREFIX)?;
+    let (before, type_tail) = match split_discriminator(rest) {
+        Some((before, tail_start)) => (before, Some(&rest[tail_start..])),
+        // No discriminator: a public field prints the property last, then
+        // the type, and without the mangling the two cannot be told apart.
+        None => (rest, None),
+    };
+    let (owner_run, field) = before
+        .rsplit_once('_')
+        .filter(|(owner_run, field)| !owner_run.is_empty() && !field.is_empty())?;
+    let short_name = owner_run.rsplit('_').next()?;
+    if short_name.is_empty() || short_name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let field_type = match type_tail {
+        Some(tail) => {
+            let digits = tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+            if digits != 32 {
+                return None;
+            }
+            tail[digits..].trim_start_matches('_').to_owned()
+        }
+        None => String::new(),
+    };
+    if field_type
+        .bytes()
+        .any(|byte| !byte.is_ascii_alphanumeric() && byte != b'_')
+    {
+        return None;
+    }
+    Some(SwiftFieldOffsetDisplay {
+        c_name: display.to_owned(),
+        owner_run: owner_run.to_owned(),
+        short_name: short_name.to_owned(),
+        field: field.to_owned(),
+        field_type,
+    })
+}
+
+/// `rest` up to `_in_` plus a 32-hex-digit hash, and the index where that
+/// hash ends. `_in__HASH` is how `(property in _HASH)` prints after the
+/// identifier rules (`in` and the hash separated by one `_`).
+fn split_discriminator(rest: &str) -> Option<(&str, usize)> {
+    let bytes = rest.as_bytes();
+    let mut search = 0usize;
+    while let Some(found) = rest[search..].find("_in_") {
+        let at = search + found;
+        let mut after = at + 4;
+        while bytes.get(after) == Some(&b'_') {
+            after += 1;
+        }
+        let digits = rest[after..]
+            .bytes()
+            .take_while(u8::is_ascii_hexdigit)
+            .count();
+        if digits == 32
+            && rest
+                .as_bytes()
+                .get(after + digits)
+                .is_none_or(|byte| *byte == b'_' || byte.is_ascii_uppercase())
+        {
+            return Some((&rest[..at], after + digits));
+        }
+        search = at + 1;
+    }
+    None
+}
+
+/// Parse a stored-property offset symbol (`...vpWvd`, demangling to
+/// `direct field offset for Module.Owner.property : Module.Type`).
+///
+/// Returns `None` for non-Swift names, other kinds of Swift entity and
+/// partially decoded names. The field type is normalised like any other
+/// declared type: `__C.` removed, parameter labels of tuple or function
+/// types dropped.
+pub fn field_offset(raw_symbol: &str) -> Option<SwiftFieldOffset> {
+    if raw_symbol.is_empty() || raw_symbol.len() > demangle_swift::MAX_SYMBOL_BYTES {
+        return None;
+    }
+    let Demangled::Full(text) = demangle_swift::demangle(raw_symbol) else {
+        return None;
+    };
+    let text = strip_unmangled_suffix(&text);
+    let text = text.strip_prefix("static ").map(str::trim).unwrap_or(text);
+    let field = text
+        .strip_prefix("direct field offset for ")
+        .or_else(|| text.strip_prefix("indirect field offset for "))?;
+    let symbol = parse_field_offset(field)?;
+    let declared = symbol.result?;
+    let field_type = normalized_type(&declared)?;
+    if field_type.is_empty() || field_type.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    // The owner is every path component of the demangled entity but the
+    // last, which names the property (`Module.Owner.field`). A component
+    // written `(name in _HASH)` is cleaned to `name`; a generic component
+    // `Name<Arguments>` keeps its arguments in `type_path` and gives
+    // `Name` as its short name.
+    let (entity, _) = field.split_once(" : ")?;
+    let parts = split_qualified(entity.trim())?;
+    let owner_parts = parts.get(1..parts.len().checked_sub(1)?)?;
+    if owner_parts.is_empty() {
+        return None;
+    }
+    let mut type_parts = Vec::with_capacity(owner_parts.len());
+    let mut short_name = String::new();
+    let mut generic = false;
+    for part in owner_parts {
+        let part = part.trim();
+        let base = if let Some(inner) = part.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            inner.rsplit_once(" in ").map(|(name, _)| name.trim())?
+        } else {
+            part
+        };
+        let (name, arguments) = match base.find('<') {
+            Some(open) => {
+                let close = base.rfind('>')?;
+                if close <= open {
+                    return None;
+                }
+                (&base[..open], Some(&base[open..=close]))
+            }
+            None => (base, None),
+        };
+        let name = name.trim();
+        if name.is_empty() || name.len() > MAX_TEXT_BYTES || name.contains(char::is_control) {
+            return None;
+        }
+        match arguments {
+            Some(arguments) if !arguments.contains(char::is_control) => {
+                type_parts.push(format!("{name}{arguments}"));
+                generic = true;
+            }
+            Some(_) => return None,
+            None => type_parts.push(name.to_owned()),
+        }
+        short_name = name.to_owned();
+    }
+    let owner = type_parts.join(".");
+    let type_path = strip_objc_module(&format!("{}.{owner}", parts[0]));
+    if short_name.is_empty() || type_path.is_empty() || type_path.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    Some(SwiftFieldOffset {
+        module: parts[0].clone(),
+        type_path,
+        owner,
+        short_name,
+        generic,
+        field: symbol.name,
+        field_type,
+        c_name: symbol.c_name,
+    })
+}
+
+/// A declared type as Swift symbols spell it elsewhere: `__C.` removed and
+/// the parameter labels of function and tuple types dropped. Text that is
+/// not a well-formed type gives `None`.
+fn normalized_type(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let text = strip_objc_module(text);
+    if !balanced_brackets(&text) {
+        return None;
+    }
+    // Rewrite labels inside every parenthesised group, innermost brackets
+    // kept as written otherwise.
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '(' {
+            // Find the matching close.
+            let mut depth = 0usize;
+            let mut close = None;
+            for (offset, &c) in chars[index..].iter().enumerate() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(index + offset);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close?;
+            let inner: String = chars[index + 1..close].iter().collect();
+            if inner.trim().is_empty() {
+                out.push_str("()");
+            } else {
+                let items = split_arguments(&inner, ',')?;
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    let (_, ty) = split_parameter_label(item.trim());
+                    parts.push(normalized_type(ty)?);
+                }
+                out.push('(');
+                out.push_str(&parts.join(", "));
+                out.push(')');
+            }
+            index = close + 1;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn balanced_brackets(text: &str) -> bool {
+    let mut stack: Vec<char> = Vec::new();
+    let mut previous: Option<char> = None;
+    for ch in text.chars() {
+        match ch {
+            '<' => stack.push('>'),
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '>' if previous == Some('-') => {}
+            '>' | ')' | ']' => {
+                if stack.pop() != Some(ch) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    stack.is_empty()
+}
+
+fn parse_field_offset(text: &str) -> Option<SwiftSymbol> {
+    let (entity, field_type) = text.split_once(" : ")?;
+    let field_type = strip_objc_module(field_type.trim());
+    if field_type.is_empty() || field_type.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let parts = split_qualified(entity.trim())?;
+    if parts.len() < 2 || !is_module_name(&parts[0]) {
+        return None;
+    }
+    let module = parts[0].clone();
+    let mut cleaned = Vec::new();
+    for part in &parts[1..] {
+        cleaned.push(clean_component(part)?);
+    }
+    let name = cleaned.pop()?;
+    let context = cleaned;
+    let path = if context.is_empty() {
+        name.clone()
+    } else {
+        format!("{}.{name}", context.join("."))
+    };
+    let c_name = sanitized_name(&path);
+    Some(SwiftSymbol {
+        kind: SwiftNameKind::FieldOffset,
+        module,
+        context,
+        name,
+        path: path.clone(),
+        display: path,
+        c_name,
+        parameters: Vec::new(),
+        result: Some(field_type.clone()),
+        is_static: false,
+        signature: format!(" : {field_type}"),
+    })
+}
+
+fn class_symbol(meta: SwiftMetadata) -> SwiftSymbol {
+    let (module, context) = split_type_path(&meta.type_path);
+    let name = meta.short_name.clone();
+    let path = if context.is_empty() {
+        name.clone()
+    } else {
+        context.join(".")
+    };
+    let c_name = sanitized_name(&path);
+    SwiftSymbol {
+        kind: SwiftNameKind::Class,
+        module,
+        context,
+        name,
+        path,
+        display: meta.type_path.clone(),
+        c_name,
+        parameters: Vec::new(),
+        result: None,
+        is_static: false,
+        signature: String::new(),
+    }
+}
+
+/// Parse a length-prefixed Swift entity path (`8Module5Class6member`),
+/// including a private discriminator (`33_<hash>LL`), from a symbol that
+/// decodes as an entity without its type, such as one-time initialization
+/// functions (`...shared_WZ`).
+fn swift_path_symbol(tail: &str, tag: &str, kind: SwiftNameKind) -> Option<SwiftSymbol> {
+    let bytes = tail.as_bytes();
+    let mut index = 0usize;
+    let mut words = Vec::new();
+    let mut names = Vec::new();
+    while index < bytes.len() {
+        // A private discriminator `33_<hash>LL` is skipped.
+        if bytes[index..].starts_with(b"33_") {
+            if let Some(end) = tail[index..].find("LL") {
+                index += end + 2;
+                continue;
+            }
+        }
+        // A nominal kind marker (`C` class, `V` structure, `O` enum,
+        // `P` protocol, `A` type alias) sits between context components.
+        if matches!(bytes[index], b'C' | b'V' | b'O' | b'P' | b'A') {
+            let next = bytes.get(index + 1).copied();
+            // A decimal length (`6shared`, `13Panel`) follows a marker; a
+            // short identifier (`9ciContext`) is only taken when two digits
+            // start the remaining names (`<len><len><name>`).
+            let follows_digits = next.is_some_and(|b| b.is_ascii_digit());
+            let follows_short_len = next.is_some_and(|b| b.is_ascii_alphabetic())
+                && bytes.get(index + 2).is_some_and(|b| b.is_ascii_digit());
+            if follows_digits || (follows_short_len && next != Some(b'c')) || next.is_none() {
+                index += 1;
+                continue;
+            }
+        }
+        let piece = parse_swift_identifier(tail, &mut index, &mut words)?;
+        if !piece.is_empty() && !piece.contains(char::is_control) {
+            names.push(piece);
+        }
+    }
+    if names.len() < 2 {
+        return None;
+    }
+    let module = names.remove(0);
+    if !is_module_name(&module) {
+        return None;
+    }
+    let name = names.pop()?;
+    let context = names;
+    let path = if context.is_empty() {
+        format!("{name}.{tag}")
+    } else {
+        format!("{}.{name}.{tag}", context.join("."))
+    };
+    let entity = if context.is_empty() {
+        format!("{module}.{name}")
+    } else {
+        format!("{module}.{}.{name}", context.join("."))
+    };
+    let display = format!("{entity}.{tag}");
+    let c_name = tag_c_name(&c_identifier(&entity), tag);
+    Some(SwiftSymbol {
+        kind,
+        module,
+        context,
+        name: format!("{name}.{tag}"),
+        path,
+        display,
+        c_name,
+        parameters: Vec::new(),
+        result: None,
+        is_static: false,
+        signature: String::new(),
+    })
+}
+
+/// Readable fallback for partially demangled symbols whose base demangles
+/// completely: thunk suffixes (`Tf4d_n`, `Tv_`, `Tu`, ...) and the
+/// metadata records the demangler stops at (`MF`, `MR`, `Md`, `MXM`,
+/// `MB`, `MXX`, `MK`, `WZ`, `Wz`). Returns `None` when no prefix decodes
+/// fully to a name.
+fn partial_symbol(raw: &str) -> Option<SwiftSymbol> {
+    // Thunk suffixes: demangle `raw[..position]`.
+    for (marker, tag) in [
+        ("Tf4", "specialized"),
+        ("Tf", "specialized"),
+        ("Tv", "outlined"),
+        ("Tu", "asyncFunctionPointer"),
+    ] {
+        let mut search_end = raw.len();
+        while let Some(position) = raw[..search_end].rfind(marker) {
+            let suffix = &raw[position + marker.len()..];
+            if is_suffix_tag(suffix) {
+                let prefix = &raw[..position];
+                if let Demangled::Full(text) = demangle_swift::demangle(prefix)
+                    && let Some(mut symbol) = parse_function_text(strip_unmangled_suffix(&text))
+                {
+                    symbol.kind = SwiftNameKind::Thunk;
+                    symbol.name = format!("{}.{tag}", symbol.name);
+                    symbol.path = format!("{}.{tag}", symbol.path);
+                    symbol.display = format!("{}.{tag}", symbol.display);
+                    symbol.c_name = tag_c_name(&symbol.c_name, tag);
+                    return Some(symbol);
+                }
+            }
+            if position == 0 {
+                break;
+            }
+            search_end = position;
+        }
+    }
+    // Outlined type operations (`...WOc`, `...VWOhTm`): the demangler
+    // stops at `WO`; the type prefix before it demangles completely.
+    const OUTLINED: &[(&str, &str)] = &[
+        ("WOc", "outlinedInitWithCopy"),
+        ("WOb", "outlinedInitWithTake"),
+        ("WOd", "outlinedAssignWithTake"),
+        ("WOe", "outlinedConsume"),
+        ("WOf", "outlinedAssignWithCopy"),
+        ("WOh", "outlinedDestroy"),
+        ("WOy", "outlinedCopy"),
+    ];
+    for (marker, tag) in OUTLINED {
+        if let Some(position) = raw.rfind(marker) {
+            let suffix = &raw[position + marker.len()..];
+            if suffix.is_empty() || suffix == "Tm" {
+                let prefix = &raw[..position];
+                if let Demangled::Full(text) = demangle_swift::demangle(prefix) {
+                    let text = strip_unmangled_suffix(&text);
+                    let cleaned = strip_objc_module(text);
+                    let Some(parts) = split_qualified(&cleaned) else {
+                        continue;
+                    };
+                    let mut names = Vec::new();
+                    if parts.iter().all(|part| match clean_component(part) {
+                        Some(name) => {
+                            names.push(name);
+                            true
+                        }
+                        None => false,
+                    }) && names.len() >= 2
+                    {
+                        let module = names.remove(0);
+                        let name = names.pop()?;
+                        let context = names;
+                        let path = if context.is_empty() {
+                            format!("{name}.{tag}")
+                        } else {
+                            format!("{}.{name}.{tag}", context.join("."))
+                        };
+                        let display_entity = if context.is_empty() {
+                            format!("{module}.{name}")
+                        } else {
+                            format!("{module}.{}.{name}", context.join("."))
+                        };
+                        let mut c_name = tag_c_name(&c_identifier(&display_entity), tag);
+                        if suffix == "Tm" {
+                            c_name = tag_c_name(&c_name, "merged");
+                        }
+                        return Some(SwiftSymbol {
+                            kind: SwiftNameKind::Metadata,
+                            module,
+                            context,
+                            name: format!("{name}.{tag}"),
+                            path,
+                            display: format!("{display_entity}.{tag}"),
+                            c_name,
+                            parameters: Vec::new(),
+                            result: Some(cleaned),
+                            is_static: false,
+                            signature: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Metadata suffixes the demangler does not decode. Only the final
+    // suffix is removed; the prefix must demangle to a complete name.
+    const METADATA: &[(&str, &str, SwiftNameKind)] = &[
+        ("MF", "typeDescriptor", SwiftNameKind::TypeDescriptor),
+        ("MR", "mangledTypeMetadata", SwiftNameKind::Metadata),
+        ("Md", "typeMetadataCache", SwiftNameKind::Metadata),
+        ("MXM", "moduleDescriptor", SwiftNameKind::Metadata),
+        ("MB", "builtinDescriptor", SwiftNameKind::Metadata),
+        ("MXX", "anonymousDescriptor", SwiftNameKind::Metadata),
+        ("MK", "protocolConformanceCache", SwiftNameKind::Metadata),
+        ("MA", "associatedTypeDescriptor", SwiftNameKind::Metadata),
+        ("WZ", "onceInitializer", SwiftNameKind::Metadata),
+        ("Wz", "onceToken", SwiftNameKind::Metadata),
+        ("WO", "outlined", SwiftNameKind::Metadata),
+        ("Wb", "baseWitnessTable", SwiftNameKind::Metadata),
+        ("WT", "associatedTypeWitness", SwiftNameKind::Metadata),
+    ];
+    for (suffix, tag, kind) in METADATA {
+        // One-time initialization symbols carry a bare member path
+        // (`...shared_WZ`, `...otherFolderNames33_...LL_WZ`) that demangles
+        // only when given a type. Scan the path directly.
+        if matches!(*suffix, "WZ" | "Wz") {
+            let marker = if *suffix == "WZ" { "_WZ" } else { "_Wz" };
+            let mut bare = raw.strip_suffix(marker);
+            if bare.is_none() {
+                // A thunk over the initializer (`..._WZTv_`).
+                let with_thunk = format!("{marker}Tv_");
+                bare = raw.strip_suffix(&with_thunk);
+            }
+            if let Some(bare) = bare {
+                let tail = bare
+                    .strip_prefix("_$s")
+                    .or_else(|| bare.strip_prefix("$s"))
+                    .or_else(|| bare.strip_prefix("$S"))
+                    .unwrap_or(bare);
+                if let Some(mut symbol) = swift_path_symbol(tail, tag, *kind) {
+                    if raw.ends_with("Tv_") {
+                        symbol.kind = SwiftNameKind::Thunk;
+                        symbol.name.push_str(".outlined");
+                        symbol.path.push_str(".outlined");
+                        symbol.display.push_str(".outlined");
+                        symbol.c_name = tag_c_name(&symbol.c_name, "outlined");
+                    }
+                    return Some(symbol);
+                }
+            }
+            continue;
+        }
+        let Some(prefix) = raw.strip_suffix(suffix) else {
+            continue;
+        };
+        if prefix.is_empty() {
+            continue;
+        }
+        let Demangled::Full(text) = demangle_swift::demangle(prefix) else {
+            continue;
+        };
+        let text = strip_unmangled_suffix(&text);
+        if let Some(mut symbol) = parse_function_text(text) {
+            if !text.contains("()") && !symbol.path.contains('.') {
+                // A bare type name (`FixtureApp.AppDelegate.MF`) is not a
+                // callable: fall through to the type path branch below.
+            } else {
+                symbol.kind = *kind;
+                symbol.name = format!("{}.{tag}", symbol.name);
+                symbol.path = format!("{}.{tag}", symbol.path);
+                symbol.display = format!("{}.{tag}", symbol.display);
+                symbol.c_name = tag_c_name(&symbol.c_name, tag);
+                return Some(symbol);
+            }
+        }
+        if let Some(mut symbol) = parse_entity_text(text) {
+            symbol.kind = *kind;
+            symbol.name = format!("{}.{tag}", symbol.name);
+            symbol.path = format!("{}.{tag}", symbol.path);
+            symbol.display = format!("{}.{tag}", symbol.display);
+            symbol.c_name = tag_c_name(&symbol.c_name, tag);
+            return Some(symbol);
+        }
+        // A bare type path (`Module.Type`) or module name.
+        let cleaned = strip_objc_module(text);
+        let parts = split_qualified(&cleaned)?;
+        if parts.is_empty() {
+            continue;
+        }
+        let mut names = Vec::new();
+        for part in &parts {
+            names.push(clean_component(part)?);
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let module = names[0].clone();
+        let context: Vec<String> = names[1..].to_vec();
+        let path = if context.is_empty() {
+            tag.to_string()
+        } else {
+            format!("{}.{tag}", context.join("."))
+        };
+        let symbol = SwiftSymbol {
+            kind: *kind,
+            module,
+            context,
+            name: (*tag).to_owned(),
+            path: path.clone(),
+            display: format!("{cleaned}.{tag}"),
+            c_name: sanitized_name(&path),
+            parameters: Vec::new(),
+            result: Some(cleaned),
+            is_static: false,
+            signature: String::new(),
+        };
+        return Some(symbol);
+    }
+    None
+}
+
+fn is_suffix_tag(suffix: &str) -> bool {
+    suffix.len() <= 64
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && suffix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '_' | 'n' | 'T'))
+}
+
+fn tag_c_name(base: &str, tag: &str) -> String {
+    let room = MAX_NAME_BYTES.saturating_sub(tag.len() + 1);
+    let mut stem = base.to_owned();
+    if stem.len() > room {
+        stem.truncate(room);
+        while stem.ends_with('_') {
+            stem.pop();
+        }
+    }
+    c_identifier(&format!("{stem}_{tag}"))
+}
+
+/// Parse a Swift identifier at `index` (byte offset) supporting the
+/// length-prefixed form and `0` word substitutions. Words come from every
+/// identifier parsed before it.
+fn parse_swift_identifier(
+    text: &str,
+    index: &mut usize,
+    words: &mut Vec<String>,
+) -> Option<String> {
+    let mut out = Vec::new();
+    parse_swift_identifier_raw(text, index, words, &mut out)?;
+    String::from_utf8(out).ok()
+}
+
+fn parse_swift_identifier_raw(
+    text: &str,
+    index: &mut usize,
+    words: &mut Vec<String>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let bytes = text.as_bytes();
+    let mut with_words = false;
+    if bytes.get(*index) == Some(&b'0') {
+        *index += 1;
+        if bytes.get(*index) == Some(&b'0') {
+            return None;
+        }
+        with_words = true;
+    }
+    loop {
+        while with_words {
+            let byte = *bytes.get(*index)?;
+            if !byte.is_ascii_alphabetic() {
+                break;
+            }
+            *index += 1;
+            let word_index = if byte.is_ascii_lowercase() {
+                (byte - b'a') as usize
+            } else {
+                with_words = false;
+                (byte - b'A') as usize
+            };
+            let word = words.get(word_index)?;
+            out.extend_from_slice(word.as_bytes());
+        }
+        if bytes.get(*index) == Some(&b'0') {
+            *index += 1;
+            break;
+        }
+        let start = *index;
+        while bytes.get(*index).is_some_and(u8::is_ascii_digit) {
+            *index += 1;
+        }
+        if *index == start {
+            return None;
+        }
+        let count = text[start..*index].parse::<usize>().ok()?;
+        if count == 0 || count > 256 || *index + count > bytes.len() {
+            return None;
+        }
+        let slice = &bytes[*index..*index + count];
+        let piece = std::str::from_utf8(slice).ok()?;
+        out.extend_from_slice(slice);
+        add_words(piece, words);
+        *index += count;
+        if !with_words {
+            break;
+        }
+    }
+    (!out.is_empty()).then_some(())
+}
+
+fn add_words(identifier: &str, words: &mut Vec<String>) {
+    let bytes = identifier.as_bytes();
+    let mut start: Option<usize> = None;
+    for index in 0..=bytes.len() {
+        let c = bytes.get(index).copied().unwrap_or(0);
+        if let Some(begin) = start {
+            let previous = bytes[index - 1];
+            let end =
+                c == b'_' || c == 0 || (!previous.is_ascii_uppercase() && c.is_ascii_uppercase());
+            if end {
+                if index - begin >= 2 && words.len() < 26 {
+                    if let Ok(word) = std::str::from_utf8(&bytes[begin..index]) {
+                        words.push(word.to_owned());
+                    }
+                }
+                start = None;
+            }
+        }
+        if start.is_none() && !c.is_ascii_digit() && c != b'_' && c != 0 {
+            start = Some(index);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn global_of(raw: &str) -> SwiftGlobal {
+        global(raw).unwrap_or_else(|| panic!("{raw} should parse as a Swift global"))
+    }
+
+    fn metadata_of(raw: &str) -> SwiftMetadata {
+        metadata_accessor(raw)
+            .unwrap_or_else(|| panic!("{raw} should parse as a metadata accessor"))
+    }
+
+    #[test]
+    fn objc_class_global_strips_module_and_type_from_c_name() {
+        for raw in [
+            "_$s10FixtureApp3appSo13NSApplicationCvp",
+            "$s10FixtureApp3appSo13NSApplicationCvp",
+            "_$S10FixtureApp3appSo13NSApplicationCvp",
+            "$S10FixtureApp3appSo13NSApplicationCvp",
+        ] {
+            let global = global_of(raw);
+            assert_eq!(global.module, "FixtureApp");
+            assert_eq!(global.member, "app");
+            assert_eq!(global.display_type, "NSApplication");
+            assert_eq!(global.c_name, "FixtureApp_app");
+            assert!(!global.c_name.contains("___"));
+        }
+    }
+
+    #[test]
+    fn swift_class_global_keeps_qualified_type() {
+        let global = global_of("_$s10FixtureApp8delegateAA11AppDelegateCvp");
+        assert_eq!(global.module, "FixtureApp");
+        assert_eq!(global.member, "delegate");
+        assert_eq!(global.display_type, "FixtureApp.AppDelegate");
+        assert_eq!(global.c_name, "FixtureApp_delegate");
+        // A Swift module named `__C` inside a generic type is not touched
+        // unless it is the demangler's module marker.
+        let optional = global_of("$s4main1xSiSgvp");
+        assert_eq!(optional.module, "main");
+        assert_eq!(optional.member, "x");
+        assert_eq!(optional.display_type, "Swift.Optional<Swift.Int>");
+        assert_eq!(optional.c_name, "main_x");
+    }
+
+    #[test]
+    fn nested_static_and_accessor_globals_keep_member_path() {
+        let nested = global_of("$s4main3FooV3barSivpZ");
+        assert_eq!(nested.module, "main");
+        assert_eq!(nested.member, "Foo.bar");
+        assert_eq!(nested.display_type, "Swift.Int");
+        assert_eq!(nested.c_name, "main_Foo_bar");
+
+        let instance = global_of("$s4main3FooC4nameSSvp");
+        assert_eq!(instance.member, "Foo.name");
+        assert_eq!(instance.display_type, "Swift.String");
+        assert_eq!(instance.c_name, "main_Foo_name");
+
+        let getter = global_of("$s4main3FooC4nameSSvg");
+        assert_eq!(getter.module, "main");
+        assert_eq!(getter.member, "Foo.name.getter");
+        assert_eq!(getter.display_type, "Swift.String");
+        assert_eq!(getter.c_name, "main_Foo_name_getter");
+
+        let optional_class = global_of("$s4main1xSiSgvp");
+        assert_eq!(optional_class.member, "x");
+    }
+
+    #[test]
+    fn global_types_keep_inner_colons_and_strip_objective_c_everywhere() {
+        // `[Swift.Int : Swift.String]` has a second ` : ` inside the type.
+        let dictionary = global_of("$s4main1xSDySiSSGvp");
+        assert_eq!(dictionary.module, "main");
+        assert_eq!(dictionary.member, "x");
+        assert_eq!(
+            dictionary.display_type,
+            "Swift.Dictionary<Swift.Int, Swift.String>"
+        );
+        assert_eq!(dictionary.c_name, "main_x");
+        // A type containing ` : ` keeps everything after the first
+        // separator (exercised directly, since the demangler prints
+        // dictionary sugar as a generic type above).
+        let tuple = parse_global_text("main.x : [Swift.Int : Swift.String]").unwrap();
+        assert_eq!(tuple.display_type, "[Swift.Int : Swift.String]");
+
+        // The demangler's trailing note about bytes after the mangled name
+        // is not part of the declared type.
+        let suffix = global_of("$s4main1xSivp.1");
+        assert_eq!(suffix.module, "main");
+        assert_eq!(suffix.member, "x");
+        assert_eq!(suffix.display_type, "Swift.Int");
+        assert_eq!(suffix.c_name, "main_x");
+        let suffix_metadata = metadata_of("$s4main3BoxCySiGMa.1");
+        assert_eq!(suffix_metadata.type_path, "main.Box<Swift.Int>");
+
+        let optional_class = global_of("$s10FixtureApp3appSo13NSApplicationCSgvp");
+        assert_eq!(optional_class.display_type, "Swift.Optional<NSApplication>");
+        assert_eq!(optional_class.c_name, "FixtureApp_app");
+
+        let array = global_of("$s4main1xSaySo8NSObjectCGvp");
+        assert_eq!(array.display_type, "Swift.Array<NSObject>");
+        assert_eq!(array.c_name, "main_x");
+
+        assert_eq!(
+            strip_objc_module("__C.NSObject & __C.NSCopying"),
+            "NSObject & NSCopying"
+        );
+        assert_eq!(strip_objc_module("My__C.Foo"), "My__C.Foo");
+    }
+
+    #[test]
+    fn non_variables_and_non_swift_names_are_rejected() {
+        for raw in [
+            "",
+            "_objc_msgSend",
+            "_ZN3foo3barEv",
+            // Function, not a variable.
+            "$s4main5helloyyF",
+            // Field offset descriptor contains ` : ` but is not a global.
+            "$s4main3FooC3barSivpWvd",
+            // Protocol conformance descriptor.
+            "$s4main3FooVAA1PAAMc",
+            // Module without an entity component.
+            "$s4main",
+            // Truncated mangling: partial, not full.
+            "_$s10FixtureApp",
+            "_$s10FixtureApp3appSo13NSApplicationC",
+        ] {
+            assert!(global(raw).is_none(), "{raw} must not parse as a global");
+        }
+        assert!(parse_global_text("FixtureApp.app").is_none());
+        assert!(parse_global_text(" : Swift.Int").is_none());
+        assert!(parse_global_text("FixtureApp.app : ").is_none());
+        assert!(parse_global_text("FixtureApp.app : __C.").is_none());
+    }
+
+    #[test]
+    fn metadata_accessor_parses_plain_nested_generic_and_objc_types() {
+        let app = metadata_of("_$s10FixtureApp11AppDelegateCMa");
+        assert_eq!(app.type_path, "FixtureApp.AppDelegate");
+        assert_eq!(app.short_name, "AppDelegate");
+
+        for raw in [
+            "$s4main3FooCMa",
+            "_$s4main3FooCMa",
+            "$S4main3FooCMa",
+            "_$S4main3FooCMa",
+            "_T04main3FooCMa",
+        ] {
+            let meta = metadata_of(raw);
+            assert_eq!(meta.type_path, "main.Foo");
+            assert_eq!(meta.short_name, "Foo");
+        }
+
+        let nested = metadata_of("$s4main5OuterV5InnerVMa");
+        assert_eq!(nested.type_path, "main.Outer.Inner");
+        assert_eq!(nested.short_name, "Inner");
+
+        let generic = metadata_of("$s4main3BoxCySiGMa");
+        assert_eq!(generic.type_path, "main.Box<Swift.Int>");
+        assert_eq!(generic.short_name, "Box<Swift.Int>");
+
+        // A function type inside generic brackets has an `->` arrow: its
+        // `>` is not the closing bracket of the argument list, so the
+        // following `>` still closes the list.
+        let function_arg = metadata_of("$s4main6HolderVyS2icGMa");
+        assert_eq!(
+            function_arg.type_path,
+            "main.Holder<(Swift.Int) -> Swift.Int>"
+        );
+        assert_eq!(function_arg.short_name, "Holder<(Swift.Int) -> Swift.Int>");
+        let nested_function_arg = metadata_of("$s4main6HolderVyS2icSgGMa");
+        assert_eq!(
+            nested_function_arg.type_path,
+            "main.Holder<Swift.Optional<(Swift.Int) -> Swift.Int>>"
+        );
+
+        let objc = metadata_of("$sSo8NSObjectCMa");
+        assert_eq!(objc.type_path, "NSObject");
+        assert_eq!(objc.short_name, "NSObject");
+    }
+
+    #[test]
+    fn non_accessor_metadata_and_malformed_symbols_are_rejected() {
+        for raw in [
+            "",
+            "_objc_msgSend",
+            "$s4main3FooCMn", // nominal type descriptor
+            "$s4main3FooCMm", // metaclass
+            "$s4main3FooVWV", // value witness table
+            "$s4main3FooC3baryyF",
+            "$s4main1xSiSgvp",
+            "type_metadata_accessor_for_FixtureApp_AppDelegate",
+            "_$s10FixtureApp",
+            "Ma",
+        ] {
+            assert!(
+                metadata_accessor(raw).is_none(),
+                "{raw} must not parse as a metadata accessor"
+            );
+        }
+    }
+
+    #[test]
+    fn display_names_parse_with_documented_heuristic() {
+        assert_eq!(
+            metadata_accessor_display("type_metadata_accessor_for_FixtureApp_AppDelegate"),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.AppDelegate".to_owned(),
+                short_name: "AppDelegate".to_owned(),
+            })
+        );
+        assert_eq!(
+            metadata_accessor_display("type_metadata_accessor_for_AppDelegate"),
+            Some(SwiftMetadata {
+                type_path: "AppDelegate".to_owned(),
+                short_name: "AppDelegate".to_owned(),
+            })
+        );
+        assert_eq!(
+            metadata_accessor_display("_type_metadata_accessor_for_FixtureApp_AppDelegate"),
+            metadata_accessor_display("type_metadata_accessor_for_FixtureApp_AppDelegate")
+        );
+        assert_eq!(
+            metadata_accessor_display("__type_metadata_accessor_for_AppDelegate"),
+            metadata_accessor_display("type_metadata_accessor_for_AppDelegate")
+        );
+        assert_eq!(
+            metadata_accessor_display("type_metadata_accessor_for_FixtureApp_Outer_Inner"),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.Outer.Inner".to_owned(),
+                short_name: "Inner".to_owned(),
+            })
+        );
+        // Dotted and demangled spellings are accepted unchanged.
+        assert_eq!(
+            metadata_accessor_display("type_metadata_accessor_for_FixtureApp.AppDelegate"),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.AppDelegate".to_owned(),
+                short_name: "AppDelegate".to_owned(),
+            })
+        );
+        assert_eq!(
+            metadata_accessor_display("type metadata accessor for FixtureApp.AppDelegate"),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.AppDelegate".to_owned(),
+                short_name: "AppDelegate".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn display_names_handle_objc_and_generic_punctuation_honestly() {
+        // The printed form of `type metadata accessor for __C.NSObject`.
+        assert_eq!(
+            metadata_accessor_display("type_metadata_accessor_for___C_NSObject"),
+            Some(SwiftMetadata {
+                type_path: "NSObject".to_owned(),
+                short_name: "NSObject".to_owned(),
+            })
+        );
+        // Generic brackets kept in the printed suffix: the module boundary
+        // is still recovered and arguments are not split on their dots.
+        assert_eq!(
+            metadata_accessor_display(
+                "type_metadata_accessor_for_FixtureApp.Holder<FixtureApp.Thing>"
+            ),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.Holder<FixtureApp.Thing>".to_owned(),
+                short_name: "Holder<FixtureApp.Thing>".to_owned(),
+            })
+        );
+        assert_eq!(
+            metadata_accessor_display(
+                "type_metadata_accessor_for_FixtureApp_Holder<FixtureApp.Thing>"
+            ),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.Holder<FixtureApp.Thing>".to_owned(),
+                short_name: "Holder<FixtureApp.Thing>".to_owned(),
+            })
+        );
+        // A generic display name sanitized without brackets is lossy; the
+        // heuristic treats each segment as a nested component. Documented
+        // limit of the printed form, not an error.
+        assert_eq!(
+            metadata_accessor_display(
+                "type_metadata_accessor_for_FixtureApp_Holder_FixtureApp_Thing"
+            ),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.Holder.FixtureApp.Thing".to_owned(),
+                short_name: "Thing".to_owned(),
+            })
+        );
+        // Lossy generic spelling inside brackets still keeps separators
+        // inside the brackets intact.
+        assert_eq!(
+            metadata_accessor_display(
+                "type_metadata_accessor_for_FixtureApp_Holder<My_Module.Thing>"
+            ),
+            Some(SwiftMetadata {
+                type_path: "FixtureApp.Holder<My_Module.Thing>".to_owned(),
+                short_name: "Holder<My_Module.Thing>".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn display_names_reject_malformed_and_overlong_input() {
+        for name in [
+            "",
+            "type_metadata_accessor_for_",
+            "type_metadata_accessor_for_FixtureApp_Holder<",
+            "type_metadata_accessor_for_FixtureApp_Holder>",
+            "type_metadata_accessor_for_FixtureApp..X",
+            "type_metadata_accessor_for_FixtureApp.",
+            "type_metadata_accessor_for_FixtureApp Holder",
+            "type_metadata_accessor_for_FixtureApp/App",
+            "type_metadata_accessor_for___C_",
+            "type_metadata_accessor_for_FixtureApp\0App",
+            "_$s10FixtureApp11AppDelegateCMa",
+            "other_prefix_FixtureApp_AppDelegate",
+        ] {
+            assert!(
+                metadata_accessor_display(name).is_none(),
+                "{name:?} must be rejected"
+            );
+        }
+        assert!(metadata_accessor_display(&"A".repeat(1_025)).is_none());
+        let overlong = format!(
+            "type_metadata_accessor_for_{}",
+            "A".repeat(MAX_DISPLAY_BYTES + 10)
+        );
+        assert!(metadata_accessor_display(&overlong).is_none());
+        let overlong_type = format!("type metadata accessor for {}", "A".repeat(1_100));
+        assert!(metadata_accessor_display(&overlong_type).is_none());
+        let overlong_global = format!("$s4main1x{}vp", "S".repeat(5_000));
+        assert!(global(&overlong_global).is_none());
+        // Arbitrary bytes never panic.
+        for junk in [
+            "\u{feff}",
+            "type_metadata_accessor_for_é<",
+            ":::",
+            "....",
+            "<<<",
+        ] {
+            let _ = metadata_accessor_display(junk);
+            let _ = global(junk);
+            let _ = metadata_accessor(junk);
+        }
+    }
+
+    #[test]
+    fn display_round_trips_for_non_objc_paths() {
+        for (raw, display) in [
+            (
+                "_$s10FixtureApp11AppDelegateCMa",
+                "type_metadata_accessor_for_FixtureApp_AppDelegate",
+            ),
+            ("$s4main3FooCMa", "type_metadata_accessor_for_main_Foo"),
+            (
+                "$s4main5OuterV5InnerVMa",
+                "type_metadata_accessor_for_main_Outer_Inner",
+            ),
+        ] {
+            let meta = metadata_of(raw);
+            assert_eq!(metadata_accessor_display_name(&meta), display);
+            assert_eq!(metadata_accessor_display(display), Some(meta));
+        }
+        // For an imported Objective-C class the normalized path drops
+        // `__C.`, and the helper names that normalized path.
+        let objc = metadata_of("$sSo8NSObjectCMa");
+        assert_eq!(
+            metadata_accessor_display_name(&objc),
+            "type_metadata_accessor_for_NSObject"
+        );
+    }
+
+    fn symbol_of(raw: &str) -> SwiftSymbol {
+        symbol(raw).unwrap_or_else(|| panic!("{raw} should parse as a Swift symbol"))
+    }
+
+    fn function_of(raw: &str) -> SwiftSymbol {
+        function(raw).unwrap_or_else(|| panic!("{raw} should parse as a callable"))
+    }
+
+    #[test]
+    fn functions_get_readable_names_without_module_or_private_hash() {
+        let show = function_of("$s10FixtureApp0B8DelegateC9showPanelyyF");
+        assert_eq!(show.kind, SwiftNameKind::Function);
+        assert_eq!(show.module, "FixtureApp");
+        assert_eq!(show.context, ["AppDelegate"]);
+        assert_eq!(show.name, "showPanel");
+        assert_eq!(show.path, "AppDelegate.showPanel");
+        assert_eq!(show.display, "AppDelegate.showPanel()");
+        assert_eq!(show.c_name, "AppDelegate_showPanel");
+
+        let did_finish = function_of(
+            "$s10FixtureApp0B8DelegateC29applicationDidFinishLaunchingyy10Foundation12NotificationVF",
+        );
+        assert_eq!(did_finish.path, "AppDelegate.applicationDidFinishLaunching");
+        assert_eq!(
+            did_finish.display,
+            "AppDelegate.applicationDidFinishLaunching(_:)"
+        );
+        assert_eq!(
+            did_finish.c_name,
+            "AppDelegate_applicationDidFinishLaunching"
+        );
+        assert_eq!(did_finish.parameters.len(), 1);
+        assert_eq!(did_finish.parameters[0].label_text(), "_");
+        assert_eq!(did_finish.parameters[0].ty, "Foundation.Notification");
+        assert_eq!(did_finish.result.as_deref(), Some("()"));
+
+        let private =
+            function_of("_$s10FixtureKit5PanelC5setup33_88D7C8DAE8F55D5612DFE01EBE762127LLyyF");
+        assert_eq!(private.kind, SwiftNameKind::Function);
+        assert_eq!(private.path, "Panel.setup");
+        assert_eq!(private.display, "Panel.setup()");
+        assert_eq!(private.c_name, "Panel_setup");
+        assert!(!private.c_name.contains("88D7"));
+
+        let top = function_of("$s10FixtureKit8topLevelyS2iF");
+        assert_eq!(top.module, "FixtureKit");
+        assert_eq!(top.context, Vec::<String>::new());
+        assert_eq!(top.path, "topLevel");
+        assert_eq!(top.display, "topLevel(_:)");
+        assert_eq!(top.c_name, "topLevel");
+        assert_eq!(top.parameters[0].ty, "Swift.Int");
+        assert_eq!(top.result.as_deref(), Some("Swift.Int"));
+    }
+
+    #[test]
+    fn labeled_parameters_and_nested_types_are_readable() {
+        let compute = function_of("$s10FixtureKit5PanelC7compute1x1ySbSi_SitYaKF");
+        assert_eq!(compute.path, "Panel.compute");
+        assert_eq!(compute.display, "Panel.compute(x:y:)");
+        assert_eq!(compute.c_name, "Panel_compute");
+        assert_eq!(
+            compute
+                .parameters
+                .iter()
+                .map(|p| p.label_text())
+                .collect::<Vec<_>>(),
+            ["x", "y"]
+        );
+        assert_eq!(compute.result.as_deref(), Some("Swift.Bool"));
+        assert!(compute.signature.contains("async throws -> Swift.Bool"));
+
+        let nested = function_of("$s10FixtureKit5OuterC5InnerC4pingyyF");
+        assert_eq!(nested.module, "FixtureKit");
+        assert_eq!(nested.context, ["Outer", "Inner"]);
+        assert_eq!(nested.path, "Outer.Inner.ping");
+        assert_eq!(nested.display, "Outer.Inner.ping()");
+        assert_eq!(nested.c_name, "Outer_Inner_ping");
+
+        let generic = function_of("$s10FixtureKit11genericFuncyxxlF");
+        assert_eq!(generic.path, "genericFunc");
+        assert_eq!(generic.display, "genericFunc(_:)");
+        assert_eq!(generic.c_name, "genericFunc");
+
+        let make = function_of("$s10FixtureKit5PanelC4makeACyFZ");
+        assert!(make.is_static);
+        assert_eq!(make.display, "Panel.make()");
+        assert_eq!(make.c_name, "Panel_make");
+        assert_eq!(make.result.as_deref(), Some("FixtureKit.Panel"));
+
+        // A rethrown or argument-less deinitializer has no parameter list.
+        let deinit = function_of("$s10FixtureApp11AppDelegateCfD");
+        assert_eq!(deinit.kind, SwiftNameKind::Deinitializer);
+        assert_eq!(deinit.path, "AppDelegate.__deallocating_deinit");
+        assert_eq!(deinit.c_name, "AppDelegate___deallocating_deinit");
+    }
+
+    #[test]
+    fn initializers_and_accessors_are_readable() {
+        for (raw, kind, path, display, c_name) in [
+            (
+                "$s10FixtureApp11AppDelegateCACycfc",
+                SwiftNameKind::Initializer,
+                "AppDelegate.init",
+                "AppDelegate.init()",
+                "AppDelegate_init",
+            ),
+            (
+                "$s10FixtureApp11AppDelegateCACycfC",
+                SwiftNameKind::Initializer,
+                "AppDelegate.__allocating_init",
+                "AppDelegate.__allocating_init()",
+                "AppDelegate___allocating_init",
+            ),
+            (
+                "$s10FixtureApp13PanelSettingsC5titleSSvg",
+                SwiftNameKind::Accessor,
+                "PanelSettings.title.getter",
+                "FixtureApp.PanelSettings.title.getter",
+                "FixtureApp_PanelSettings_title_getter",
+            ),
+            (
+                "$s10FixtureApp13PanelSettingsC5titleSSvs",
+                SwiftNameKind::Accessor,
+                "PanelSettings.title.setter",
+                "FixtureApp.PanelSettings.title.setter",
+                "FixtureApp_PanelSettings_title_setter",
+            ),
+        ] {
+            let symbol = symbol_of(raw);
+            assert_eq!(symbol.kind, kind, "{raw}");
+            assert_eq!(symbol.path, path, "{raw}");
+            assert_eq!(symbol.display, display, "{raw}");
+            assert_eq!(symbol.c_name, c_name, "{raw}");
+        }
+        let private =
+            symbol_of("$s10FixtureKit5PanelC6hidden33_88D7C8DAE8F55D5612DFE01EBE762127LLSbvg");
+        assert_eq!(private.kind, SwiftNameKind::Accessor);
+        assert_eq!(private.path, "Panel.hidden.getter");
+        assert_eq!(private.c_name, "FixtureKit_Panel_hidden_getter");
+        assert_eq!(private.result.as_deref(), Some("Swift.Bool"));
+    }
+
+    #[test]
+    fn objc_thunks_and_closures_keep_readable_names() {
+        let thunk = function_of(
+            "$s10FixtureApp0B8DelegateC29applicationDidFinishLaunchingyy10Foundation12NotificationVFTo",
+        );
+        assert_eq!(thunk.kind, SwiftNameKind::Thunk);
+        assert_eq!(thunk.path, "AppDelegate.applicationDidFinishLaunching");
+        assert_eq!(
+            thunk.display,
+            "AppDelegate.applicationDidFinishLaunching(_:)"
+        );
+        assert_eq!(thunk.c_name, "AppDelegate_applicationDidFinishLaunching");
+
+        let dispatch = function_of("$s10FixtureApp0B8DelegateC9showPanelyyFTj");
+        assert_eq!(dispatch.kind, SwiftNameKind::Thunk);
+        assert_eq!(dispatch.path, "AppDelegate.showPanel");
+        assert_eq!(dispatch.c_name, "AppDelegate_showPanel");
+
+        let descriptor = function_of("$s10FixtureApp0B8DelegateC9showPanelyyFTq");
+        assert_eq!(descriptor.kind, SwiftNameKind::Thunk);
+        assert_eq!(descriptor.path, "AppDelegate.showPanel.methodDescriptor");
+        assert_eq!(descriptor.c_name, "AppDelegate_showPanel_methodDescriptor");
+
+        let closure = function_of("$s10FixtureKit5PanelC11withClosureyyFS2icfU_");
+        assert_eq!(closure.kind, SwiftNameKind::Closure);
+        assert_eq!(closure.path, "Panel.withClosure.closure1");
+        assert_eq!(closure.display, "Panel.withClosure.closure1(_:)");
+        assert_eq!(closure.c_name, "Panel_withClosure_closure1");
+        assert_eq!(closure.parameters[0].ty, "Swift.Int");
+        assert_eq!(closure.result.as_deref(), Some("Swift.Int"));
+
+        let forwarder = function_of("$s10FixtureApp0B8DelegateC9showPanelyyFyycfU_TA");
+        assert_eq!(forwarder.kind, SwiftNameKind::Thunk);
+        assert_eq!(forwarder.path, "AppDelegate.showPanel.closure1.forwarder");
+        assert_eq!(forwarder.c_name, "AppDelegate_showPanel_closure1_forwarder");
+
+        let private_closure = function_of(
+            "$s10FixtureKit5PanelC5setup33_88D7C8DAE8F55D5612DFE01EBE762127LLyyFyycfU_",
+        );
+        assert_eq!(private_closure.path, "Panel.setup.closure1");
+        assert_eq!(private_closure.c_name, "Panel_setup_closure1");
+        assert!(!private_closure.c_name.contains("88D7"));
+    }
+
+    #[test]
+    fn metadata_descriptors_and_field_offsets_are_readable() {
+        let accessor = symbol_of("_$s10FixtureApp11AppDelegateCMa");
+        assert_eq!(accessor.kind, SwiftNameKind::TypeMetadataAccessor);
+        assert_eq!(accessor.path, "AppDelegate.typeMetadata");
+        assert_eq!(accessor.display, "FixtureApp.AppDelegate.typeMetadata");
+        assert_eq!(accessor.c_name, "AppDelegate_typeMetadata");
+
+        let descriptor = symbol_of("$s10FixtureApp11AppDelegateCMn");
+        assert_eq!(descriptor.kind, SwiftNameKind::TypeDescriptor);
+        assert_eq!(descriptor.path, "AppDelegate.typeDescriptor");
+        assert_eq!(descriptor.c_name, "AppDelegate_typeDescriptor");
+
+        let full = symbol_of("$s10FixtureApp11AppDelegateCMf");
+        assert_eq!(full.path, "AppDelegate.fullTypeMetadata");
+        assert_eq!(full.c_name, "AppDelegate_fullTypeMetadata");
+
+        let field = symbol_of("$s10FixtureApp13PanelSettingsC5titleSSvpWvd");
+        assert_eq!(field.kind, SwiftNameKind::FieldOffset);
+        assert_eq!(field.path, "PanelSettings.title");
+        assert_eq!(field.c_name, "PanelSettings_title");
+        assert_eq!(field.result.as_deref(), Some("Swift.String"));
+
+        let private_field =
+            symbol_of("$s10FixtureKit5PanelC6hidden33_88D7C8DAE8F55D5612DFE01EBE762127LLSbvpWvd");
+        assert_eq!(private_field.kind, SwiftNameKind::FieldOffset);
+        assert_eq!(private_field.path, "Panel.hidden");
+        assert_eq!(private_field.c_name, "Panel_hidden");
+
+        let witness = symbol_of("$s10FixtureKit5PanelCAA5ThingA2aDP02doD0yyFTW");
+        assert_eq!(witness.kind, SwiftNameKind::Metadata);
+        assert_eq!(witness.path, "Thing.doThing.witness");
+        assert_eq!(witness.c_name, "Thing_doThing_witness");
+
+        let conformance = symbol_of("$s10FixtureKit5PanelCAA5ThingAAMc");
+        assert_eq!(conformance.kind, SwiftNameKind::Metadata);
+        assert_eq!(conformance.path, "Panel.protocolConformance");
+    }
+
+    #[test]
+    fn objc_methods_and_runtime_classes_are_readable() {
+        let method = symbol_of("-[NSApplication setDelegate:]");
+        assert_eq!(method.kind, SwiftNameKind::ObjCMethod);
+        assert_eq!(method.module, "");
+        assert_eq!(method.context, ["NSApplication"]);
+        assert_eq!(method.path, "NSApplication.setDelegate");
+        assert_eq!(method.display, "NSApplication.setDelegate(_:)");
+        assert_eq!(method.c_name, "NSApplication_setDelegate");
+
+        let multi = symbol_of("-[NSApplication application:openFile:]");
+        assert_eq!(multi.path, "NSApplication.application");
+        assert_eq!(multi.display, "NSApplication.application(_:openFile:)");
+        assert_eq!(multi.c_name, "NSApplication_application");
+
+        let swift_class_method = symbol_of("-[_TtC10FixtureKit5Panel show:]");
+        assert_eq!(swift_class_method.module, "FixtureKit");
+        assert_eq!(swift_class_method.context, ["Panel"]);
+        assert_eq!(swift_class_method.c_name, "Panel_show");
+
+        let plain = symbol_of("-[FixtureKit.Panel show:]");
+        assert_eq!(plain.c_name, "Panel_show");
+
+        let class_meta = runtime_class("_TtC10FixtureKit5Panel").unwrap();
+        assert_eq!(class_meta.type_path, "FixtureKit.Panel");
+        assert_eq!(class_meta.short_name, "Panel");
+
+        let nested = runtime_class("_TtCC10FixtureKit5Outer5Inner").unwrap();
+        assert_eq!(nested.type_path, "FixtureKit.Outer.Inner");
+        assert_eq!(nested.short_name, "Inner");
+
+        let nested_struct = runtime_class("_TtCV10FixtureKit4Host6Nested").unwrap();
+        assert_eq!(nested_struct.type_path, "FixtureKit.Host.Nested");
+
+        let swift_object = runtime_class("_TtCs12_SwiftObject").unwrap();
+        assert_eq!(swift_object.type_path, "Swift._SwiftObject");
+
+        let word_sub = runtime_class("_TtC10FixtureApp0A8Delegate").unwrap();
+        assert_eq!(word_sub.type_path, "FixtureApp.FixtureDelegate");
+
+        let class_symbol = symbol_of("_TtC10FixtureKit5Panel");
+        assert_eq!(class_symbol.kind, SwiftNameKind::Class);
+        assert_eq!(class_symbol.c_name, "Panel");
+        assert_eq!(class_symbol.display, "FixtureKit.Panel");
+
+        for bad in [
+            "",
+            "_TtC",
+            "_TtC10FixtureKit",
+            "_TtC10FixtureKit5PanelExtra",
+            "_TtC999999999999999999999x",
+            "_TtC10FixtureKit0",
+            "_TtC10FixtureKit0AA",
+            "not a class",
+        ] {
+            assert!(runtime_class(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn partially_demangled_thunks_and_metadata_fall_back_readably() {
+        let specialized = function_of("$s10FixtureApp5PanelC6actionyyFTf4d_n");
+        assert_eq!(specialized.kind, SwiftNameKind::Thunk);
+        assert_eq!(specialized.path, "Panel.action.specialized");
+        assert_eq!(specialized.c_name, "Panel_action_specialized");
+
+        let outlined = function_of("$s10FixtureApp5PanelC6actionyyFTv_");
+        assert_eq!(outlined.kind, SwiftNameKind::Thunk);
+        assert_eq!(outlined.path, "Panel.action.outlined");
+
+        let once = symbol_of("$s10FixtureApp5PanelC6shared_WZ");
+        assert_eq!(once.kind, SwiftNameKind::Metadata);
+        assert_eq!(once.path, "Panel.shared.onceInitializer");
+
+        // A partial symbol with no complete base yields no readable name.
+        assert!(symbol("$s10FixtureApp5PanelC6actionyyFTfxyz").is_none());
+    }
+
+    #[test]
+    fn callable_display_names_leave_globals_and_metadata_to_their_owners() {
+        assert_eq!(
+            function_display_name("_$s10FixtureApp11AppDelegateC9showPanelyyF").as_deref(),
+            Some("AppDelegate_showPanel")
+        );
+        assert_eq!(
+            function_display_name("_$s10FixtureApp11AppDelegateC9showPanelyyFTo").as_deref(),
+            Some("AppDelegate_showPanel")
+        );
+        assert_eq!(
+            function_display_name(
+                "_$s10FixtureApp11AppDelegateC29applicationDidFinishLaunchingyy10Foundation12NotificationVF"
+            )
+            .as_deref(),
+            Some("AppDelegate_applicationDidFinishLaunching")
+        );
+        assert_eq!(
+            function_display_name(
+                "_$s10FixtureApp11AppDelegateC10setupPanel33_8F894069762BC6FBD1D30195D5A57553LLyyF"
+            )
+            .as_deref(),
+            Some("AppDelegate_setupPanel")
+        );
+        assert_eq!(
+            function_display_name(
+                "_$s10FixtureApp11AppDelegateC10setupPanel33_8F894069762BC6FBD1D30195D5A57553LLyyFyycfU_"
+            )
+            .as_deref(),
+            Some("AppDelegate_setupPanel_closure1")
+        );
+        assert_eq!(
+            function_display_name("_$s10FixtureApp11AppDelegateCACycfc").as_deref(),
+            Some("AppDelegate_init")
+        );
+        assert_eq!(
+            function_display_name("_$s10FixtureApp11AppDelegateCfD").as_deref(),
+            Some("AppDelegate___deallocating_deinit")
+        );
+        // Globals, metadata, field offsets and Objective-C method names
+        // are not callable display names.
+        for raw in [
+            "_$s10FixtureApp3appSo13NSApplicationCvp",
+            "_$s10FixtureApp11AppDelegateCMa",
+            "_$s10FixtureApp11AppDelegateCMn",
+            "_$s10FixtureApp11AppDelegateC5panel33_8F894069762BC6FBD1D30195D5A57553LLAA0A5PanelCvpWvd",
+            "-[NSApplication setDelegate:]",
+            "_TtC10FixtureApp11AppDelegate",
+            "_objc_msgSend",
+            "",
+        ] {
+            assert!(function_display_name(raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn arbitrary_and_truncated_inputs_never_panic() {
+        let alphabet: Vec<char> = "abcXYZ0123_.<>(),:;[]{} \t\n\0/$sS+-~'\"\\\u{e9}\u{1f389}"
+            .chars()
+            .collect();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        for round in 0..2_000 {
+            let len = (next() >> 33) as usize % 160;
+            let mut input = String::with_capacity(len);
+            for _ in 0..len {
+                input.push(alphabet[(next() >> 33) as usize % alphabet.len()]);
+            }
+            let _ = global(&input);
+            let _ = metadata_accessor(&input);
+            let _ = metadata_accessor_display(&input);
+            if round % 3 == 0 {
+                let _ = global(&format!("_$s{input}"));
+                let _ = metadata_accessor(&format!("_$s{input}"));
+                let _ = metadata_accessor_display(&format!("type_metadata_accessor_for_{input}"));
+            }
+        }
+    }
+
+    #[test]
+    fn c_identifier_matches_decompiler_rules_and_never_has_triple_underscore() {
+        assert_eq!(c_identifier("FixtureApp.app"), "FixtureApp_app");
+        assert_eq!(c_identifier("main.Foo.bar"), "main_Foo_bar");
+        assert_eq!(c_identifier("a*/b\n\"c"), "a_b_c");
+        assert_eq!(c_identifier("9lives"), "_9lives");
+        assert_eq!(c_identifier(""), "_");
+        assert_eq!(c_identifier("__libc_start_main"), "__libc_start_main");
+        assert_eq!(c_identifier("x_"), "x_");
+        // Printed metadata accessor names are c_identifier of the demangled
+        // text; the display parser recovers the same metadata as the raw
+        // symbol parser for the unambiguous shapes.
+        assert_eq!(
+            c_identifier("type metadata accessor for FixtureApp.AppDelegate"),
+            "type_metadata_accessor_for_FixtureApp_AppDelegate"
+        );
+        assert_eq!(
+            c_identifier("type metadata accessor for FixtureApp.Outer.Inner"),
+            "type_metadata_accessor_for_FixtureApp_Outer_Inner"
+        );
+        assert_eq!(
+            c_identifier("type metadata accessor for __C.NSObject"),
+            "type_metadata_accessor_for___C_NSObject"
+        );
+        for (raw, printed) in [
+            (
+                "_$s10FixtureApp11AppDelegateCMa",
+                "type_metadata_accessor_for_FixtureApp_AppDelegate",
+            ),
+            (
+                "$s4main5OuterV5InnerVMa",
+                "type_metadata_accessor_for_main_Outer_Inner",
+            ),
+        ] {
+            let meta = metadata_of(raw);
+            assert_eq!(
+                c_identifier(&format!("type metadata accessor for {}", meta.type_path)),
+                printed
+            );
+            assert_eq!(metadata_accessor_display(printed), Some(meta));
+        }
+        assert!(c_identifier(&"y".repeat(4_000)).len() <= MAX_NAME_BYTES);
+        // The type never participates in the identifier spelling.
+        let global = global_of("_$s10FixtureApp3appSo13NSApplicationCvp");
+        assert!(!global.c_name.contains("___"));
+        assert!(global.c_name.len() <= MAX_NAME_BYTES);
+    }
+}
