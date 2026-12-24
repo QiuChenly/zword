@@ -513,6 +513,13 @@ fn is_entity(node: &Node) -> bool {
     node.kind == K::Type || is_context(node) && node.kind != K::Module
 }
 
+/// A metadata or witness node built by `Mc`, `WP`, `Wa`, `WG`, `WI` or `Wp`:
+/// a wrapper whose single child is a conformance. A specialized conformance
+/// leaves one of these beside its concrete type on the stack.
+fn is_conformance_wrapper(node: &Node) -> bool {
+    node.kind == K::Wrapper && node.children.len() == 1 && node.children[0].kind == K::Conformance
+}
+
 struct Machine<'a> {
     text: &'a [u8],
     pos: usize,
@@ -659,23 +666,34 @@ impl<'a> Machine<'a> {
         while let Some(attribute) = self.pop_kind(K::Attribute) {
             attributes.push(attribute);
         }
-        if self.stack.len() != 1 {
-            return Err(format!(
-                "{} top-level nodes after decoding",
-                self.stack.len()
-            ));
-        }
-        let entity = self.pop().ok_or("nothing decoded")?;
-        let entity = match entity.kind {
-            K::Type => entity.children[0].clone(),
-            _ => entity,
-        };
         let mut out = String::new();
         for attribute in attributes.iter().rev() {
             out.push_str(attribute.text.as_deref().unwrap_or(""));
         }
         let mut printer = Printer::default();
-        printer.node(&entity, 0)?;
+        if self.stack.len() == 1 {
+            let entity = self.pop().ok_or("nothing decoded")?;
+            let entity = match entity.kind {
+                K::Type => entity.children[0].clone(),
+                _ => entity,
+            };
+            printer.node(&entity, 0)?;
+        } else if self.stack.len() == 2
+            && self.stack[0].kind == K::Type
+            && is_conformance_wrapper(&self.stack[1])
+        {
+            // A specialized conformance (`type conformance M?`): the concrete
+            // type is below the generic conformance's metadata node. The
+            // reference demangler prints both adjacently (`[Swift.String]
+            // protocol conformance descriptor for ...`); the type goes first.
+            printer.node(&self.stack[0], 0)?;
+            printer.node(&self.stack[1], 0)?;
+        } else {
+            return Err(format!(
+                "{} top-level nodes after decoding",
+                self.stack.len()
+            ));
+        }
         out.push_str(&printer.out);
         if self.pos < self.text.len() {
             let suffix = std::str::from_utf8(&self.text[self.pos..]).map_err(|_| "bad suffix")?;
@@ -2582,7 +2600,8 @@ mod bound_tests {
     fn generic_conformance_takes_one_signature() {
         for bad in ["$sSayxGSesSeRzlGSeSrzlWP", "$sSayxGSesSeRzlGSeSrzlWl"] {
             assert!(
-                matches!(&demangle(bad), Demangled::Partial { .. }) && demangle(bad).text().is_none(),
+                matches!(&demangle(bad), Demangled::Partial { .. })
+                    && demangle(bad).text().is_none(),
                 "{bad}: {:?}",
                 demangle(bad)
             );
@@ -2605,5 +2624,99 @@ mod bound_tests {
             );
         }
         assert_eq!(demangle("$sSayxGSesSeRz").state(), "swift_partial");
+        // Two unrelated top-level nodes are still refused: only a concrete
+        // type beside a conformance metadata wrapper is a specialized
+        // conformance.
+        assert_eq!(demangle("$sSayxGSe").state(), "swift_partial");
+    }
+
+    /// Dispatch extension methods: an ObjC class in `__C` extended from
+    /// `Dispatch`, with labels, an optional parameter and an Objective-C
+    /// block. `Optional` prints as `Swift.Optional<...>` and lacks the
+    /// reference demangler's `?` sugar, as elsewhere in this printer.
+    #[test]
+    fn dispatch_extension_methods_decode() {
+        assert_eq!(
+            demangle(
+                "_$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executeySo0a1_b1_F0CSg_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF"
+            )
+            .text(),
+            Some(
+                "(extension in Dispatch):__C.OS_dispatch_queue.async(group: Swift.Optional<__C.OS_dispatch_group>, qos: Dispatch.DispatchQoS, flags: Dispatch.DispatchWorkItemFlags, execute: @convention(block) () -> ()) -> ()"
+            )
+        );
+        assert_eq!(
+            demangle("_$sSo17OS_dispatch_queueC8DispatchE6global3qosAbC0D3QoSV0G6SClassO_tFZ")
+                .text(),
+            Some(
+                "static (extension in Dispatch):__C.OS_dispatch_queue.global(qos: Dispatch.DispatchQoS.QoSClass) -> __C.OS_dispatch_queue"
+            )
+        );
+    }
+
+    /// Generic conformance metadata with `Tm` and conformance descriptors
+    /// (`Mc`), including specialized conformances whose concrete type stands
+    /// below the generic conformance (printed adjacently, as the reference
+    /// demangler does).
+    #[test]
+    fn generic_conformance_metadata_and_specialized_descriptors() {
+        assert_eq!(
+            demangle("$sSayxGSesSeRzlWaTm").text(),
+            Some(
+                "merged protocol witness table accessor for <A where A: Swift.Decodable> Swift.Array<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sS2hyxGSesSeRzrlWPTm").text(),
+            Some(
+                "merged Swift.Setprotocol witness table for < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sS2hyxGSesSeRzrlWaTm").text(),
+            Some(
+                "merged Swift.Setprotocol witness table accessor for < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sSayxGSesSeRzlMc").text(),
+            Some(
+                "protocol conformance descriptor for <A where A: Swift.Decodable> Swift.Array<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sSayxGSesSeRzlMcTm").text(),
+            Some(
+                "merged protocol conformance descriptor for <A where A: Swift.Decodable> Swift.Array<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sS2hyxGSesSeRzrlMcTm").text(),
+            Some(
+                "merged Swift.Setprotocol conformance descriptor for < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sShySSGShyxGSesSeRzrlMc").text(),
+            Some(
+                "Swift.Set<Swift.String>protocol conformance descriptor for < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sShySSGShyxGSesSeRzrlMcTm").text(),
+            Some(
+                "merged Swift.Set<Swift.String>protocol conformance descriptor for < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sSaySSGSayxGSEsSERzlMc").text(),
+            Some(
+                "Swift.Array<Swift.String>protocol conformance descriptor for <A where A: Swift.Encodable> Swift.Array<A> : Swift.Encodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sShySSGShyxGSesSeRzrlMcZZZ").state(),
+            "swift_partial"
+        );
     }
 }
