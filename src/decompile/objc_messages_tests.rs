@@ -1389,3 +1389,88 @@ fn return_type_facts_apply_only_under_the_objc_source_layer() {
         }
     );
 }
+
+#[test]
+fn arm64_stub_send_with_no_explicit_arguments_keeps_the_receiver_fact() {
+    // A direct call of an `objc_msgSend$selector` stub with the receiver
+    // left in x0 (the entry value, nothing written by the function): the
+    // stub name carries the selector, so no argument register is set and
+    // the recovered call has an empty argument list; the call site still
+    // records x0 with its value.
+    // Inside `-[Foo run]`, x0 is self: the receiver is known.
+    let image = Image::with_method("-[Foo run]");
+    let ir = line(vec![
+        call(STUB, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let output = emit(ir, "aarch64", &image, annotating());
+    let found = sends(&output, &image);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].entry, Entry::Stub(STUB));
+    assert_eq!(found[0].selector, "doThing:with:");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::SelfOf {
+            class: "Foo".to_owned(),
+            class_method: false
+        }
+    );
+    let ssa = match &output.ssa {
+        super::pipeline::SsaDocument::Pruned(ssa) => ssa,
+        _ => panic!("no SSA"),
+    };
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let facts = objc_messages::send_facts(&ssa.function, &emitted.calls, &image);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(facts[0].class.as_deref(), Some("Foo"));
+    assert!(!facts[0].class_method);
+    assert_eq!(facts[0].selector, "doThing:with:");
+    // The stub hides its argument list (nothing was set) and the printed
+    // call has no receiver argument: the receiver value is not in the
+    // printed text, only in the call site.
+    let printed = text(&output);
+    assert!(printed.contains("objc_msgSend_doThing_with()"), "{printed}");
+
+    // Outside a method the entry value of x0 proves no class: the send
+    // fact is still present with the stub's selector and no class.
+    let plain = Image::default();
+    let output = emit(
+        line(vec![
+            call(STUB, CallConvention::Aapcs64),
+            Effect::Return { stack_pop_bytes: 0 },
+        ]),
+        "aarch64",
+        &plain,
+        annotating(),
+    );
+    let found = sends(&output, &plain);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].receiver, Receiver::Unknown);
+    assert_eq!(found[0].selector, "doThing:with:");
+
+    // With x0 written from a class reference, the receiver is the
+    // recovered argument and the call knows its class.
+    let loaded = Image::default();
+    let output = emit(
+        line(vec![
+            write("x0", load(absolute(CLASS_BAR))),
+            call(STUB, CallConvention::Aapcs64),
+            Effect::Return { stack_pop_bytes: 0 },
+        ]),
+        "aarch64",
+        &loaded,
+        annotating(),
+    );
+    let found = sends(&output, &loaded);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].receiver,
+        Receiver::ClassObject {
+            class: "Bar".to_owned(),
+            slot: CLASS_BAR
+        }
+    );
+    let printed = text(&output);
+    assert!(printed.contains("objc_msgSend_doThing_with("), "{printed}");
+    assert!(!printed.contains("objc_msgSend_doThing_with()"), "{printed}");
+}

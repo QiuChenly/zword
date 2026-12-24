@@ -158,6 +158,7 @@ fn facts<'a>(entry: &'a Entry) -> Facts<'a> {
         param_names: BTreeMap::new(),
         module_name: String::new(),
         suppress_globals: BTreeSet::new(),
+        raw_callees: BTreeMap::new(),
     }
 }
 
@@ -182,6 +183,7 @@ fn facts_with<'a>(entry: &'a Entry, callees: &'a dyn CalleeSource) -> Facts<'a> 
         param_names: BTreeMap::new(),
         module_name: String::new(),
         suppress_globals: BTreeSet::new(),
+        raw_callees: BTreeMap::new(),
     }
 }
 
@@ -245,7 +247,12 @@ fn swift_header_locals_field_runtime_and_provenance() {
         rendered.contains("if v5 == 0 { fatalError() }"),
         "{rendered}"
     );
-    assert!(rendered.contains("return 0"), "{rendered}");
+    // A Void function returns no value: `return 0` prints `return`.
+    assert!(
+        rendered.lines().any(|line| line.trim() == "return"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("return 0"), "{rendered}");
     assert!(!rendered.contains("inferred arguments"), "{rendered}");
     for forbidden in [
         "direct_field_offset_for_",
@@ -784,6 +791,7 @@ fn facts_unknown<'a>(entry: &'a Entry) -> Facts<'a> {
         param_names: BTreeMap::new(),
         module_name: String::new(),
         suppress_globals: BTreeSet::new(),
+        raw_callees: BTreeMap::new(),
     }
 }
 
@@ -1113,3 +1121,189 @@ fn zero_argument_sends_through_stack_slot_receivers() {
     );
 }
 
+/// A callee source answering the function's own Swift entry name, raw
+/// Swift symbols for call addresses and stored-property field offsets.
+struct RawCallees {
+    entry: u64,
+    name: &'static str,
+    raws: &'static [(u64, &'static str)],
+    fields: &'static [(u64, &'static str)],
+}
+
+impl CalleeSource for RawCallees {
+    fn defined_name(&self, address: u64) -> Option<String> {
+        (address == self.entry).then(|| self.name.to_owned())
+    }
+
+    fn name(&self, address: u64) -> Option<String> {
+        self.defined_name(address)
+    }
+
+    fn swift_raw_name(&self, which: TableName) -> Option<String> {
+        match which {
+            TableName::Function(address) => self
+                .raws
+                .iter()
+                .find(|(at, _)| *at == address)
+                .map(|(_, raw)| (*raw).to_owned()),
+            _ => None,
+        }
+    }
+
+    fn data_swift_field(&self, address: u64) -> Option<swift_names::SwiftFieldOffset> {
+        let (_, raw) = self.fields.iter().find(|(at, _)| *at == address)?;
+        swift_names::field_offset(raw)
+    }
+}
+
+/// A source line whose `Function` token carries the call target's address.
+fn callee_line(text: &str, callee: &str, address: u64, origin: OriginId) -> SourceLine {
+    let mut line = source_line(text, &[(callee, TokenKind::Function, origin)]);
+    line.tokens[0].entity = Some(EntityRef::Address { address });
+    line
+}
+
+#[test]
+fn raw_callee_mangling_names_dispatch_extension_calls() {
+    const GLOBAL_RAW: &str =
+        "_$sSo17OS_dispatch_queueC8DispatchE6global3qosAbC0D3QoSV0G6SClassO_tFZ";
+    const ASYNC_AFTER_RAW: &str = "_$sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline3qos5flags7executeyAC0D4TimeV_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF";
+    let global = "static_extension_in_Dispatch___C_OS_dispatch_queue_global_qos_Dispatch_DispatchQoS_QoSClass___C_OS_dispatch_queue";
+    let async_after =
+        "_extension_in_Dispatch___C_OS_dispatch_queue_asyncAfter_deadline_qos_flags_execute";
+    let callees = RawCallees {
+        entry: ENTRY,
+        name: "AppDelegate_demoMethod",
+        raws: &[(0x2000, GLOBAL_RAW), (0x2010, ASYNC_AFTER_RAW)],
+        fields: &[],
+    };
+    let global_line = callee_line(
+        &format!("    uint64_t v1 = {global}(v7);"),
+        global,
+        0x2000,
+        2,
+    );
+    let async_line = callee_line(
+        &format!("    uint64_t v2 = {async_after}(0, v4, v14, v16);"),
+        async_after,
+        0x2010,
+        3,
+    );
+    let entry = fixture_entry();
+    let mut facts = facts_with(&entry, &callees);
+    facts.raw_callees = callee_raw_names(&[global_line.clone(), async_line.clone()], &callees);
+    assert_eq!(facts.raw_callees.get(global).map(String::as_str), Some(GLOBAL_RAW));
+    assert_eq!(
+        rewrite_expression(&format!("{global}(v7)"), &facts),
+        "OS_dispatch_queue.global(qos: v7)"
+    );
+    assert_eq!(
+        rewrite_expression(&format!("{async_after}(0, v4, v14, v16)"), &facts),
+        "OS_dispatch_queue.asyncAfter(deadline: 0, qos: v4, flags: v14, execute: v16)"
+    );
+    // A label count that does not pair with the arguments keeps them
+    // unlabeled; a name with no raw mangling stays as printed.
+    assert_eq!(
+        rewrite_expression(&format!("{async_after}(v1)"), &facts),
+        "OS_dispatch_queue.asyncAfter(v1)"
+    );
+    assert_eq!(
+        rewrite_expression("_extension_in_Fixture___C_OS_dispatch_queue_unparsed(v1)", &facts),
+        "_extension_in_Fixture___C_OS_dispatch_queue_unparsed(v1)"
+    );
+    // The renderer builds the same map from the emitted lines' tokens.
+    let mut function = hir(ENTRY, 3);
+    let calls = CallTable::default();
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod(struct s_1000_2 *rdi) {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, 1)],
+        ),
+        global_line,
+        async_line,
+        source_line("}", &[]),
+    ];
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &callees, &mut out));
+    let rendered = out.text();
+    assert!(
+        rendered.contains("let v1 = OS_dispatch_queue.global(qos: v7)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "let v2 = OS_dispatch_queue.asyncAfter(deadline: 0, qos: v4, flags: v14, execute: v16)"
+        ),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("_extension_in_"), "{rendered}");
+}
+
+#[test]
+fn stored_property_offset_globals_resolve_to_self_or_offset_field() {
+    let callees = RawCallees {
+        entry: ENTRY,
+        name: "AppDelegate_demoMethod",
+        raws: &[],
+        fields: &[
+            (0x10002000, "$s10FixtureApp11AppDelegateC6layout10FixtureApp12LaunchLayoutVvpWvd"),
+            (0x10002008, "_$s4Zeta6WidgetC5panelAA13PanelSettingsCvpWvd"),
+            (0x10002010, "_$s4Zeta3BoxC5valuexSgvpWvd"),
+        ],
+    };
+    let entry = fixture_entry();
+    let facts = facts_with(&entry, &callees);
+    // A stored-property offset of the function's own class is `self.field`.
+    assert_eq!(rewrite_expression("g_10002000", &facts), "self.layout");
+    assert_eq!(rewrite_expression("g_10002000 + r13", &facts), "self.layout");
+    // Another class's offset is `offset_<field>`, never `self.`.
+    assert_eq!(rewrite_expression("g_10002008", &facts), "offset_panel");
+    // A generic instantiation's offset is not the class's own field.
+    assert_eq!(rewrite_expression("g_10002010", &facts), "offset_value");
+    // The address is replaced inside expressions as well.
+    assert_eq!(
+        rewrite_expression("(v106 + g_10002000).pointee", &facts),
+        "(v106 + self.layout).pointee"
+    );
+    // An address the callee source does not name stays as printed.
+    assert_eq!(rewrite_expression("g_10002018", &facts), "g_10002018");
+}
+
+#[test]
+fn void_functions_drop_simple_return_values() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let rewrite = |text: &str| -> String {
+        let line = source_line(text, &[]);
+        let trimmed = text.trim();
+        match rewrite_line_text(&line, trimmed, "", &facts) {
+            LineOutcome::Drop => "<dropped>".to_owned(),
+            LineOutcome::Keep(text) => text,
+        }
+    };
+    assert_eq!(rewrite("return v3;"), "return");
+    assert_eq!(rewrite("return 0;"), "return");
+    assert_eq!(rewrite("return 1;"), "return");
+    assert_eq!(rewrite("return 0x10;"), "return");
+    assert_eq!(rewrite("return nil;"), "return");
+    // A single-statement `if` keeps the bare return inside the braces.
+    assert_eq!(rewrite("if (v3 == 0) return v3;"), "if v3 == 0 { return }");
+    // A call, compound expression or member access is not a plain value.
+    assert_eq!(rewrite("return foo();"), "return foo()");
+    assert_eq!(rewrite("return v3 + 1;"), "return v3 + 1");
+    assert_eq!(rewrite("return v3.field;"), "return v3.field");
+    // A non-Void function keeps its returned value.
+    let mut valued = fixture_entry();
+    valued.symbol.result = Some("Swift.Int".to_owned());
+    let valued_facts = self::facts(&valued);
+    let line = source_line("return v3;", &[]);
+    match rewrite_line_text(&line, "return v3;", "", &valued_facts) {
+        LineOutcome::Keep(text) => assert_eq!(text, "return v3"),
+        LineOutcome::Drop => panic!("non-Void return dropped"),
+    }
+    let line = source_line("if (v3 == 0) return v3;", &[]);
+    match rewrite_line_text(&line, "if (v3 == 0) return v3;", "", &valued_facts) {
+        LineOutcome::Keep(text) => assert_eq!(text, "if v3 == 0 { return v3 }"),
+        LineOutcome::Drop => panic!("non-Void return dropped"),
+    }
+}

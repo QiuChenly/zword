@@ -131,6 +131,7 @@ fn rewrite(
         .entry(self_register.to_owned())
         .or_insert_with(|| "self".to_owned());
     let suppress_globals = selector_reference_globals(&working, callees);
+    let raw_callees = callee_raw_names(lines, callees);
     let facts = Facts {
         entry: &entry,
         printed_name: &printed_name,
@@ -151,6 +152,7 @@ fn rewrite(
         param_names,
         module_name: entry.symbol.module.clone(),
         suppress_globals,
+        raw_callees,
     };
     let mut origins = std::mem::take(&mut function.origins);
     let result = rewrite_all(&working, header_index, &facts, &mut origins, function.insns.len() as u32);
@@ -611,6 +613,12 @@ struct Facts<'a> {
     /// reference argument, removed with its call so no raw `#selector`
     /// spelling is invented for an unbound `SEL` word.
     suppress_globals: BTreeSet<String>,
+    /// Printed callee token text → raw symbol (`_$s...`) of the call
+    /// target, from the line tokens' `EntityRef::Address` and the callee
+    /// source's raw symbol table. Lets a printed name the columns do not
+    /// spell (a Clang-class extension, a thunk spelling) be read from its
+    /// mangling (`callee_raw_names`, `raw_callee_path`, `raw_callee_call`).
+    raw_callees: BTreeMap<String, String>,
     /// The Swift header's parameter declarations (labels and types where
     /// the symbol states them; ABI register names are not shown).
     param_decls: Vec<String>,
@@ -844,6 +852,43 @@ fn selector_reference_globals(
                 continue;
             }
             index += 1;
+        }
+    }
+    out
+}
+
+/// Printed callee name → raw symbol (`_$s...`) of the call target, for
+/// every `Function` token that names an address on the printed lines. The
+/// callee source's raw symbol table (`swift_raw_name`) answers by address;
+/// only Swift manglings (`is_swift_symbol`) are kept. The first spelling of
+/// a printed name wins.
+fn callee_raw_names(
+    lines: &[SourceLine],
+    callees: &dyn CalleeSource,
+) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for line in lines {
+        for token in &line.tokens {
+            if token.kind != TokenKind::Function {
+                continue;
+            }
+            let Some(EntityRef::Address { address }) = token.entity else {
+                continue;
+            };
+            let start = token.start as usize;
+            let end = start.saturating_add(usize::from(token.len));
+            let Some(name) = line.text.get(start..end) else {
+                continue;
+            };
+            if name.is_empty() || name.len() > 400 || out.contains_key(name) {
+                continue;
+            }
+            let Some(raw) = callees.swift_raw_name(TableName::Function(address)) else {
+                continue;
+            };
+            if swift_names::is_swift_symbol(&raw) {
+                out.insert(name.to_owned(), raw);
+            }
         }
     }
     out
@@ -1704,6 +1749,39 @@ fn swift_result(symbol: &SwiftSymbol) -> Option<String> {
     swift_expr::swift_type_from_metadata(result).filter(|ty| ty != "Void" && ty != "()")
 }
 
+/// Whether a Void function's `return <value>` line prints a bare
+/// `return`: `returned` is the text after `return `, and only a plain
+/// identifier, constant or literal (`v3`, `0`, `1`, `nil`) is dropped.
+/// A non-Void function keeps its returned value, and a call or compound
+/// expression (`return foo()`, `return a + b`) stays as written.
+fn void_return_is_bare(returned: &str, facts: &Facts<'_>) -> bool {
+    if swift_result(&facts.entry.symbol).is_some() {
+        return false;
+    }
+    is_simple_return_value(returned.trim())
+}
+
+/// Whether `text` is a plain identifier, integer constant or literal
+/// keyword (`v3`, `arg0`, `0`, `0x10`, `nil`, `true`, `false`): no call,
+/// parentheses, operators or member access.
+fn is_simple_return_value(text: &str) -> bool {
+    if text.is_empty() || text.len() > 64 {
+        return false;
+    }
+    if matches!(text, "nil" | "true" | "false") {
+        return true;
+    }
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.len() <= 20;
+    }
+    let mut chars = text.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 // ---------------------------------------------------------------------------
 // Rewriting one line
 // ---------------------------------------------------------------------------
@@ -1743,6 +1821,10 @@ fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Fac
         if is_implicit_statement(returned) {
             // `return swift_release(v)`: the release is implicit in Swift;
             // the function returns nothing there.
+            return LineOutcome::Keep(format!("{indent}return"));
+        }
+        if void_return_is_bare(returned, facts) {
+            // A Void function returns no value: `return v3` is `return`.
             return LineOutcome::Keep(format!("{indent}return"));
         }
     }
@@ -1861,6 +1943,10 @@ fn rewrite_control(core: &str, indent: &str, facts: &Facts<'_>) -> Option<LineOu
             return Some(LineOutcome::Drop);
         }
         let rewritten = rewrite_expression(stmt, facts);
+        let rewritten = match rewritten.strip_prefix("return ") {
+            Some(returned) if void_return_is_bare(returned, facts) => "return".to_owned(),
+            _ => rewritten,
+        };
         return Some(LineOutcome::Keep(format!(
             "{indent}{prefix} {cond} {{ {rewritten} }}"
         )));
@@ -2976,9 +3062,13 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
     let descriptive = descriptive_call(name, &rewritten, facts);
     if plain_spell(name, true, facts, 0).is_some() || readable_call(name, facts).is_some() {
         // A descriptive call whose printed columns state labels is the
-        // richer spelling; otherwise the runtime table may name it.
+        // richer spelling; otherwise the runtime table (or the callee's
+        // raw mangling) may name it.
         if descriptive.is_none() {
             if let Some(rendered) = runtime_call(name, &rewritten) {
+                return Some(rendered);
+            }
+            if let Some(rendered) = raw_callee_call(name, &rewritten, facts) {
                 return Some(rendered);
             }
             if !descriptive_candidate(name) {
@@ -2989,7 +3079,7 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
     if let Some((path, labels)) = descriptive {
         return Some(render_labeled_call(&path, &labels, &rewritten));
     }
-    runtime_call(name, &rewritten)
+    runtime_call(name, &rewritten).or_else(|| raw_callee_call(name, &rewritten, facts))
 }
 
 /// The runtime table's Swift call name for a callee the local tables do
@@ -3008,18 +3098,38 @@ fn runtime_call(name: &str, args: &[String]) -> Option<String> {
     if call.path.is_empty() || call.path == name && call.labels.is_empty() {
         return None;
     }
+    render_runtime_call(&call, args)
+}
+
+/// The Swift path of a runtime-table call: a `.self` path shortened to the
+/// short type, and inside the module's own source a leading module column
+/// dropped (`Dispatch.DispatchWorkItemFlags` → `DispatchWorkItemFlags`).
+fn runtime_call_path(call: &super::swift_runtime::SwiftCallName) -> String {
     let mut path = call.path.clone();
     if let Some(base) = path.strip_suffix(".self") {
         path = format!("{}.self", short_type_path(base));
     }
-    // Inside the module's own source, a type path needs no leading module
-    // (`Dispatch.DispatchWorkItemFlags` → `DispatchWorkItemFlags`).
     if !call.module.is_empty()
         && let Some(rest) = path.strip_prefix(&format!("{}.", call.module))
         && !rest.is_empty()
     {
         path = rest.to_owned();
     }
+    path
+}
+
+/// Render a runtime-table call against its printed arguments: the path
+/// with the argument labels the table states when they pair with the
+/// arguments, a metadata request `0` dropped on a `.self`, a property
+/// accessor bare, and any remaining argument list unlabeled (`path(a, b)`).
+fn render_runtime_call(
+    call: &super::swift_runtime::SwiftCallName,
+    args: &[String],
+) -> Option<String> {
+    if call.path.is_empty() {
+        return None;
+    }
+    let path = runtime_call_path(call);
     if args.len() == 1
         && args[0].trim() == "0"
         && matches!(
@@ -3049,6 +3159,41 @@ fn runtime_call(name: &str, args: &[String]) -> Option<String> {
         return Some(format!("{path}()"));
     }
     Some(format!("{path}({})", args.join(", ")))
+}
+
+/// The Swift path of a printed callee the local tables did not spell, read
+/// from the callee's raw mangling in `facts.raw_callees`
+/// (`_extension_in_Dispatch___C_OS_dispatch_queue_...` → `OS_dispatch_queue.async`):
+/// the runtime table's path with its leading module column dropped.
+/// `None` when the printed name has no raw Swift mangling or the runtime
+/// table does not name it.
+fn raw_callee_path(name: &str, facts: &Facts<'_>) -> Option<String> {
+    let raw = facts.raw_callees.get(name)?;
+    if !swift_names::is_swift_symbol(raw) {
+        return None;
+    }
+    let call = super::swift_runtime::swift_call_name(raw)?;
+    if call.path.is_empty() || call.path == name {
+        return None;
+    }
+    Some(runtime_call_path(&call))
+}
+
+/// The Swift call of a printed callee the local tables did not spell, read
+/// from its raw mangling: the runtime table's path and argument labels
+/// rendered against the printed arguments ([`render_runtime_call`]). When
+/// the label count does not pair with the arguments, the arguments are
+/// shown unlabeled (no label is invented).
+fn raw_callee_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<String> {
+    let raw = facts.raw_callees.get(name)?;
+    if !swift_names::is_swift_symbol(raw) {
+        return None;
+    }
+    let call = super::swift_runtime::swift_call_name(raw)?;
+    if call.path.is_empty() {
+        return None;
+    }
+    render_runtime_call(&call, args)
 }
 
 /// Render `path(label: arg, ...)`: labels pair with arguments in order;
@@ -3648,6 +3793,11 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
         if let Some(swift) = extension_call(name) {
             return Some(swift);
         }
+        // The printed columns could not be split (a Clang class receiver
+        // with nested type columns): read the callee's raw mangling.
+        if let Some(path) = raw_callee_path(name, facts) {
+            return Some(path);
+        }
     }
     if name.starts_with("_s")
         && name.len() > 3
@@ -3698,7 +3848,7 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
         return Some(swift);
     }
     if name.starts_with("static_") || name.starts_with("lazy_") {
-        return None;
+        return raw_callee_path(name, facts);
     }
     let _ = called;
     if swift_names::is_swift_symbol(name)
@@ -3706,7 +3856,10 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     {
         return Some(swift_path(&symbol));
     }
-    None
+    // No local table spelled the name (an `_s...` mangled print whose
+    // columns or demangled text did not parse): read the raw mangling the
+    // callee source gave for the call target.
+    raw_callee_path(name, facts)
 }
 
 /// A printed Swift global identifier (`LaunchOS_PersistenceStore_shared`
@@ -3769,6 +3922,22 @@ fn resolve_global(name: &str, facts: &Facts<'_>, depth: u8) -> Option<String> {
     if let Some(global) = facts.callees.data_swift_global(address) {
         return Some(swift_global_spelling(&global));
     }
+    // A Swift stored-property offset slot (`vpWvd`): the address is a
+    // field offset of a class. A field of the function's own class is
+    // `self.<field>`, any other class's offset is `offset_<field>` (never
+    // `self.`); a generic instantiation's offset is not the class's own.
+    if let Some(field) = facts.callees.data_swift_field(address)
+        && is_field_member_name(&field.field)
+    {
+        let owner_run = field.type_path.replace('.', "_");
+        if facts
+            .entry
+            .owns(&owner_run, Some(&field.module), field.generic)
+        {
+            return Some(format!("self.{}", field.field));
+        }
+        return Some(format!("offset_{}", field.field));
+    }
     let symbol = facts
         .callees
         .constant_literals()
@@ -3821,6 +3990,17 @@ fn resolve_global(name: &str, facts: &Facts<'_>, depth: u8) -> Option<String> {
         return Some(spelled);
     }
     None
+}
+
+/// Whether `field` can be written as a Swift member name after `self.`
+/// or `offset_`: a non-empty lowercase identifier of bounded length.
+fn is_field_member_name(field: &str) -> bool {
+    !field.is_empty()
+        && field.len() <= 160
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && field.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
 }
 
 fn swift_global_spelling(global: &swift_names::SwiftGlobal) -> String {
