@@ -189,11 +189,50 @@ fn reject_empty_malformed_or_multiple_definitions_and_header_collisions() {
         "int f(int uint64_t) {}",
         "int if() {}",
         "void f() { int bool; }",
+        // Only an `extern` declaration may stand above the function.
+        "extern uint64_t g_3000; void f() {} solid;",
+        "uint64_t g_3000; void f() {}",
+        "extern uint64_t; void f() {}",
+        "extern void; void f() {}",
+        "extern void f() {}",
     ] {
         assert!(render(&answer(text), "x86_64").is_err(), "{text}");
     }
     let deep = format!("void f() {{ {}0{}; }}", "(".repeat(4097), ")".repeat(4097));
     assert!(render(&answer(&deep), "arm").is_err());
+}
+
+#[test]
+fn a_file_scope_extern_declaration_is_bound_for_the_function() {
+    // Under the Objective-C source layer the pseudocode declares its
+    // globals before the function: the declared names are not entry state.
+    let text = "extern uint64_t g_3000, g_3010;\n\
+                void f(void) {\n\
+                g_3000 = rsp + g_3010;\n\
+                return;\n}\n";
+    let preamble = header(text, "x86_64");
+    assert_eq!(
+        preamble.split_once("#include <stddef.h>\n\n").unwrap().1,
+        "extern uint64_t rsp;\n\n"
+    );
+    // The pointer declared above is known, not entry state.
+    let pointer = "extern uint32_t *g_3010;\n\
+                    uint64_t f(void) {\n\
+                    return g_3010[1];\n}\n";
+    let preamble = header(pointer, "x86_64");
+    assert_eq!(
+        preamble.split_once("#include <stddef.h>\n\n").unwrap().1,
+        ""
+    );
+    // An extern needs a type and a name; a declaration inside the body or
+    // one naming a header-reserved name is refused like any other binding.
+    for bad in [
+        "extern uint64_t;\nvoid f(void) { return; }",
+        "extern uint64_t bool;\nvoid f(void) { return; }",
+        "extern uint64_t g_3000;\nvoid f(void) { int g_3000; return; }",
+    ] {
+        assert!(render(&answer(bad), "x86_64").is_err(), "{bad}");
+    }
 }
 
 #[test]

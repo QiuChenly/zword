@@ -3,7 +3,7 @@
 use super::super::access;
 use super::{Abi, FieldAccess, Immediate, Method, Proof, SelfAt, transfer};
 use crate::{
-    ir::{Effect, FunctionIr, Location},
+    ir::{BinaryOp, Effect, FunctionIr, Location, Value},
     macho_meta_query::ImageMetadata,
     objc::ObjcClass,
     swift::{NominalLayout, SwiftType},
@@ -11,6 +11,64 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+
+// MOVK replaces a 16-bit lane while retaining all other bits of the old
+// register. Require the lifter to agree with the lane, mask and destination.
+fn replace_lane<'a>(
+    word: u32,
+    effects: &'a [Effect],
+    state: &mut super::State<'a>,
+    abi: &Abi,
+) -> Option<()> {
+    let [
+        Effect::Write {
+            destination: Location::Register { slice },
+            value:
+                Value::Binary {
+                    op: BinaryOp::Or,
+                    left,
+                    right,
+                    bits: 64,
+                },
+            zero_extend_upper: false,
+        },
+    ] = effects
+    else {
+        return None;
+    };
+    let Value::Binary {
+        op: BinaryOp::And,
+        left: read,
+        right: mask,
+        bits: 64,
+    } = left.as_ref()
+    else {
+        return None;
+    };
+    let Value::Read { location } = read.as_ref() else {
+        return None;
+    };
+    let Location::Register { slice: source } = location.as_ref() else {
+        return None;
+    };
+    let root = slice.root.as_str();
+    let shift = ((word >> 21) & 3) * 16;
+    let keep = !(0xffff_u64 << shift);
+    let part = u64::from((word >> 5) & 0xffff) << shift;
+    if source != slice
+        || !abi.writable(root)
+        || root != format!("x{}", word & 31)
+        || !matches!(mask.as_ref(), Value::Constant { value, bits: 64 } if *value == keep)
+        || !matches!(right.as_ref(), Value::Constant { value, bits: 64 } if *value == part)
+    {
+        return None;
+    }
+    let Immediate(old) = state.reg(slice)? else {
+        return None;
+    };
+    state.regs.insert(root, Immediate((old & keep) | part));
+    Some(())
+}
 
 pub(super) fn infer(
     ir: &FunctionIr,
@@ -48,6 +106,10 @@ pub(super) fn infer(
                 .swap_bytes();
             if ins.size != 4 || word & 0x1f00_0000 == 0x1000_0000 {
                 return None;
+            }
+            if word & 0xff80_0000 == 0xf280_0000 {
+                replace_lane(word, &ins.effects, &mut state, &abi)?;
+                continue;
             }
         }
         if let Some(target) = abi.direct_call(ins) {
@@ -94,6 +156,7 @@ pub(super) fn link(
     proof: Proof,
     value: u64,
     md: &ImageMetadata,
+    table: &super::FixupTable,
     class: &ObjcClass,
     ty: &SwiftType,
 ) -> Option<FieldAccess> {
@@ -125,17 +188,45 @@ pub(super) fn link(
     }
     let spelling = &ty.fields[index].type_name.as_ref()?.mangled;
     let ivar = class.ivars.iter().find(|f| f.name == hit.field)?;
+    let descriptor = if spelling.starts_with("\\x02{") {
+        let (slot, symbol, provider) =
+            crate::swift::field_import(&md.meta, table, ty.field_descriptor?, index)?;
+        Some(super::DescriptorImport {
+            slot,
+            symbol: symbol.to_owned(),
+            provider: provider.to_owned(),
+        })
+    } else {
+        None
+    };
     hit.method = Some(typed(
         value,
         &hit.field_type,
         spelling,
         ivar.types.as_deref(),
+        descriptor,
     )?);
     Some(hit)
 }
 
-fn typed(value: u64, field_type: &str, mangled: &str, encoding: Option<&str>) -> Option<Method> {
-    let signed = match (field_type, mangled) {
+fn typed(
+    value: u64,
+    field_type: &str,
+    mangled: &str,
+    encoding: Option<&str>,
+    descriptor: Option<super::DescriptorImport>,
+) -> Option<Method> {
+    let spelling = if let Some(import) = &descriptor {
+        if import.provider != "/usr/lib/swift/libswiftCore.dylib"
+            || mangled != format!("\\x02{{{:#x}}}", import.slot)
+        {
+            return None;
+        }
+        import.symbol.strip_prefix("_$s")?.strip_suffix("Mn")?
+    } else {
+        mangled
+    };
+    let signed = match (field_type, spelling) {
         ("Swift.Int", "Si") | ("Swift.Int64", "s5Int64V") => true,
         ("Swift.UInt", "Su") | ("Swift.UInt64", "s6UInt64V") => false,
         _ => return None,
@@ -151,5 +242,9 @@ fn typed(value: u64, field_type: &str, mangled: &str, encoding: Option<&str>) ->
     } else {
         value.to_string()
     };
-    Some(Method::ConstantStore { literal, signed })
+    Some(Method::ConstantStore {
+        literal,
+        signed,
+        descriptor,
+    })
 }

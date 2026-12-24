@@ -179,13 +179,24 @@ impl Context<'_> {
     }
     // The other helper loads its single generic argument from a bound metadata
     // pointer. The fast path and the successful store must use the same cache.
-    fn imported_helper(&self, pc: u64) -> Option<(u64, u64)> {
+    fn imported_helper(&self, pc: u64, tuple: bool) -> Option<(u64, u64)> {
+        // The empty tuple's metadata address point is one pointer past _$sytN,
+        // just like the availability fallback. Prove this separately on the
+        // constructor path. Ordinary standard types use the unadjusted import.
         let (load, slot, ctor, store) = if self.arm {
-            let mut c = self.body(pc, 80)?;
+            let mut c = self.body(pc, if tuple { 84 } else { 80 })?;
             c.words(&[0xaa0003e8])?;
             let load = c.pair(0, 9, true)?;
             c.words(&[0xb4000060, 0xd2800001, 0xd65f03c0, 0xa9bf7bfd, 0x910003fd])?;
-            let slot = c.pair(1, 1, true)?;
+            let slot = if tuple {
+                let slot = c.pair(9, 9, true)?;
+                if add_imm(u32::from_le_bytes(c.take()?))? != (1, 9, 8) {
+                    return None;
+                }
+                slot
+            } else {
+                c.pair(1, 1, true)?
+            };
             c.words(&[0xaa0803e0])?;
             let ctor = c.bl()?;
             c.words(&[0xb4000061, 0xa8c17bfd, 0xd65f03c0])?;
@@ -193,14 +204,17 @@ impl Context<'_> {
             c.words(&[0xc89ffd00, 0xa8c17bfd, 0xd65f03c0])?;
             (load, slot, ctor, store)
         } else {
-            let mut c = self.body(pc, 47)?;
+            let mut c = self.body(pc, if tuple { 51 } else { 47 })?;
             let load = c.rip(&[0x48, 0x8b, 0x05])?;
             c.expect(b"\x48\x85\xc0\x74\x03\x31\xd2\xc3\x55\x48\x89\xe5")?;
             let slot = c.rip(&[0x48, 0x8b, 0x35])?;
+            if tuple {
+                c.expect(b"\x48\x83\xc6\x08")?; // add $8, %rsi
+            }
             let ctor = c.rip(&[0xe8])?;
             c.expect(b"\x48\x85\xd2\x5d\x74\x01\xc3")?;
             let store = c.rip(&[0x48, 0x89, 0x05])?;
-            c.expect(&[0xeb, 0xdd])?;
+            c.expect(&[0xeb, if tuple { 0xd9 } else { 0xdd }])?;
             (load, slot, ctor, store)
         };
         self.cache(load)?;
@@ -282,11 +296,16 @@ pub(super) fn resolve(ctx: &Context<'_>, pc: u64) -> Option<AccessorType> {
             ctx.record_helper(helper)?,
         )
     } else {
-        let (slot, ctor) = ctx.imported_helper(helper)?;
+        let (tuple, (slot, ctor)) = [false, true]
+            .into_iter()
+            .find_map(|tuple| Some((tuple, ctx.imported_helper(helper, tuple)?)))?;
         let (name, CORE) = ctx.import(slot)? else {
             return None;
         };
-        // N names the metadata address point, not a descriptor or an accessor.
+        if tuple != (name == "_$sytN") {
+            return None;
+        }
+        // Require a metadata symbol, not a descriptor or an accessor.
         let arg = name.strip_prefix("_$s")?.strip_suffix('N')?;
         if arg.is_empty()
             || arg.len() > 256
@@ -300,6 +319,7 @@ pub(super) fn resolve(ctx: &Context<'_>, pc: u64) -> Option<AccessorType> {
                 record: None,
                 type_ref: slot,
                 length: arg.len(),
+                metadata_offset: tuple.then_some(8),
                 constructor: None,
                 helper: None,
                 spelling: Some(arg.as_bytes().to_vec()),

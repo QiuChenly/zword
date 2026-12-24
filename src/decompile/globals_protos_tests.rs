@@ -156,6 +156,46 @@ fn globals_stored_only_function_addresses_are_code_pointers() {
     has(&after, "g_140035398 = sub_140008f80;");
     assert!(!after.contains("(uint64_t)sub_"), "{after}");
     assert!(!after.contains("uint64_t g_"), "{after}");
+    // The globals are declared at file scope, before the function.
+    let lines: Vec<&str> = after.lines().collect();
+    let header = lines
+        .iter()
+        .position(|line| !line.starts_with("//") && line.ends_with(" {"))
+        .expect("function header");
+    let declaration = "extern code_ptr_t g_1400353a0, g_140035398;";
+    if decompile(&ir, "pe", &image, profile::current())
+        .profile
+        .renders_objc_source()
+    {
+        assert!(
+            lines[..header].iter().any(|line| line == &declaration),
+            "{after}"
+        );
+        assert!(
+            lines[header + 1..]
+                .iter()
+                .all(|line| !line.trim_start().starts_with("extern ")),
+            "{after}"
+        );
+        // The profile before the Objective-C source layer keeps the
+        // declaration inside the body, byte for byte as earlier profiles did.
+        let earlier = decompile(&ir, "pe", &image, profile::before_objc_source());
+        assert!(!earlier.profile.renders_objc_source());
+        let text = earlier.decompilation.text();
+        assert!(
+            text.lines()
+                .any(|line| line == format!("    {declaration}")),
+            "{text}"
+        );
+        assert!(text.lines().all(|line| line != declaration), "{text}");
+    } else {
+        assert!(
+            lines[header + 1..]
+                .iter()
+                .any(|line| line == &format!("    {declaration}")),
+            "{after}"
+        );
+    }
 }
 
 /// A global the function also loads keeps its width-only type and the
@@ -285,7 +325,9 @@ fn a_slot_without_a_binding_stays_a_global() {
         vec![write("rax", load(absolute(0x3e_3df0))), ret()],
     )]);
     let (before, after) = texts("got-unbound", &ir, "macho", &darwin());
-    assert_eq!(before, after);
+    assert!(before.contains("extern uint64_t g_3e3df0;"), "{before}");
+    assert!(after.contains("extern uint64_t g_3e3df0;"), "{after}");
+    assert!(after.lines().any(|line| line == "extern uint64_t g_3e3df0;"), "{after}");
 }
 
 /// A function protected by Darwin's stack guard: the prologue copies
@@ -477,6 +519,8 @@ fn a_load_of_other_data_stays_a_load() {
         vec![write("rax", load(absolute(0x2a_8858))), ret()],
     )]);
     let (before, after) = texts("not-constant-data", &ir, "macho", &image);
-    assert_eq!(before, after);
+    assert!(before.contains("extern uint64_t g_2a8858;"), "{before}");
+    assert!(after.contains("extern uint64_t g_2a8858;"), "{after}");
+    assert!(after.lines().any(|line| line == "extern uint64_t g_2a8858;"), "{after}");
     has(&after, "return g_2a8858;");
 }

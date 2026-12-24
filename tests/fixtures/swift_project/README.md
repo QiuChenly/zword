@@ -50,7 +50,7 @@ python3 -I -B tests/fixtures/swift_project/check_swift_behavior.py \
   --fixtures "$run_dir" --output "$run_dir/swift-behavior"
 ```
 
-Use a passing `scripts/verify-studio-fixtures.py` run for `run_dir`. The checker compiles the original models and `BehaviorOracle.swift` on the host. `BEHAVIOR_ORACLE` omits the regular `Runner` entry point. The oracle calls the original integer methods, uses Objective-C key-value coding to exercise NSString properties and sends the original append selectors. Only the host oracle runs. A restricted Python interpreter reads the emitted expressions as data and compares results, including negative bounds, both 64-bit limits, embedded NULs, strings around the small-string boundary, combining marks and emoji. It records per-build rows and first mismatches in `swift-behavior.json`. Repeated builds share reference values. This checks the displayed operations on the given inputs and cannot establish ARC lifetime equivalence, general method coverage or native execution on another architecture.
+Use a passing `scripts/verify-studio-fixtures.py` run for `run_dir`. The checker compiles the original models and `BehaviorOracle.swift` on the host. `BEHAVIOR_ORACLE` omits the regular `Runner` entry point. The oracle calls the original integer methods, reads back the field after `Limits.reset()`, uses Objective-C key-value coding to exercise NSString properties and sends the original append selectors. Only the host oracle runs. A restricted Python interpreter reads the emitted expressions as data and compares results, including negative bounds, both 64-bit limits, embedded NULs, strings around the small-string boundary, combining marks and emoji. It records per-build rows and first mismatches in `swift-behavior.json`. Repeated builds share reference values. This checks the displayed operations on the given inputs and cannot establish ARC lifetime equivalence, general method coverage or native execution on another architecture.
 
 The normal Mixed regression also changes the Foundation provider in a private fixture copy. All three bridges must fall back to native listings while eight independent Swift accessors remain available.
 
@@ -71,6 +71,10 @@ python3 -I tests/fixtures/swift_project/check_storage.py target/release/zword \
 ```
 
 Both architectures target macOS 13 and 15. The three `Snapshot` fields must have complete generic types. The earlier target also checks the constructor and helper evidence for one imported argument and two local type records. An additional static copy names a different provider for the same constructor symbol. All three fields must stay partial in this copy. The opaque callback, anonymous record and vector register checks describe storage independently of the Swift results. A separate `STORAGE_ACCESS` build checks two property bindings and two anonymous member accessor addresses without changing the original method count. The callback prototypes stay unknown.
+
+The two Storage builds also check the inferred whole-word store in `Limits`. The expression belongs inside a method with an unknown signature. An immutable field, an equally wide floating-point field or the wrong Swift Core provider must prevent this inference.
+
+`CompositeStorage.swift` builds as a separate library for each architecture and deployment target. Its four fields cover the empty tuple, a labeled pair, an optional class and protocol composition, and an array of tuples. The macOS 13 empty tuple uses the Swift Core import `_$sytN` with an eight-byte address point adjustment. A fallback branch returning the empty tuple does not supply this evidence. The fixture requests declarations only and adds no rows to the method audit.
 
 ## Scoring
 

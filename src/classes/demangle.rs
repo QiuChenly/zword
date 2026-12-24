@@ -202,6 +202,16 @@ impl Work {
         self.left
     }
 
+    /// Replay the cost of an earlier, uninterrupted decode. At the exact
+    /// boundary let `within` decide whether the entry or a parser step cuts it.
+    pub(crate) fn replay(&mut self, units: u64) -> bool {
+        if self.left <= units {
+            return false;
+        }
+        self.left -= units;
+        true
+    }
+
     /// The names refused or stopped because this ran out, and not by the
     /// bounds every name has.
     pub fn cuts(&self) -> u32 {

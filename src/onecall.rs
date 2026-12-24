@@ -6866,6 +6866,7 @@ fn decompile_function(
     // direct call's encoding from code of a known mode), as a sweep passes
     // its candidate's mode to the analysis.
     let mut index_arm_mode = None;
+    let mut readable_index = None;
     // An image opened to find a declared start, handed to the analysis.
     let mut declared = match (subject, options.assume_entry, options.tables_first) {
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
@@ -6939,6 +6940,11 @@ fn decompile_function(
                 }
             };
             index_row = index_summary(&index);
+            if index.header.format == "macho"
+                && matches!(index.header.architecture.as_str(), "x86_64" | "aarch64")
+            {
+                readable_index = Some(index.clone());
+            }
             // An index can be partial. Check the image's declaration before
             // treating a non-entry address as a byte of the proposed owner.
             // Exact indexed entries (including user definitions) keep their
@@ -7029,9 +7035,9 @@ fn decompile_function(
             && !image.is_dyld_cache_image()
     });
     let mut entry = entry;
-    let quick = loop {
+    let (quick, kept) = loop {
         let mut declared = declared.take();
-        let (outcome, _) = decompile_at(
+        let (outcome, kept) = decompile_at(
             session.root,
             session.binary_id,
             entry,
@@ -7087,10 +7093,15 @@ fn decompile_function(
                 "next": KNOWN_START,
             }));
         }
-        break quick;
+        break (quick, kept);
     };
     let entry = quick.address;
     let artifact = quick.decompilation.artifact.clone();
+    let kept = kept.filter(|_| {
+        (readable_index.is_some() || declared_macho)
+            && options.offset == 0
+            && quick.graph.instruction_count <= readable::MAX_INSTRUCTIONS
+    });
     let line_count = artifact.line_count;
     ensure!(
         options.offset <= line_count,
@@ -7466,12 +7477,13 @@ fn decompile_function(
         result["lines"] = json!(evidence);
     } else {
         result["pseudocode"] = json!(text);
-        if result["complete_text"] == true
-            && let Some(import) = import_view::describe(&result["function"], options.max_bytes)
-        {
+    }
+    // An evidence page changes the native spelling's transport, not the
+    // method or import it describes. Keep the compact evidence path lean.
+    if !options.compact_evidence && result["complete_text"] == true {
+        if let Some(import) = import_view::describe(&result["function"], options.max_bytes) {
             result["import_view"] = import;
-        } else if result["complete_text"] == true
-            && !options.assume_entry
+        } else if !options.assume_entry
             && let Some(method) = semantic::infer(
                 session,
                 entry,
@@ -7482,6 +7494,28 @@ fn decompile_function(
         {
             result["method_view"] = method;
         }
+    }
+    // A display view can only describe an entire, single function. The stored
+    // lines and their token offsets continue to address the native spelling.
+    if (readable_index.is_some() || declared_macho)
+        && !options.assume_entry
+        && result["complete_text"] == true
+        && result["function"]["import_thunk"] != true
+        && result.get("import_view").is_none()
+        && quick.graph.instruction_count <= readable::MAX_INSTRUCTIONS
+        && !session.out_of_budget()
+        && let Some(page) = session.returned_lines(entry, &artifact.artifact_id, 0, line_count)
+        && let Some(view) = readable::view(
+            session,
+            readable_index.as_deref(),
+            &artifact,
+            &page.lines,
+            kept.as_ref(),
+            control_evidence.as_ref().map(|control| &control.provenance),
+            options.max_bytes,
+        )
+    {
+        result["readable_view"] = view;
     }
     result["next"] = json!(match next_offset {
         Some(_) =>
@@ -7733,9 +7767,14 @@ pub enum Tool {
 /// The answer in the requested detail. `by_path` says the caller named the
 /// binary by a file path, so the answer keeps the `binary_id` to use next;
 /// a caller that passed the ID already has it.
-pub fn shaped(tool: Tool, detail: Detail, answer: Value, by_path: bool) -> Value {
+pub fn shaped(tool: Tool, detail: Detail, mut answer: Value, by_path: bool) -> Value {
     match detail {
-        Detail::Full => answer,
+        Detail::Full => {
+            if tool == Tool::Decompile {
+                readable::discard_if_rewritten(&mut answer);
+            }
+            answer
+        }
         Detail::Brief => brief::answer(tool, answer, by_path),
     }
 }
@@ -8604,6 +8643,7 @@ pub mod debugger;
 
 mod coverage_notes;
 mod import_view;
+mod readable;
 mod semantic;
 pub use semantic::display_name as objc_display_name;
 /// Read-only recovery of a Swift project tree in a new output directory.

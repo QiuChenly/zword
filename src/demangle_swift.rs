@@ -109,6 +109,17 @@ pub fn demangle(name: &str) -> Demangled {
 /// name of the context there.
 pub type SymbolicResolver<'a> = &'a dyn Fn(u8, u64) -> Option<String>;
 
+/// A resolved name alone cannot prove the role of a composition member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescriptorKind {
+    Unspecified,
+    Class,
+    Protocol,
+    Value,
+}
+
+type TypedResolver<'a> = &'a dyn Fn(u8, u64) -> Option<(String, DescriptorKind)>;
+
 /// Demangle a mangled type name as stored in Swift reflection metadata
 /// (no prefix). `bytes` may contain symbolic references (a control byte
 /// and a 32-bit offset, or a pointer-sized payload); `address` is where the
@@ -125,11 +136,143 @@ pub fn demangle_type(
     if bytes.len() > MAX_SYMBOL_BYTES {
         return partial(&raw, "type name exceeds the demangling limit");
     }
-    let mut machine = Machine::new(bytes, resolver.map(|r| (r, address)));
+    let untyped = |kind, target| Some((resolver?(kind, target)?, DescriptorKind::Unspecified));
+    let mut machine = Machine::new(
+        bytes,
+        resolver.map(|_| (&untyped as TypedResolver<'_>, address)),
+    );
     match machine.type_only() {
         Ok(text) => Demangled::Full(text),
         Err(reason) => partial(&raw, &reason),
     }
+}
+
+/// A metadata helper with no generic environment can only instantiate a
+/// closed type. Validate nodes before using their spelling as a field type.
+/// In particular a labeled tuple or protocol composition is a single generic
+/// argument, even though its display text contains punctuation.
+pub(crate) fn accessor_type(
+    bytes: &[u8],
+    address: u64,
+    resolver: TypedResolver<'_>,
+    imported: bool,
+    valid_arity: impl Fn(&str, usize) -> bool,
+) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > MAX_SYMBOL_BYTES {
+        return None;
+    }
+    let mut machine = Machine::new(bytes, Some((resolver, address)));
+    let text = machine.type_only().ok()?;
+    let identifier = |s: &str| {
+        let mut chars = s.chars();
+        chars
+            .next()
+            .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+            && chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+    };
+    let mut pending = vec![(&machine.stack[0], 0usize, 0usize)];
+    let mut budget = 1024usize;
+    while let Some((node, arity, depth)) = pending.pop() {
+        budget = budget.checked_sub(1)?;
+        if depth > 64 || node.children.len() > budget {
+            return None;
+        }
+        match (node.kind, node.children.as_slice()) {
+            (K::Type, [inner]) => pending.push((inner, arity, depth)),
+            (K::BoundGeneric, [base, args])
+                if arity == 0
+                    && base.kind == K::Type
+                    && args.kind == K::TypeList
+                    && !args.children.is_empty() =>
+            {
+                pending.push((base, args.children.len(), depth));
+                for arg in &args.children {
+                    if arg.kind != K::Type {
+                        return None;
+                    }
+                    pending.push((arg, 0, depth + 1));
+                }
+            }
+            (K::Tuple, elements)
+                if (!imported || bytes == b"yt") && arity == 0 && elements.len() != 1 =>
+            {
+                let mut labels = std::collections::BTreeSet::new();
+                for elem in elements {
+                    if elem.kind != K::TupleElement || elem.text.is_some() {
+                        return None;
+                    }
+                    let ty = match elem.children.as_slice() {
+                        [ty] => ty,
+                        [ty, label] if label.kind == K::Identifier => {
+                            let name = label.text.as_deref()?;
+                            if name == "_" || !identifier(name) || !labels.insert(name) {
+                                return None;
+                            }
+                            ty
+                        }
+                        _ => return None,
+                    };
+                    pending.push((ty, 0, depth + 1));
+                }
+            }
+            (K::ProtocolListWithClass, [base, protocols])
+                if !imported
+                    && arity == 0
+                    && protocols.kind == K::ProtocolList
+                    && !protocols.children.is_empty() =>
+            {
+                let superclass = base.children.first()?;
+                let nominal = match superclass.kind {
+                    K::BoundGeneric => superclass.children.first()?.children.first()?,
+                    _ => superclass,
+                };
+                if !matches!(
+                    nominal.kind,
+                    K::Class | K::SymbolicName(DescriptorKind::Class)
+                ) {
+                    return None;
+                }
+                pending.push((base, 0, depth + 1));
+                pending.push((protocols, 0, depth + 1));
+            }
+            (K::ProtocolList, protocols) if !imported && arity == 0 && !protocols.is_empty() => {
+                let mut names = std::collections::BTreeSet::new();
+                for protocol in protocols {
+                    if !matches!(
+                        protocol.kind,
+                        K::Protocol | K::SymbolicName(DescriptorKind::Protocol)
+                    ) {
+                        return None;
+                    }
+                    let mut printer = Printer::default();
+                    printer.node(protocol, 0).ok()?;
+                    if !names.insert(printer.out) {
+                        return None;
+                    }
+                    pending.push((protocol, 0, depth + 1));
+                }
+            }
+            (K::Protocol | K::SymbolicName(DescriptorKind::Protocol), _) if arity != 0 => {
+                return None;
+            }
+            (
+                K::Structure | K::Enum | K::Class | K::Protocol | K::TypeAlias | K::SymbolicName(_),
+                _,
+            ) => {
+                let mut printer = Printer::default();
+                printer.node(node, 0).ok()?;
+                let name = &printer.out;
+                if !name.contains('.')
+                    || !name.split('.').all(identifier)
+                    || !valid_arity(name, arity)
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(text)
 }
 
 /// Confirm the storage shape from the reflection tree. Function arrows in
@@ -319,7 +462,7 @@ enum K {
     Wrapper,
     /// A function attribute (`@objc`, `dynamic`, dispatch thunk, ...).
     Attribute,
-    SymbolicName,
+    SymbolicName(DescriptorKind),
 }
 
 #[derive(Debug)]
@@ -362,7 +505,7 @@ fn is_context(node: &Node) -> bool {
             | K::ImplicitClosure
             | K::Static
             | K::DefaultArgument
-            | K::SymbolicName
+            | K::SymbolicName(_)
     )
 }
 
@@ -377,13 +520,13 @@ struct Machine<'a> {
     substitutions: Vec<N>,
     words: Vec<Rc<str>>,
     nodes: usize,
-    resolver: Option<(SymbolicResolver<'a>, u64)>,
+    resolver: Option<(TypedResolver<'a>, u64)>,
 }
 
 type R<T> = Result<T, String>;
 
 impl<'a> Machine<'a> {
-    fn new(text: &'a [u8], resolver: Option<(SymbolicResolver<'a>, u64)>) -> Self {
+    fn new(text: &'a [u8], resolver: Option<(TypedResolver<'a>, u64)>) -> Self {
         Self {
             text,
             pos: 0,
@@ -677,16 +820,18 @@ impl<'a> Machine<'a> {
             return Err("absolute symbolic references are not resolved".into());
         }
         let offset = i32::from_le_bytes(payload.try_into().map_err(|_| "bad payload")?);
-        let field = base + start as u64;
+        let field = base
+            .checked_add(start as u64)
+            .ok_or("symbolic field overflows")?;
         let target = field
             .checked_add_signed(i64::from(offset))
             .ok_or("symbolic reference overflows")?;
-        let name = resolver(kind, target)
+        let (name, descriptor) = resolver(kind, target)
             .ok_or_else(|| format!("unresolved symbolic reference {kind:#x} to {target:#x}"))?;
         if matches!(kind, 0x0a | 0x0b) {
             return self.node(K::ExistentialShape, Some(&name), vec![]);
         }
-        let node = self.node(K::SymbolicName, Some(&name), vec![])?;
+        let node = self.node(K::SymbolicName(descriptor), Some(&name), vec![])?;
         let ty = self.ty(node)?;
         self.substitutions.push(ty.clone());
         Ok(ty)
@@ -974,7 +1119,7 @@ impl<'a> Machine<'a> {
             let args = lists.pop().unwrap_or_default();
             let list = self.node(K::TypeList, None, args)?;
             self.node(K::BoundGeneric, None, vec![base, list])?
-        } else if nominal.kind == K::SymbolicName {
+        } else if matches!(nominal.kind, K::SymbolicName(_)) {
             // A descriptor resolves to a single qualified name, with no
             // context nodes for bind_nested to visit. Rebuild just the
             // named levels that have argument lists, keeping empty lists.
@@ -983,16 +1128,27 @@ impl<'a> Machine<'a> {
             if parts.len() != lists.len() + 1 || parts.iter().any(|part| part.is_empty()) {
                 return Err("generic levels disagree with the symbolic context".into());
             }
-            let mut context = self.node(K::SymbolicName, Some(parts[lists.len()]), vec![])?;
-            for i in (0..lists.len()).rev() {
-                let ident = self.node(K::Identifier, Some(parts[i]), vec![])?;
-                context = self.node(K::DependentMemberType, None, vec![context, ident])?;
-                if !lists[i].is_empty() {
-                    let args = self.node(K::TypeList, None, std::mem::take(&mut lists[i]))?;
-                    context = self.node(K::BoundGeneric, None, vec![context, args])?;
+            if lists[1..].iter().all(Vec::is_empty) && !lists[0].is_empty() {
+                // With no outer arguments, retain the exact descriptor and its
+                // kind instead of synthesizing a dependent member for the leaf.
+                let args = self.node(K::TypeList, None, std::mem::take(&mut lists[0]))?;
+                self.node(K::BoundGeneric, None, vec![base, args])?
+            } else {
+                let mut context = self.node(
+                    K::SymbolicName(DescriptorKind::Unspecified),
+                    Some(parts[lists.len()]),
+                    vec![],
+                )?;
+                for i in (0..lists.len()).rev() {
+                    let ident = self.node(K::Identifier, Some(parts[i]), vec![])?;
+                    context = self.node(K::DependentMemberType, None, vec![context, ident])?;
+                    if !lists[i].is_empty() {
+                        let args = self.node(K::TypeList, None, std::mem::take(&mut lists[i]))?;
+                        context = self.node(K::BoundGeneric, None, vec![context, args])?;
+                    }
                 }
+                context
             }
-            context
         } else {
             // Lists run innermost first; outer types take the later lists.
             self.bind_nested(nominal, &lists, 0)?
@@ -1019,9 +1175,12 @@ impl<'a> Machine<'a> {
         );
         let next = index + usize::from(consumes);
         let mut nominal = nominal;
-        if next < lists.len()
-            && let Some(context) = nominal.children.first().cloned()
-        {
+        if next < lists.len() {
+            let context = nominal
+                .children
+                .first()
+                .cloned()
+                .ok_or("unconsumed generic arguments outside the nominal context")?;
             let parent = if context.kind == K::Extension {
                 let extended = context.children.get(1).ok_or("empty extension")?.clone();
                 let bound = self.bind_nested(extended, lists, next)?;
@@ -1122,7 +1281,7 @@ impl<'a> Machine<'a> {
                 let class = self.pop_kind(K::Type).ok_or("Xc without a superclass")?;
                 if !matches!(
                     class.children[0].kind,
-                    K::Class | K::SymbolicName | K::BoundGeneric
+                    K::Class | K::SymbolicName(_) | K::BoundGeneric
                 ) {
                     return Err("invalid superclass in a protocol composition".into());
                 }
@@ -1155,7 +1314,7 @@ impl<'a> Machine<'a> {
     fn pop_protocol(&mut self) -> R<N> {
         if let Some(ty) = self.pop_kind(K::Type) {
             let child = ty.children.first().ok_or("empty type")?;
-            if matches!(child.kind, K::Protocol | K::SymbolicName) {
+            if matches!(child.kind, K::Protocol | K::SymbolicName(_)) {
                 return Ok(child.clone());
             }
             return Err("expected a protocol".into());
@@ -1368,7 +1527,7 @@ impl<'a> Machine<'a> {
             if !top
                 .children
                 .first()
-                .is_some_and(|c| matches!(c.kind, K::Protocol | K::SymbolicName))
+                .is_some_and(|c| matches!(c.kind, K::Protocol | K::SymbolicName(_)))
             {
                 return Err("associated type qualified by a non-protocol".into());
             }
@@ -1907,7 +2066,7 @@ impl Printer {
         }
         let d = depth + 1;
         match node.kind {
-            K::Module | K::Identifier | K::Builtin | K::SymbolicName => {
+            K::Module | K::Identifier | K::Builtin | K::SymbolicName(_) => {
                 self.text(node.text.as_deref().unwrap_or(""))
             }
             K::Type => self.node(&node.children[0], d)?,

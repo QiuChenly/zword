@@ -463,6 +463,42 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.objc_class_ref(slot)
     }
 
+    fn data_swift_type(&self, address: u64) -> Option<String> {
+        self.inner.data_swift_type(address)
+    }
+
+    fn import_pointer_class(&self, slot: u64) -> Option<String> {
+        self.inner.import_pointer_class(slot)
+    }
+
+    fn swift_type_metadata(&self, function: u64) -> Option<String> {
+        self.inner.swift_type_metadata(function)
+    }
+
+    fn data_swift_global(&self, address: u64) -> Option<crate::swift_names::SwiftGlobal> {
+        self.inner.data_swift_global(address)
+    }
+
+    fn data_swift_field(&self, address: u64) -> Option<crate::swift_names::SwiftFieldOffset> {
+        self.inner.data_swift_field(address)
+    }
+
+    fn data_address_named(&self, name: &str) -> Option<u64> {
+        self.inner.data_address_named(name)
+    }
+
+    fn swift_name(&self, which: super::calls::TableName, shown: &str) -> Option<String> {
+        self.inner.swift_name(which, shown)
+    }
+
+    fn swift_record_name(&self, which: super::calls::TableName, shown: &str) -> Option<String> {
+        self.inner.swift_record_name(which, shown)
+    }
+
+    fn slot_entry(&self, slot: u64) -> Option<(String, bool)> {
+        self.inner.slot_entry(slot)
+    }
+
     fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.inner.argument_reads(address, convention)
     }

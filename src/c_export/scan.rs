@@ -483,10 +483,27 @@ pub(super) fn references<'a>(
                         "--emit-c found an unsupported record declaration"
                     );
                     let alias = statement.starts_with(&["typedef"]);
+                    // A file-scope `extern` declaration (a global the
+                    // pseudocode names, printed before the function under
+                    // the Objective-C source layer) is the only other
+                    // top-level declaration accepted: it binds its names for
+                    // the function. Any other statement or declaration above
+                    // or after the function is still refused.
+                    let external = scopes.is_empty()
+                        && statement.first() == Some(&"extern")
+                        && statement.len() >= 3;
                     ensure!(
-                        alias || !scopes.is_empty(),
+                        alias || external || !scopes.is_empty(),
                         "--emit-c found an additional top-level declaration"
                     );
+                    if external {
+                        ensure!(
+                            names.declaration(&statement[1..], false)?,
+                            "--emit-c found an incomplete extern declaration"
+                        );
+                        words.clear();
+                        continue;
+                    }
                     if !names.declaration(statement, field)? {
                         ensure!(
                             !alias && !field,

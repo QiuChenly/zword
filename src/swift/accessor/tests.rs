@@ -59,6 +59,10 @@ fn rip(code: &mut Vec<u8>, base: u64, op: &[u8], target: u64) {
 }
 
 fn intel_image() -> MachoMeta {
+    intel_import(false)
+}
+
+fn intel_import(tuple: bool) -> MachoMeta {
     let mut text = Vec::new();
     // The cmp ends one byte after the displacement, at the zero immediate.
     rip(&mut text, CODE, b"\x48\x83\x3d", GOT - 1);
@@ -71,10 +75,13 @@ fn intel_image() -> MachoMeta {
     rip(&mut text, CODE, b"\x48\x8b\x05", CACHE);
     text.extend(b"\x48\x85\xc0\x74\x03\x31\xd2\xc3\x55\x48\x89\xe5");
     rip(&mut text, CODE, b"\x48\x8b\x35", GOT + 16);
+    if tuple {
+        text.extend(b"\x48\x83\xc6\x08");
+    }
     rip(&mut text, CODE, b"\xe8", STUB);
     text.extend(b"\x48\x85\xd2\x5d\x74\x01\xc3");
     rip(&mut text, CODE, b"\x48\x89\x05", CACHE);
-    text.extend(b"\xeb\xdd");
+    text.extend([0xeb, (35 + 12 - (text.len() as i32 + 2)) as u8]);
     let mut stub = Vec::new();
     rip(&mut stub, STUB, b"\xff\x25", GOT + 24);
     let mut reference = vec![9];
@@ -217,6 +224,27 @@ fn imported_argument_requires_an_exact_provider_and_unadjusted_pointer() {
 }
 
 #[test]
+fn empty_tuple_requires_the_metadata_address_point_in_the_helper() {
+    let meta = intel_import(true);
+    let mut table = bindings();
+    // The availability fallback already uses the empty tuple in every case.
+    // Adjusting Swift.Int or passing the unadjusted tuple is not valid.
+    partial(field(&meta, &table));
+    table.imports[2].name = Some("_$sytN".into());
+    partial(field(&intel_image(), &table));
+    let ty = field(&meta, &table);
+    assert_eq!(ty.demangled.as_deref(), Some("Synchronization.Mutex<()>"));
+    let proof = ty.accessor.unwrap();
+    assert_eq!(proof.type_ref, GOT + 16);
+    assert_eq!(proof.metadata_offset, Some(8));
+    for (offset, value) in [(28, 0xc0), (29, 16), (50, 0xdd)] {
+        let mut wrong = meta.clone();
+        wrong.sections[0].data.as_mut().unwrap()[35 + offset] = value;
+        partial(field(&wrong, &table));
+    }
+}
+
+#[test]
 fn shared_accessor_proves_both_the_runtime_lookup_and_the_descriptor() {
     let (meta, table) = arm_image();
     let ty = field(&meta, &table);
@@ -314,6 +342,115 @@ fn record_argument_requires_the_lookup_before_the_constructor() {
     partial(field(&aliased, &table));
     meta.sections[4].data.as_mut().unwrap()[11] = b'_';
     partial(field(&meta, &table));
+}
+
+#[test]
+fn reflection_accessor_requires_closed_tuple_and_composition_nodes() {
+    let check = |arg: &str| {
+        let (mut meta, table) = arm_image();
+        let mut refs = meta.sections[4].data.take().unwrap();
+        refs.truncate(refs.len() - 4); // keep the descriptor and generic-list marker
+        refs.extend_from_slice(arg.as_bytes());
+        refs.extend(b"G\0");
+        meta.sections[4] = section("__swift5_typeref", REF, 0, refs);
+        let length = 7 + arg.len() as u32;
+        meta.sections[5].data.as_mut().unwrap()[4..8].copy_from_slice(&length.to_le_bytes());
+        field(&meta, &table)
+    };
+    for (arg, expected) in [
+        ("yt", "()"),
+        ("Si4left_Si5rightt", "(left: Swift.Int, right: Swift.Int)"),
+        (
+            "1A1P_So8NSObjectCXcSg",
+            "Swift.Optional<__C.NSObject & A.P>",
+        ),
+        ("SaySi_SStG", "Swift.Array<(Swift.Int, Swift.String)>"),
+        ("ScSySiG", "Swift.AsyncStream<Swift.Int>"),
+    ] {
+        let ty = check(arg);
+        assert_eq!(
+            ty.demangled,
+            Some(format!("Synchronization.Mutex<{expected}>")),
+            "{arg}"
+        );
+        assert!(ty.accessor.is_some());
+    }
+    for arg in [
+        "Si1a_Si1at",
+        "Si1__Sit",
+        "1A1P_SaySiGXcSg",           // an array cannot be the superclass
+        "1A1P_1A1PSo8NSObjectCXcSg", // repeated protocol
+        "Si_xt",
+        "Sayx_SiG_SSt", // unconsumed outer generic parameter
+        "ScT_Sit",      // bare Task
+        "ScTySiG",
+        "ScSySiSSG",
+        "ScMySiG",
+        "SiyytG",
+        "Siyt",
+        "Si_t",
+        "Siy",
+        "SiytG",
+        "yyc",
+        "SayxG",
+    ] {
+        partial(check(arg));
+    }
+}
+
+#[test]
+fn nested_nominal_preserves_a_concrete_leaf_without_dropping_outer_arguments() {
+    let resolve = |_, _| Some(("Demo.Box.Inner".to_owned(), DescriptorKind::Value));
+    for (suffix, expected) in [
+        ("y_SSG", Some("Demo.Box.Inner<Swift.String>")),
+        ("y_xG", None),
+        ("yx_SSG", None),
+        ("y__SSG", None),
+    ] {
+        let bytes = [b"\x01\0\0\0\0".as_slice(), suffix.as_bytes()].concat();
+        let name = accessor_type(&bytes, REF, &resolve, false, |name, count| {
+            valid_arity(name, count, false)
+        });
+        assert_eq!(name.as_deref(), expected, "{suffix}");
+    }
+}
+
+#[test]
+fn composition_checks_the_kind_of_each_symbolic_reference() {
+    let (mut meta, table) = arm_image();
+    let contexts = 0x6000;
+    let mut descriptors = vec![0u8; 80];
+    descriptors.extend(b"Demo\0P\0Base\0");
+    for (at, kind, name) in [(0usize, 0, 80), (12, 3, 85), (36, 16, 87)] {
+        descriptors[at] = kind;
+        if at != 0 {
+            descriptors[at + 4..at + 8].copy_from_slice(&(-(at as i32 + 4)).to_le_bytes());
+        }
+        descriptors[at + 8..at + 12].copy_from_slice(&(name - at as i32 - 8).to_le_bytes());
+    }
+    meta.sections
+        .push(section("__const", contexts, 0, descriptors));
+    let mut refs = meta.sections[4].data.take().unwrap();
+    refs.truncate(refs.len() - 4);
+    for (offset, suffix) in [(12, &b"_"[..]), (36, &b"XcSgG\0"[..])] {
+        refs.push(1);
+        let displacement = contexts as i32 + offset - (REF as i32 + refs.len() as i32);
+        refs.extend(displacement.to_le_bytes());
+        refs.extend(suffix);
+    }
+    let length = (refs.len() - 7) as u32; // skip the original accessor and final NUL
+    meta.sections[4] = section("__swift5_typeref", REF, 0, refs);
+    meta.sections[5].data.as_mut().unwrap()[4..8].copy_from_slice(&length.to_le_bytes());
+    assert_eq!(
+        field(&meta, &table).demangled.as_deref(),
+        Some("Synchronization.Mutex<Swift.Optional<Demo.Base & Demo.P>>")
+    );
+    // The names remain identical when the descriptors have incompatible roles.
+    for (at, kind) in [(12, 16), (12, 17), (36, 3), (36, 18)] {
+        let mut wrong = meta.clone();
+        wrong.sections[6].data.as_mut().unwrap()[at] = kind;
+        partial(field(&wrong, &table));
+    }
 }
 
 #[test]

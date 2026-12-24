@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import platform
 import re
+import runpy
 import subprocess
 import sys
 
@@ -35,12 +36,17 @@ def engine_digest(engine):
 def validate_report(report, version, engine):
     """Validate the optional packaging gate against the actual CLI on disk."""
     checks = report.get('checks', {})
-    required = {suite: set(ARCHES) for suite in ('accessors', 'branches', 'cpp', 'cpp-vector', 'storage')}
+    required = {suite: set(ARCHES) for suite in ('accessors', 'branches', 'cpp', 'cpp-vector', 'storage', 'constant-stores')}
     required.update({f'{suite}-{arch}': {arch} for suite in ('swift', 'ivars', 'abi', 'qt') for arch in ARCHES})
     if (report.get('engine') != version or report.get('status') != 'passed'
             or any(r.get('status') != 'passed' for r in checks.values())
             or any(set(checks.get(key, {}).get('targets', {})) != targets for key, targets in required.items())):
         raise ValueError('Studio report is incomplete, failed or for a different engine version')
+    for arch, target in checks['storage']['targets'].items():
+        for deployment in ('15', '13'):
+            validate_composite(target.get(deployment, {}).get('composite'), f'{arch}-{deployment}')
+    for arch, target in checks['constant-stores']['targets'].items():
+        validate_stores(target, arch)
     if report.get('engine_sha256') != engine_digest(engine):
         raise ValueError('Studio report does not match the tested executable')
     if 'baseline' in report:
@@ -149,7 +155,44 @@ def callback_score(folder, arch, log):
             'notify_property_bindings': [read[0] + write[0], 2], 'header_retain_accessors': [read[1] + write[1], 2]}
 
 
+def validate_stores(score, arch):
+    expected = 7 if arch == 'x86_64' else 11
+    bound = 2 if arch == 'x86_64' else 4
+    if (score.get('static_writes') != [expected, 11] or score.get('address_views') != [14, 14]
+            or score.get('side_effect_fallbacks') != [3, 3] or score.get('provider_fallbacks') != [bound, bound]):
+        raise ValueError(f'incomplete constant store evidence for {arch}')
+
+
+def constant_score(folder, arch, log):
+    directory = folder / arch
+    data = json.loads((directory / 'stores.json').read_text())
+    fixture = runpy.run_path(str(SWIFT / 'check_constant_stores.py'))
+    stores = fixture['STORES']
+    hits = set(data['recovered'])
+    providers = {field: sorted(name for name in hits if stores[name][0] == field)
+                 for field in fixture['DESCRIPTORS']}
+    if (data['architecture'] != arch or data['binary_id'] != engine_digest(directory / 'Meter.dylib')
+            or data['recovered'] != sorted(hits) or data['unresolved'] != sorted(stores.keys() - hits)
+            or data['side_effects_preserved'] != sorted(fixture['SIDE_EFFECTS'])
+            or data['provider_fallbacks'] != providers or not all(providers.values())):
+        raise ValueError(f'inconsistent static store records for {arch}')
+    fallback = sum(map(len, providers.values()))
+    score = {'static_writes': [len(hits), len(stores)], 'unresolved': data['unresolved'],
+             'address_views': [data['address_checks'], len(stores) + len(fixture['SIDE_EFFECTS'])],
+             'side_effect_fallbacks': [len(data['side_effects_preserved']), len(fixture['SIDE_EFFECTS'])],
+             'provider_fallbacks': [fallback, fallback]}
+    validate_stores(score, arch)
+    return score
+
+
+def validate_composite(score, tag):
+    if (not isinstance(score, dict) or score.get('mutex_types') != [4, 4]
+            or score.get('wrong_provider_rejected') != [4, 4]):
+        raise ValueError(f'incomplete composite storage evidence for {tag}')
+
+
 def storage_score(folder, arch, log):
+    composite_counts = runpy.run_path(str(SWIFT / 'check_storage.py'))['composite_counts']
     result = {}
     for deployment in ('15', '13'):
         tag = f'{arch}-{deployment}'
@@ -158,8 +201,14 @@ def storage_score(folder, arch, log):
         data = index(folder / tag / 'Project', arch)
         if (resolved, total, matched, count) != (3, 3, 3, 3):
             raise ValueError(f'incomplete storage evidence for {tag}')
+        reported = numbers(log, rf'^{tag} composite mutex (\d+) / (\d+), wrong provider rejected (\d+) / (\d+)$')
+        types, fallback = composite_counts(folder / tag / 'Composite', arch, int(deployment))
+        composite = {'mutex_types': types, 'wrong_provider_rejected': fallback}
+        validate_composite(composite, tag)
+        if reported != types + fallback:
+            raise ValueError(f'inconsistent composite storage log for {tag}')
         result[deployment] = {'mutex_types': [resolved, total], 'storage': [matched, count],
-                              'methods': swift_methods(data)}
+                              'methods': swift_methods(data), 'composite': composite}
         if deployment == '13':
             rejected = numbers(log, rf'^{arch} unexpected provider rejected (\d+) / (\d+)$')
             if rejected != [3, 3]:
@@ -413,6 +462,8 @@ def verify(args):
     check('cpp-vector', ARCHES, [FIXTURES / 'cpp_recovery/check_vector.py', engine, root / 'cpp-vector'],
           vector_score)
     check('storage', ARCHES, [SWIFT / 'check_storage.py', engine, root / 'storage'], storage_score)
+    check('constant-stores', ARCHES, [SWIFT / 'check_constant_stores.py', engine, root / 'constant-stores'],
+          constant_score)
     for arch in ARCHES:
         swift, ivars, qt = (f'{suite}-{arch}' for suite in ('swift', 'ivars', 'qt'))
         check(swift, [arch], [SWIFT / 'check.py', engine, root / swift, '--arch', arch,

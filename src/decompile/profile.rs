@@ -583,6 +583,16 @@ impl PassSet {
     /// holds, the entry register, or the unknown (`explicit_returns`).
     /// Selected, over bit 105, by a graph with two return instructions.
     pub const EXPLICIT_RETURNS: Self = Self(1 << 111);
+    /// Bit 80. Source-level rendering of standard Objective-C and Swift
+    /// application entry points (`objc_source`, docs/pseudocode-semantics.md
+    /// "Objective-C and Swift source rendering"): a recognized AppKit or
+    /// UIKit startup entry prints source-level Objective-C statements, with
+    /// the `extern` declarations of the Swift globals it writes above the
+    /// function, typed from observed class references, selectors and Swift
+    /// metadata and from the built-in SDK declaration table. Selected by
+    /// semantic profile bit 89 for Mach-O x86_64 and AArch64 graphs only.
+    /// Archived profiles keep their old text.
+    pub const OBJC_SOURCE: Self = Self(1 << 80);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -860,6 +870,13 @@ impl SemanticProfile {
     /// message twin (offset 0x200000) of a native row.
     pub(crate) const fn renders_objc_messages(&self) -> bool {
         self.passes.contains(PassSet::OBJC_MESSAGES)
+    }
+
+    /// Whether standard Objective-C and Swift application entries render at
+    /// source level: the Objective-C source twin (semantic bit 89) of a
+    /// native row, selected for Mach-O x86_64 and AArch64 graphs.
+    pub(crate) const fn renders_objc_source(&self) -> bool {
+        self.passes.contains(PassSet::OBJC_SOURCE)
     }
 
     /// Whether constant addresses print as the strings and data names they
@@ -1814,6 +1831,15 @@ pub(crate) const ITANIUM_NAMES_PROFILE_OFFSET: ProfileId = 1 << 98;
 /// over bit 105 on the rows that take it, and changes only the text of a
 /// function some of whose returns show a value and some none.
 pub(crate) const EXPLICIT_RETURNS_PROFILE_OFFSET: ProfileId = 1 << 99;
+/// Bit 89: source-level rendering of standard Objective-C and Swift
+/// application entry points (`PassSet::OBJC_SOURCE`, `objc_source`). It was
+/// the bit reserved after the unassigned bit 88. It is a lazy twin of every
+/// row, and `select_rendering` keeps it only for Mach-O x86_64 and AArch64
+/// graphs, so every other graph keeps its earlier profile, cache key and
+/// text. `current()` carries it, which gives new Mach-O x86_64 and AArch64
+/// artifacts a new semantic profile id and cache key: a manifest written
+/// before this layer does not match and is never served as current text.
+pub(crate) const OBJC_SOURCE_PROFILE_OFFSET: ProfileId = 1 << 89;
 const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
 /// Bit 116: argument evidence across ARM32 calls, over every layer of an
 /// ARM32 graph.
@@ -1895,7 +1921,8 @@ const RENDERING_OFFSETS: ProfileId = EXPRESSION_OFFSETS
     | FORWARDED_POINTERS_PROFILE_OFFSET
     | ARM32_APCS_FRAMES_PROFILE_OFFSET
     | ITANIUM_NAMES_PROFILE_OFFSET
-    | EXPLICIT_RETURNS_PROFILE_OFFSET;
+    | EXPLICIT_RETURNS_PROFILE_OFFSET
+    | OBJC_SOURCE_PROFILE_OFFSET;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -2652,6 +2679,9 @@ fn lazy_twin_shared(
         if lazy & EXPLICIT_RETURNS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::EXPLICIT_RETURNS);
         }
+        if lazy & OBJC_SOURCE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::OBJC_SOURCE);
+        }
         if lazy & SCALAR_FLOATS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::SCALAR_FLOATS);
         }
@@ -2793,6 +2823,16 @@ fn without_objc_messages(base: &'static SemanticProfile) -> &'static SemanticPro
     with_offsets(base, 0, OBJC_MESSAGES_PROFILE_OFFSET)
 }
 
+/// The Objective-C source-rendering twin of a native profile; any other
+/// profile as it is.
+pub(crate) fn with_objc_source(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, OBJC_SOURCE_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_objc_source(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, OBJC_SOURCE_PROFILE_OFFSET)
+}
+
 /// The constant-literal twin of a native profile (`literals`); any other
 /// profile as it is.
 pub(crate) fn with_constant_literals(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -2924,7 +2964,9 @@ pub(crate) fn callee_reader(base: &'static SemanticProfile) -> &'static Semantic
     with_offsets(
         base,
         0,
-        CALLEE_TYPES_PROFILE_OFFSET | EXPLICIT_RETURNS_PROFILE_OFFSET,
+        CALLEE_TYPES_PROFILE_OFFSET
+            | EXPLICIT_RETURNS_PROFILE_OFFSET
+            | OBJC_SOURCE_PROFILE_OFFSET,
     )
 }
 
@@ -3999,7 +4041,9 @@ pub(crate) fn before_exact_division() -> &'static SemanticProfile {
 pub(crate) fn before_frame_index_aliases() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (FRAME_INDEX_ALIASES_PROFILE_OFFSET - 1),
+        RENDERING_OFFSETS
+            & (FRAME_INDEX_ALIASES_PROFILE_OFFSET - 1)
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4024,7 +4068,9 @@ pub(crate) fn bits_from_90() -> Vec<(u32, &'static SemanticProfile, &'static Sem
 pub(crate) fn before_float_result_calls() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (FLOAT_RESULT_CALLS_PROFILE_OFFSET - 1),
+        RENDERING_OFFSETS
+            & (FLOAT_RESULT_CALLS_PROFILE_OFFSET - 1)
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4033,7 +4079,9 @@ pub(crate) fn before_float_result_calls() -> &'static SemanticProfile {
 pub(crate) fn before_pair_result_calls() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (PAIR_RESULT_CALLS_PROFILE_OFFSET - 1),
+        RENDERING_OFFSETS
+            & (PAIR_RESULT_CALLS_PROFILE_OFFSET - 1)
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4057,7 +4105,8 @@ pub(crate) fn before_repeated_tail_jumps() -> &'static SemanticProfile {
             & !FORWARDED_POINTERS_PROFILE_OFFSET
             & !ARM32_APCS_FRAMES_PROFILE_OFFSET
             & !ITANIUM_NAMES_PROFILE_OFFSET
-            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4075,7 +4124,8 @@ pub(crate) fn before_mixed_tail_jumps() -> &'static SemanticProfile {
             & !FORWARDED_POINTERS_PROFILE_OFFSET
             & !ARM32_APCS_FRAMES_PROFILE_OFFSET
             & !ITANIUM_NAMES_PROFILE_OFFSET
-            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4093,7 +4143,8 @@ pub(crate) fn before_forwarded_floats() -> &'static SemanticProfile {
             & !FORWARDED_POINTERS_PROFILE_OFFSET
             & !ARM32_APCS_FRAMES_PROFILE_OFFSET
             & !ITANIUM_NAMES_PROFILE_OFFSET
-            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4146,7 +4197,8 @@ pub(crate) fn before_unwind_owners() -> &'static SemanticProfile {
             & !FORWARDED_POINTERS_PROFILE_OFFSET
             & !ARM32_APCS_FRAMES_PROFILE_OFFSET
             & !ITANIUM_NAMES_PROFILE_OFFSET
-            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4177,7 +4229,8 @@ pub(crate) fn before_frame_cursors() -> &'static SemanticProfile {
             & !FORWARDED_POINTERS_PROFILE_OFFSET
             & !ARM32_APCS_FRAMES_PROFILE_OFFSET
             & !ITANIUM_NAMES_PROFILE_OFFSET
-            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET
+            & !OBJC_SOURCE_PROFILE_OFFSET,
         0,
     )
 }
@@ -4472,10 +4525,23 @@ pub(crate) fn before_itanium_names() -> &'static SemanticProfile {
 }
 
 /// The dispatcher before bit 99: a function with a result may print
-/// `return;`.
+/// `return;`. It also lacks the Objective-C source-rendering layer (bit 89)
+/// that `current()` carries above it, so every dispatcher of the chain
+/// through this one keeps its frozen id.
 #[cfg(test)]
 pub(crate) fn before_explicit_returns() -> &'static SemanticProfile {
-    with_offsets(current(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
+    with_offsets(
+        current(),
+        0,
+        EXPLICIT_RETURNS_PROFILE_OFFSET | OBJC_SOURCE_PROFILE_OFFSET,
+    )
+}
+
+/// The dispatcher before the Objective-C source-rendering layer (bit 89):
+/// the profile of the same graph before the layer.
+#[cfg(test)]
+pub(crate) fn before_objc_source() -> &'static SemanticProfile {
+    with_offsets(current(), 0, OBJC_SOURCE_PROFILE_OFFSET)
 }
 
 #[cfg(test)]
@@ -4659,8 +4725,10 @@ fn ssa_provenance_candidate(
 // ARM32 keep the ARM operand bits 82 to 87, only PE i386 and ARM32 the
 // argument-slots bit, and only x86-64 and PE i386 the named-objects bit.
 // Only ELF x86-64 keeps the unwind-owners bit, whose rules read ELF unwind
-// rows. Bit 105 depends on the selected row, including when a sweep uses
-// an earlier dispatcher than a single-function request.
+// rows. Bit 89 (source-level Objective-C and Swift entries) applies to
+// Mach-O x86_64 and AArch64 graphs. Bit 105 depends on the selected row,
+// including when a sweep uses an earlier dispatcher than a single-function
+// request.
 fn select_rendering(
     base: &'static SemanticProfile,
     requested: ProfileId,
@@ -4680,6 +4748,12 @@ fn select_rendering(
             && super::emit_text::scalar_float::candidate(graph)
         {
             x64 | SCALAR_FLOATS_PROFILE_OFFSET
+        } else {
+            x64
+        };
+        // Source-level Objective-C and Swift rendering: Mach-O x86_64 only.
+        let x64 = if graph.format == "macho" {
+            x64 | OBJC_SOURCE_PROFILE_OFFSET
         } else {
             x64
         };
@@ -4762,7 +4836,20 @@ fn select_rendering(
         } else {
             0
         };
-        EXPRESSION_OFFSETS | ARM_OPERAND_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS | calls
+        // Source-level Objective-C and Swift rendering: Mach-O AArch64 only.
+        let objc_source = if crate::aarch64::is_aarch64(&graph.architecture)
+            && graph.format == "macho"
+        {
+            OBJC_SOURCE_PROFILE_OFFSET
+        } else {
+            0
+        };
+        EXPRESSION_OFFSETS
+            | ARM_OPERAND_OFFSETS
+            | TAIL_JUMP_OFFSETS
+            | POINTER_SLOT_OFFSETS
+            | calls
+            | objc_source
     } else if graph.architecture == "i386" {
         let slots = if graph.format == "pe" {
             SLOT_TYPE_OFFSETS
@@ -6992,22 +7079,29 @@ mod tests {
     }
 
     /// Bit 99 over `prior`, where `selected`, and nothing new elsewhere.
+    /// `prior` is the dispatcher before bit 99 without the Objective-C
+    /// source layer (bit 89) that `current()` carries too; the layer is
+    /// added on the side that carries bit 89.
     fn assert_explicit_return_layer(
         prior: &SemanticProfile,
         fresh: &SemanticProfile,
         selected: bool,
     ) {
-        if !selected {
-            assert_eq!(prior, fresh);
-            return;
-        }
-        assert_eq!(prior.id & (1 << 99), 0);
-        assert_eq!(prior.passes.0 & (1 << 111), 0);
         let mut expected = *prior;
-        expected.id |= 1 << 99;
-        expected.passes = expected.passes.union(PassSet(1 << 111));
+        if fresh.renders_objc_source() {
+            expected.id |= OBJC_SOURCE_PROFILE_OFFSET;
+            expected.passes = expected.passes.union(PassSet::OBJC_SOURCE);
+        }
+        if selected {
+            assert_eq!(prior.id & (1 << 99), 0);
+            assert_eq!(prior.passes.0 & (1 << 111), 0);
+            expected.id |= 1 << 99;
+            expected.passes = expected.passes.union(PassSet(1 << 111));
+        }
         assert_eq!(*fresh, expected);
-        assert!(fresh.has_explicit_returns() && fresh.has_ssa_provenance());
+        if selected {
+            assert!(fresh.has_explicit_returns() && fresh.has_ssa_provenance());
+        }
     }
 
     /// Bit 99 is chosen, over bit 105, for a graph with two return
@@ -7022,7 +7116,10 @@ mod tests {
         assert_eq!(bit, 1 << 99);
         assert_eq!(PassSet::EXPLICIT_RETURNS, PassSet(1 << 111));
         let prior = before_explicit_returns();
-        assert_eq!(current().id, prior.id | bit);
+        assert_eq!(
+            current().id,
+            prior.id | bit | OBJC_SOURCE_PROFILE_OFFSET
+        );
         assert_explicit_return_layer(prior, current(), true);
         // A caller that took the bit and one that did not read their
         // callees under one profile, the one the profile before read
@@ -7043,8 +7140,16 @@ mod tests {
             before_arm32_apcs_frames().id | ARM32_APCS_FRAMES_PROFILE_OFFSET,
             before_itanium_names().id
         );
-        // The layer asks the callee source nothing.
+        // The layer asks the callee source nothing; the Objective-C source
+        // layer (bit 89), which current() also carries, asks Swift answers
+        // of its own.
         assert_eq!(
+            super::super::callees::source_digest_for_profile(
+                without_objc_source(&with_offsets(current(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)).id
+            ),
+            super::super::callees::source_digest_for_profile(prior.id)
+        );
+        assert_ne!(
             super::super::callees::source_digest_for_profile(current().id),
             super::super::callees::source_digest_for_profile(prior.id)
         );
@@ -7158,7 +7263,7 @@ mod tests {
             // Bit 98 adds nothing to an ARM32 graph.
             let chosen = for_graph(before_itanium_names(), body);
             assert_eq!(
-                for_graph(current(), body),
+                without_objc_source(for_graph(current(), body)),
                 for_graph(before_explicit_returns(), body)
             );
             if body.architecture == "arm" {
@@ -7460,9 +7565,17 @@ mod tests {
             super::super::callees::source_digest_for_profile(prior.id)
         );
         // Bit 99 over it asks nothing more: one identity for a callee
-        // whichever of its callers took bit 99.
+        // whichever of its callers took bit 99. The Objective-C source
+        // layer (bit 89), which current() carries too, asks the callee
+        // source its own Swift answers.
         assert_eq!(
-            super::super::callees::source_digest_for_profile(current().id),
+            super::super::callees::source_digest_for_profile(
+                without_objc_source(&with_offsets(current(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)).id
+            ),
+            super::super::callees::source_digest_for_profile(named.id)
+        );
+        assert_ne!(
+            super::super::callees::source_digest_for_profile(with_objc_source(named).id),
             super::super::callees::source_digest_for_profile(named.id)
         );
         assert_eq!(callee_reader(current()), without_callee_types(named));
@@ -7511,7 +7624,16 @@ mod tests {
                         || architecture != "x86_64"
                         || !framed
                     {
-                        assert_eq!(selected, previous, "{context}");
+                        // Mach-O x86_64/aarch64 gains the Objective-C source
+                        // layer (bit 89) over the previous selection.
+                        let mut expected = *previous;
+                        if format == "macho"
+                            && matches!(architecture, "x86_64" | "aarch64")
+                        {
+                            expected.id |= OBJC_SOURCE_PROFILE_OFFSET;
+                            expected.passes = expected.passes.union(PassSet::OBJC_SOURCE);
+                        }
+                        assert_eq!(*selected, expected, "{context}");
                         assert!(!selected.has_itanium_names(), "{context}");
                         continue;
                     }
@@ -7994,7 +8116,10 @@ mod tests {
         assert_eq!(wide, framed | (1 << 97));
         let returned = before_explicit_returns().id;
         assert_eq!(returned, wide | (1 << 98));
-        assert_eq!(current().id, returned | (1 << 99));
+        assert_eq!(
+            current().id,
+            returned | (1 << 99) | OBJC_SOURCE_PROFILE_OFFSET
+        );
         assert_eq!(profile(forwarded), Some(before_forwarded_pointers()));
         assert_eq!(profile(forwarded | 1 << 88), None);
         assert_eq!(id_json(forwarded), format!("\"{forwarded}\""));
@@ -8065,7 +8190,8 @@ mod tests {
         // Bit 86 shows the registers an ARM32 supervisor call may read.
         // Bit 87 shows a return through another value as an indirect jump.
         // Bit 88 is never defined (the tests probe it as an id without a
-        // profile), and bit 89 is reserved and unused.
+        // profile), and bit 89 is the Objective-C source-rendering layer
+        // (Mach-O x86_64 and AArch64 graphs only).
         // Bits 97, 98 and 99 are assigned: bit 97 lifts the APCS frames and
         // profiling calls of ARM32 ELF code, bit 98 prints Itanium C++ names
         // decoded in full on ELF x86-64, and bit 99 states the return
@@ -9782,6 +9908,9 @@ mod tests {
             ARM32_APCS_FRAMES_PROFILE_OFFSET,
             ITANIUM_NAMES_PROFILE_OFFSET,
             EXPLICIT_RETURNS_PROFILE_OFFSET,
+            // The Objective-C source-rendering layer (Mach-O x86_64 and
+            // AArch64 only), at the bit formerly reserved beside bit 88.
+            OBJC_SOURCE_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -9890,6 +10019,11 @@ mod tests {
         combinations.extend([
             UNWIND_OWNERS_PROFILE_OFFSET,
             x64 | UNWIND_OWNERS_PROFILE_OFFSET,
+            // The Objective-C source-rendering layer (Mach-O x86_64 and
+            // AArch64 graphs only), alone and over the x86-64 layers.
+            OBJC_SOURCE_PROFILE_OFFSET,
+            x64 | OBJC_SOURCE_PROFILE_OFFSET,
+            x64 | X64_REACH_OFFSETS | TAIL_JUMP_OFFSETS | OBJC_SOURCE_PROFILE_OFFSET,
             x64 | TAIL_JUMP_OFFSETS | UNWIND_OWNERS_PROFILE_OFFSET,
             // The x86-64 graphs of the current profile: PE and Mach-O, then ELF.
             x64 | X64_REACH_OFFSETS | TAIL_JUMP_OFFSETS,
@@ -10603,6 +10737,10 @@ mod tests {
                 assert_eq!(
                     twin.has_explicit_returns(),
                     lazy & EXPLICIT_RETURNS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.renders_objc_source(),
+                    lazy & OBJC_SOURCE_PROFILE_OFFSET != 0
                 );
                 assert_eq!(
                     twin.has_scalar_floats(),
@@ -11372,7 +11510,10 @@ mod tests {
             before_itanium_names().id | ITANIUM_NAMES_PROFILE_OFFSET
         );
         assert_eq!(profile(returned.id), Some(returned));
-        assert_eq!(current().id, returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET);
+        assert_eq!(
+            current().id,
+            returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET | OBJC_SOURCE_PROFILE_OFFSET
+        );
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             words.passes,
@@ -11621,7 +11762,10 @@ mod tests {
         assert_explicit_return_layer(returned, current(), true);
         assert_eq!(
             current().passes,
-            returned.passes.union(PassSet::EXPLICIT_RETURNS)
+            returned
+                .passes
+                .union(PassSet::EXPLICIT_RETURNS)
+                .union(PassSet::OBJC_SOURCE)
         );
         let only = with_string_slots(before_code_addresses());
         assert!(

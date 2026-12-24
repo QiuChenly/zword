@@ -213,6 +213,28 @@ fn classify(
             "the receiver's superclass chain leaves the image before an implementation".to_owned(),
         )),
     };
+    // An instance whose declared class may hold a subclass instance (a
+    // Swift global's static type, a message result declared as the class
+    // pointer): the lookup starts at that class, and an implementation in a
+    // subclass of it may be the one the receiver has.
+    let declared_instance = |class: &str, how: &str| {
+        if implementation.class_method {
+            return None;
+        }
+        match classes.lookup(class, false, &send.selector) {
+            Lookup::Found(found) if found == imp => Some((RECEIVER_CLASS_KNOWN, how.to_owned())),
+            lookup => {
+                if classes.is_subclass(&implementation.class, class) {
+                    Some((
+                        RECEIVER_CLASS_KNOWN,
+                        format!("may be a {}, a subclass of {class}", implementation.class),
+                    ))
+                } else {
+                    reached(lookup, "")
+                }
+            }
+        }
+    };
     match &send.receiver {
         Receiver::Unknown => Some((
             SELECTOR_ONLY,
@@ -245,6 +267,51 @@ fn classify(
                 &format!("instance method lookup from {class}, the allocated class"),
             )
         }
+        // An allocated instance of a Swift metadata type: an instance of
+        // exactly that class, unless the class in the image overrides
+        // allocation.
+        Receiver::AllocatedFromMetadata { class, .. } => {
+            if implementation.class_method {
+                return None;
+            }
+            let overrides = ["alloc", "allocWithZone:"]
+                .iter()
+                .any(|selector| matches!(classes.lookup(class, true, selector), Lookup::Found(_)));
+            if overrides {
+                return Some((
+                    SELECTOR_ONLY,
+                    format!("{class} or a superclass in the image overrides +alloc"),
+                ));
+            }
+            reached(
+                classes.lookup(class, false, &send.selector),
+                &format!("instance method lookup from {class}, the allocated Swift type"),
+            )
+        }
+        // An instance loaded from a Swift global carries the global's
+        // static class type; a subclass instance may be stored there.
+        Receiver::SwiftGlobal { class, .. } => declared_instance(
+            class,
+            &format!("lookup from {class}, the Swift global's type"),
+        ),
+        // An instance loaded from an SDK global object pointer (`NSApp` is
+        // `NSApplication *`): the SDK type is the static class; the object
+        // may be a subclass instance.
+        Receiver::GlobalInstance { class, .. } => declared_instance(
+            class,
+            &format!("lookup from {class}, an SDK global's type"),
+        ),
+        // A class object loaded from a Swift global of metatype `X.Type`.
+        Receiver::SwiftGlobalClass { class, .. } => reached(
+            classes.lookup(class, true, &send.selector),
+            &format!("class method lookup from {class}, the Swift global's type"),
+        ),
+        // The result of `-init...` or a class factory method declared to
+        // return the class pointer; `-init` may return another class.
+        Receiver::MessageInstance { class, .. } => declared_instance(
+            class,
+            &format!("lookup from {class}, the message result's class"),
+        ),
         Receiver::SelfOf {
             class,
             class_method,

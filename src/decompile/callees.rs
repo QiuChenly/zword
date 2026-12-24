@@ -152,6 +152,9 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let forwarded = semantic.has_forwarded_pointers();
     // Bit 98 asks `CalleeSource::itanium_name`.
     let itanium = semantic.has_itanium_names();
+    // Bit 89 asks `CalleeSource::data_swift_type`, `swift_type_metadata`
+    // and `data_swift_global` for the Objective-C source layer.
+    let objc_source = semantic.renders_objc_source();
     if !coverage
         && !evidence
         && !code_addresses
@@ -169,10 +172,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !extended
         && !forwarded
         && !itanium
+        && !objc_source
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 19]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 20]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -201,6 +205,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 extended,
                 forwarded,
                 itanium,
+                objc_source,
             ],
         ))
         .or_insert_with(|| {
@@ -246,6 +251,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 // name of its own. The bit is not released: v1 to v5
                 // were never in a published build.
                 (itanium, "\0itanium-names/v6"),
+                (objc_source, "\0objc-source/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -865,6 +871,14 @@ pub struct CalleeNames {
     log_strings: StringSections,
     /// Data objects symbol tables name, by address.
     data: InputMap<u64, Box<str>>,
+    /// Swift static types of `data` symbols whose raw symbol is a Swift
+    /// global (`crate::swift_names::global`), by address.
+    data_swift_types: InputMap<u64, Box<str>>,
+    /// The parsed Swift globals of `data_swift_types`, by address.
+    data_swift_globals: InputMap<u64, crate::swift_names::SwiftGlobal>,
+    /// The parsed Swift stored-property offsets (`...vpWvd`) of `data`, by
+    /// address (Objective-C source layer, `CalleeSource::data_swift_field`).
+    data_swift_fields: InputMap<u64, crate::swift_names::SwiftFieldOffset>,
     /// The addresses of `data` (and the slots of `data_slots`) whose
     /// printed name is a mangled Itanium name that printing cut or changed
     /// (`itanium_changed`), ascending: such a name is not decoded
@@ -1476,6 +1490,20 @@ impl StringSections {
 /// the parts of a qualified name and `~` that starts a destructor's part.
 /// Every other character becomes one `_`, so a name from the image can
 /// neither end a comment nor start another token.
+/// Whether a printed name can be the table spelling of a Swift record
+/// (`swift_names::record_display_name`): the metadata-accessor prefix or a
+/// `.forwarder`/`.thunk` suffix spelling before [`c_identifier`] turns the
+/// dots into underscores. Only such names are asked of the raw symbols, so
+/// no ordinary call name pays a demangling.
+pub(super) fn swift_name_prefix_or_display_record(shown: &str) -> bool {
+    shown.starts_with("type_metadata_accessor_for_")
+        || shown.contains("_forwarder")
+        || shown.contains("_thunk_of_")
+        || shown.contains("___allocating_init")
+        || shown.contains("_allocating_init")
+        || shown.contains("_specialized")
+}
+
 pub fn c_identifier(name: &str) -> String {
     c_identifier_of(name, MAX_NAME_BYTES)
 }
@@ -1642,6 +1670,51 @@ pub fn display_name(raw: &str, format: &str) -> String {
     c_identifier(name)
 }
 
+/// The Swift global a table name spells: the raw symbol first (exact),
+/// then the format-stripped name when `table_name` changed it (an ELF
+/// symbol version).
+fn swift_global_symbol(raw: &str, name: &str) -> Option<crate::swift_names::SwiftGlobal> {
+    crate::swift_names::global(raw).or_else(|| {
+        (name != raw)
+            .then(|| crate::swift_names::global(name))
+            .flatten()
+    })
+}
+
+/// Swift static types of data symbols whose raw symbol is a Swift global.
+fn swift_data_types(rows: &[(u64, String)]) -> InputMap<u64, Box<str>> {
+    rows.iter()
+        .filter_map(|(address, raw)| {
+            let global = swift_global_symbol(raw, raw)?;
+            (!global.display_type.is_empty())
+                .then(|| (*address, global.display_type.into_boxed_str()))
+        })
+        .collect()
+}
+
+/// The parsed Swift globals of data symbols whose raw symbol is one.
+fn swift_data_globals(rows: &[(u64, String)]) -> InputMap<u64, crate::swift_names::SwiftGlobal> {
+    rows.iter()
+        .filter_map(|(address, raw)| {
+            let global = swift_global_symbol(raw, raw)?;
+            (!global.display_type.is_empty()).then_some((*address, global))
+        })
+        .collect()
+}
+
+/// The parsed Swift field offsets of data symbols whose raw symbol is one.
+fn swift_data_fields(
+    rows: &[(u64, String)],
+) -> InputMap<u64, crate::swift_names::SwiftFieldOffset> {
+    rows.iter()
+        .filter_map(|(address, raw)| {
+            crate::swift_names::field_offset(raw)
+                .or_else(|| crate::swift_names::field_offset(table_name(raw, "macho")))
+                .map(|field| (*address, field))
+        })
+        .collect()
+}
+
 /// The addresses of the rows whose printed name still starts as a mangled
 /// Itanium name and is not the table's own name: cut at the name bound, or
 /// with a byte that is no identifier's written `_`. Ascending.
@@ -1754,6 +1827,9 @@ impl CalleeNames {
                 .collect(),
             itanium_data_changed: itanium_changed(&rows, &names, format),
             data: rows.iter().map(|row| row.0).zip(names).collect(),
+            data_swift_types: swift_data_types(&rows),
+            data_swift_globals: swift_data_globals(&rows),
+            data_swift_fields: swift_data_fields(&rows),
             ..Self::default()
         }
     }
@@ -3490,6 +3566,22 @@ impl CalleeNames {
         }
         name
     }
+
+    /// The function or slot entry a naming query (`swift_name`,
+    /// `swift_record_name`) answers for: a table entry with its own raw
+    /// symbol whose printed name (or C identifier form) is `shown`.
+    fn swift_table_entry(&self, which: calls::TableName, shown: &str) -> Option<&Entry> {
+        let entry = match which {
+            calls::TableName::Function(address) => self.functions.get(&address)?,
+            calls::TableName::Slot(slot) => self.slots.get(&slot)?,
+            calls::TableName::Data(_) | calls::TableName::DataSlot(_) => return None,
+        };
+        if !entry.source.defines() || entry.raw().is_empty() {
+            return None;
+        }
+        // Answer only for the name this source prints for the entry.
+        (entry.name() == shown || c_identifier(entry.name()) == shown).then_some(entry)
+    }
 }
 
 /// Targets outside a dyld image resolved on demand and remembered.
@@ -3862,6 +3954,65 @@ impl CalleeSource for CalleeNames {
 
     fn objc_class_ref(&self, slot: u64) -> Option<String> {
         self.objc_classes.get(&slot).map(|class| class.to_string())
+    }
+
+    fn data_swift_type(&self, address: u64) -> Option<String> {
+        self.data_swift_types
+            .get(&address)
+            .map(|swift_type| swift_type.to_string())
+    }
+
+    fn data_swift_global(&self, address: u64) -> Option<crate::swift_names::SwiftGlobal> {
+        self.data_swift_globals.get(&address).cloned()
+    }
+
+    fn data_swift_field(&self, address: u64) -> Option<crate::swift_names::SwiftFieldOffset> {
+        self.data_swift_fields.get(&address).cloned()
+    }
+
+    fn data_address_named(&self, name: &str) -> Option<u64> {
+        let symbol = name.strip_prefix('&').unwrap_or(name);
+        let symbol = symbol.trim();
+        self.data
+            .iter()
+            .find_map(|(address, raw)| (raw.as_ref() == symbol).then_some(*address))
+    }
+
+    fn swift_name(&self, which: calls::TableName, shown: &str) -> Option<String> {
+        let entry = self.swift_table_entry(which, shown)?;
+        let raw = entry.raw();
+        crate::swift_names::function_display_name(raw)
+            .filter(|named| named != shown && c_identifier(named) == *named)
+    }
+
+    fn slot_entry(&self, slot: u64) -> Option<(String, bool)> {
+        let entry = self.slots.get(&slot)?;
+        Some((entry.name().to_owned(), entry.source.inferred()))
+    }
+
+    fn swift_record_name(&self, which: calls::TableName, shown: &str) -> Option<String> {
+        let entry = self.swift_table_entry(which, shown)?;
+        let raw = entry.raw();
+        crate::swift_names::record_display_name(raw)
+            .filter(|named| named != shown && c_identifier(named) == *named)
+    }
+
+    fn import_pointer_class(&self, slot: u64) -> Option<String> {
+        let pointer = self.import_pointers.get(&slot)?;
+        let declared = super::objc_api::global(&pointer.name)?;
+        super::objc_api::is_known_type(declared.returns.strip_suffix(" *")?.trim())
+            .then(|| declared.returns.to_string())
+    }
+
+    fn swift_type_metadata(&self, function: u64) -> Option<String> {
+        let entry = self.functions.get(&function)?;
+        if !entry.raw().is_empty()
+            && let Some(metadata) = crate::swift_names::metadata_accessor(entry.raw())
+        {
+            return Some(metadata.type_path);
+        }
+        crate::swift_names::metadata_accessor_display(entry.name())
+            .map(|metadata| metadata.type_path)
     }
 
     fn argument_reads(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u32> {
@@ -6598,6 +6749,9 @@ impl Builder {
                 .collect()
         };
         let data_names = display(&self.data);
+        let data_swift_types = swift_data_types(&self.data);
+        let data_swift_globals = swift_data_globals(&self.data);
+        let data_swift_fields = swift_data_fields(&self.data);
         let data_slot_names = display(&self.data_slots);
         let itanium_data_changed = itanium_changed(&self.data, &data_names, &format);
         let itanium_data_slots_changed =
@@ -6738,6 +6892,9 @@ impl Builder {
             dyld: None,
             dyld_resolved: Mutex::default(),
             data: named(self.data, data_names),
+            data_swift_types,
+            data_swift_globals,
+            data_swift_fields,
             itanium_data_changed,
             itanium_data_slots_changed,
             itanium_census: OnceLock::new(),

@@ -3611,6 +3611,51 @@ mod callee_log {
         /// answer of its own, in the order of the forms, so that a replay
         /// answers every question of the run as the source did.
         itanium_names: BTreeMap<(u8, u64), Vec<(String, String)>>,
+        /// `CalleeSource::data_swift_type` answers (the Objective-C source
+        /// layer, semantic bit 89), by data address: the Swift static type
+        /// of a Swift global symbol. Written after the Itanium names, which
+        /// are then written even when empty, only when there is one.
+        data_swift_types: BTreeMap<u64, String>,
+        /// `CalleeSource::swift_type_metadata` answers (the Objective-C
+        /// source layer), by metadata accessor function address: the Swift
+        /// type path the accessor returns metadata for. Written after the
+        /// Swift data types, which are then written even when empty, only
+        /// when there is one.
+        swift_metadata: BTreeMap<u64, String>,
+        /// `CalleeSource::data_swift_global` answers (the Objective-C
+        /// source layer), by data address: the module, member and static
+        /// type of a Swift global symbol, as `module\0member\0display_type`.
+        /// Written after the Swift metadata answers, which are then written
+        /// even when empty, only when there is one.
+        data_swift_globals: BTreeMap<u64, String>,
+        /// `CalleeSource::swift_name` answers (the Objective-C source
+        /// layer), by the kind and key of the table name (`TableName::parts`):
+        /// the printed name asked about and its readable Swift identifier,
+        /// as the Itanium-name section holds them. Written after the Swift
+        /// global answers, which are then written even when empty, only when
+        /// there is one.
+        swift_names: BTreeMap<(u8, u64), Vec<(String, String)>>,
+        /// `CalleeSource::import_pointer_class` answers (the Objective-C
+        /// source layer), by import pointer slot: the SDK-declared class
+        /// of the global object pointer the import names (`NSApp` ->
+        /// `NSApplication *`). Written after the Swift names; the sections
+        /// before it are written even when empty, only when one of these
+        /// last sections has an answer.
+        import_pointer_classes: BTreeMap<u64, String>,
+        /// `CalleeSource::data_swift_field` answers (the Objective-C source
+        /// layer), by field-offset symbol address: the fields of
+        /// `SwiftFieldOffset` as NUL-separated text.
+        data_swift_fields: BTreeMap<u64, String>,
+        /// `CalleeSource::data_address_named` answers (the Objective-C
+        /// source layer), by the raw data symbol name: its address.
+        data_address_names: BTreeMap<String, u64>,
+        /// `CalleeSource::swift_record_name` answers (the Objective-C
+        /// source layer), by the kind and key of the table name: the
+        /// printed name asked about and its readable record identifier.
+        swift_records: BTreeMap<(u8, u64), Vec<(String, String)>>,
+        /// `CalleeSource::slot_entry` answers (the Objective-C source
+        /// layer), by slot: the demangled spelling and the inferred flag.
+        slot_entries: BTreeMap<u64, String>,
     }
 
     /// `Extension::void_returns`: the callee was asked by its address.
@@ -3656,6 +3701,15 @@ mod callee_log {
                 && self.caller_widths.is_empty()
                 && self.forwarded_pointers.is_empty()
                 && self.itanium_names.is_empty()
+                && self.data_swift_types.is_empty()
+                && self.swift_metadata.is_empty()
+                && self.data_swift_globals.is_empty()
+                && self.swift_names.is_empty()
+                && self.import_pointer_classes.is_empty()
+                && self.data_swift_fields.is_empty()
+                && self.data_address_names.is_empty()
+                && self.swift_records.is_empty()
+                && self.slot_entries.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3678,7 +3732,19 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let itanium = !self.itanium_names.is_empty();
+            // The Swift answers follow the Itanium names at the end of the
+            // extension; the empty sections between stay written for them.
+            let new_swift = !self.import_pointer_classes.is_empty()
+                || !self.data_swift_fields.is_empty()
+                || !self.data_address_names.is_empty()
+                || !self.swift_records.is_empty()
+                || !self.slot_entries.is_empty();
+            let swift = !self.data_swift_types.is_empty()
+                || !self.swift_metadata.is_empty()
+                || !self.data_swift_globals.is_empty()
+                || !self.swift_names.is_empty()
+                || new_swift;
+            let itanium = !self.itanium_names.is_empty() || swift;
             let forwarded = !self.forwarded_pointers.is_empty() || itanium;
             let caller_widths = !self.caller_widths.is_empty() || forwarded;
             let structs = !self.caller_structs.is_empty() || caller_widths;
@@ -3703,7 +3769,7 @@ mod callee_log {
             let second = !self.second_results.is_empty() || closed;
             let helpers = !self.msvc_x64_helpers.is_empty() || second;
             let thunks = !self.pe32_thunks.is_empty() || helpers;
-            let later = !self.unread_results.is_empty() || thunks;
+            let later = !self.unread_results.is_empty() || thunks || swift;
             if !self.objc_arc_registers.is_empty()
                 || !self.guard_dispatch.is_empty()
                 || !self.resource_notes.is_empty()
@@ -3891,6 +3957,62 @@ mod callee_log {
                         push_str(out, spelled);
                     }
                 }
+            }
+            let swift_names_later = !self.swift_names.is_empty() || new_swift;
+            let swift_globals_later = !self.data_swift_globals.is_empty() || swift_names_later;
+            let swift_metadata_later = !self.swift_metadata.is_empty() || swift_globals_later;
+            if swift {
+                push_names(out, &self.data_swift_types, 0);
+            }
+            if swift_metadata_later {
+                push_names(out, &self.swift_metadata, entry);
+            }
+            if swift_globals_later {
+                push_names(out, &self.data_swift_globals, 0);
+            }
+            if swift_names_later {
+                let count: usize = self.swift_names.values().map(Vec::len).sum();
+                push_varint(out, count as u64);
+                for (&(kind, key), forms) in &self.swift_names {
+                    for (shown, respelled) in forms {
+                        out.push(kind);
+                        push_varint(out, zigzag(key.wrapping_sub(entry) as i64));
+                        push_str(out, shown);
+                        push_str(out, respelled);
+                    }
+                }
+            }
+            let slot_later = !self.slot_entries.is_empty();
+            let records_later = !self.swift_records.is_empty() || slot_later;
+            let addresses_later = !self.data_address_names.is_empty() || records_later;
+            let fields_later = !self.data_swift_fields.is_empty() || addresses_later;
+            if !self.import_pointer_classes.is_empty() || fields_later {
+                push_names(out, &self.import_pointer_classes, 0);
+            }
+            if fields_later {
+                push_names(out, &self.data_swift_fields, 0);
+            }
+            if addresses_later {
+                push_varint(out, self.data_address_names.len() as u64);
+                for (name, &address) in &self.data_address_names {
+                    push_str(out, name);
+                    push_varint(out, address);
+                }
+            }
+            if records_later {
+                let count: usize = self.swift_records.values().map(Vec::len).sum();
+                push_varint(out, count as u64);
+                for (&(kind, key), forms) in &self.swift_records {
+                    for (shown, respelled) in forms {
+                        out.push(kind);
+                        push_varint(out, zigzag(key.wrapping_sub(entry) as i64));
+                        push_str(out, shown);
+                        push_str(out, respelled);
+                    }
+                }
+            }
+            if slot_later {
+                push_names(out, &self.slot_entries, 0);
             }
         }
 
@@ -4336,8 +4458,10 @@ mod callee_log {
             let mut itanium_names: BTreeMap<(u8, u64), Vec<(String, String)>> = BTreeMap::new();
             if !input.0.is_empty() {
                 let count = input.count()?;
+                // A zero count is kept only when the Swift answers after
+                // the Itanium names follow it.
                 ensure!(
-                    count != 0,
+                    count != 0 || !input.0.is_empty(),
                     "callee answers have an empty Itanium-name section"
                 );
                 for _ in 0..count {
@@ -4363,6 +4487,168 @@ mod callee_log {
                     forms.push((shown, spelled));
                 }
             }
+            let data_swift_types = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let types = read_keyed(input, 0, Reader::string)?;
+                ensure!(
+                    !types.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty Swift data-type section"
+                );
+                types
+            };
+            let swift_metadata = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let types = read_keyed(input, entry, Reader::string)?;
+                ensure!(
+                    !types.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty Swift metadata section"
+                );
+                types
+            };
+            let data_swift_globals = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let globals = read_keyed(input, 0, Reader::string)?;
+                ensure!(
+                    !globals.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty Swift global section"
+                );
+                for global in globals.values() {
+                    ensure!(
+                        global.split('\0').count() == 3,
+                        "callee answer has an invalid Swift global"
+                    );
+                }
+                globals
+            };
+            let mut swift_names: BTreeMap<(u8, u64), Vec<(String, String)>> = BTreeMap::new();
+            if !input.0.is_empty() {
+                let count = input.count()?;
+                // A zero count is kept only when the Swift answers after
+                // the names follow it.
+                ensure!(
+                    count != 0 || !input.0.is_empty(),
+                    "callee answers have an empty Swift-name section"
+                );
+                for _ in 0..count {
+                    let kind = input.byte()?;
+                    ensure!(kind < 4, "callee answer names an unknown table");
+                    let key = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let shown = input.string()?;
+                    let last = swift_names.last_key_value();
+                    ensure!(
+                        last.is_none_or(|(&name, forms)| {
+                            let form = forms.last().map(|(asked, _)| asked.as_str());
+                            (name, form) < ((kind, key), Some(shown.as_str()))
+                        }),
+                        "callee Swift names are not in table-name order"
+                    );
+                    let respelled = input.string()?;
+                    ensure!(
+                        !respelled.is_empty(),
+                        "callee answers spell a Swift name as the empty text"
+                    );
+                    let forms = swift_names.entry((kind, key)).or_default();
+                    forms.push((shown, respelled));
+                }
+            }
+            let import_pointer_classes = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let types = read_keyed(input, 0, Reader::string)?;
+                ensure!(
+                    !types.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty import-pointer class section"
+                );
+                types
+            };
+            let data_swift_fields = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let fields = read_keyed(input, 0, Reader::string)?;
+                ensure!(
+                    !fields.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty Swift field section"
+                );
+                for text in fields.values() {
+                    let parts: Vec<&str> = text.split('\0').collect();
+                    ensure!(
+                        parts.len() == 8 && matches!(parts[4], "0" | "1"),
+                        "callee answer has an invalid Swift field"
+                    );
+                }
+                fields
+            };
+            let data_address_names = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let count = input.count()?;
+                ensure!(
+                    count != 0 || !input.0.is_empty(),
+                    "callee answers have an empty Swift address section"
+                );
+                let mut names = BTreeMap::new();
+                let mut previous: Option<String> = None;
+                for _ in 0..count {
+                    let name = input.string()?;
+                    ensure!(
+                        previous.as_deref().is_none_or(|last| last < name.as_str()),
+                        "callee Swift addresses are not in name order"
+                    );
+                    let address = input.varint()?;
+                    names.insert(name.clone(), address);
+                    previous = Some(name);
+                }
+                names
+            };
+            let mut swift_records: BTreeMap<(u8, u64), Vec<(String, String)>> = BTreeMap::new();
+            if !input.0.is_empty() {
+                let count = input.count()?;
+                ensure!(
+                    count != 0 || !input.0.is_empty(),
+                    "callee answers have an empty Swift-record section"
+                );
+                for _ in 0..count {
+                    let kind = input.byte()?;
+                    ensure!(kind < 4, "callee answer names an unknown table");
+                    let key = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let shown = input.string()?;
+                    let last = swift_records.last_key_value();
+                    ensure!(
+                        last.is_none_or(|(&name, forms)| {
+                            let form = forms.last().map(|(asked, _)| asked.as_str());
+                            (name, form) < ((kind, key), Some(shown.as_str()))
+                        }),
+                        "callee Swift records are not in table-name order"
+                    );
+                    let respelled = input.string()?;
+                    ensure!(
+                        !respelled.is_empty(),
+                        "callee answers spell a Swift record as the empty text"
+                    );
+                    let forms = swift_records.entry((kind, key)).or_default();
+                    forms.push((shown, respelled));
+                }
+            }
+            let slot_entries = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let entries = read_keyed(input, 0, Reader::string)?;
+                ensure!(
+                    !entries.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty slot-entry section"
+                );
+                for text in entries.values() {
+                    let parts: Vec<&str> = text.split('\0').collect();
+                    ensure!(
+                        parts.len() == 2 && matches!(parts[1], "0" | "1"),
+                        "callee answer has an invalid slot entry"
+                    );
+                }
+                entries
+            };
             let extension = Self {
                 defined_names,
                 name_evidence,
@@ -4401,6 +4687,15 @@ mod callee_log {
                 caller_widths,
                 forwarded_pointers,
                 itanium_names,
+                data_swift_types,
+                swift_metadata,
+                data_swift_globals,
+                swift_names,
+                import_pointer_classes,
+                data_swift_fields,
+                data_address_names,
+                swift_records,
+                slot_entries,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4857,6 +5152,24 @@ mod callee_log {
                             .is_some_and(|p| p.has_itanium_names())),
                 "Itanium name answers require the ELF x86-64 Itanium-names profile"
             );
+            ensure!(
+                log.extension.data_swift_types.is_empty()
+                    && log.extension.swift_metadata.is_empty()
+                    && log.extension.data_swift_globals.is_empty()
+                    && log.extension.swift_names.is_empty()
+                    && log.extension.import_pointer_classes.is_empty()
+                    && log.extension.data_swift_fields.is_empty()
+                    && log.extension.data_address_names.is_empty()
+                    && log.extension.swift_records.is_empty()
+                    && log.extension.slot_entries.is_empty()
+                    || (format == "macho"
+                        && (architecture == "x86_64"
+                            || crate::aarch64::is_aarch64(architecture))
+                        && crate::decompile::profile::profile(profile).is_some_and(|p| {
+                            p.renders_objc_source() || p.renders_objc_messages()
+                        })),
+                "Swift type answers require the Mach-O Objective-C profile"
+            );
             Ok(log)
         }
 
@@ -5062,6 +5375,86 @@ mod callee_log {
 
         fn objc_class_ref(&self, slot: u64) -> Option<String> {
             self.objc_classes.get(&slot).cloned()
+        }
+
+        fn data_swift_type(&self, address: u64) -> Option<String> {
+            self.extension.data_swift_types.get(&address).cloned()
+        }
+
+        fn data_swift_global(&self, address: u64) -> Option<crate::swift_names::SwiftGlobal> {
+            let text = self.extension.data_swift_globals.get(&address)?;
+            let mut parts = text.split('\0');
+            let module = parts.next()?.to_owned();
+            let member = parts.next()?.to_owned();
+            let display_type = parts.next()?.to_owned();
+            parts.next().is_none().then(|| crate::swift_names::SwiftGlobal {
+                c_name: crate::swift_names::c_identifier(&format!("{module}.{member}")),
+                module,
+                member,
+                display_type,
+            })
+        }
+
+        fn swift_type_metadata(&self, function: u64) -> Option<String> {
+            self.extension.swift_metadata.get(&function).cloned()
+        }
+
+        fn swift_name(
+            &self,
+            which: crate::decompile::calls::TableName,
+            shown: &str,
+        ) -> Option<String> {
+            self.extension
+                .swift_names
+                .get(&which.parts())?
+                .iter()
+                .find(|(asked, _)| asked == shown)
+                .map(|(_, respelled)| respelled.clone())
+        }
+
+        fn swift_record_name(
+            &self,
+            which: crate::decompile::calls::TableName,
+            shown: &str,
+        ) -> Option<String> {
+            self.extension
+                .swift_records
+                .get(&which.parts())?
+                .iter()
+                .find(|(asked, _)| asked == shown)
+                .map(|(_, respelled)| respelled.clone())
+        }
+
+        fn slot_entry(&self, slot: u64) -> Option<(String, bool)> {
+            let text = self.extension.slot_entries.get(&slot)?;
+            let (name, inferred) = text.split_once('\0')?;
+            Some((name.to_owned(), inferred == "1"))
+        }
+
+        fn import_pointer_class(&self, slot: u64) -> Option<String> {
+            self.extension.import_pointer_classes.get(&slot).cloned()
+        }
+
+        fn data_swift_field(
+            &self,
+            address: u64,
+        ) -> Option<crate::swift_names::SwiftFieldOffset> {
+            let text = self.extension.data_swift_fields.get(&address)?;
+            let parts: Vec<&str> = text.split('\0').collect();
+            (parts.len() == 8).then(|| crate::swift_names::SwiftFieldOffset {
+                module: parts[0].to_owned(),
+                type_path: parts[1].to_owned(),
+                owner: parts[2].to_owned(),
+                short_name: parts[3].to_owned(),
+                generic: parts[4] == "1",
+                field: parts[5].to_owned(),
+                field_type: parts[6].to_owned(),
+                c_name: parts[7].to_owned(),
+            })
+        }
+
+        fn data_address_named(&self, name: &str) -> Option<u64> {
+            self.extension.data_address_names.get(name).copied()
         }
 
         fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
@@ -5590,6 +5983,134 @@ mod callee_log {
                     .borrow_mut()
                     .objc_classes
                     .insert(slot, class.clone());
+            }
+            answer
+        }
+
+        fn data_swift_type(&self, address: u64) -> Option<String> {
+            let answer = self.inner.data_swift_type(address);
+            if let Some(swift_type) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .data_swift_types
+                    .insert(address, swift_type.clone());
+            }
+            answer
+        }
+
+        fn data_swift_global(&self, address: u64) -> Option<crate::swift_names::SwiftGlobal> {
+            let answer = self.inner.data_swift_global(address);
+            if let Some(global) = &answer {
+                self.log.borrow_mut().extension.data_swift_globals.insert(
+                    address,
+                    format!("{}\0{}\0{}", global.module, global.member, global.display_type),
+                );
+            }
+            answer
+        }
+
+        fn swift_type_metadata(&self, function: u64) -> Option<String> {
+            let answer = self.inner.swift_type_metadata(function);
+            if let Some(swift_type) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .swift_metadata
+                    .insert(function, swift_type.clone());
+            }
+            answer
+        }
+
+        fn swift_name(
+            &self,
+            which: crate::decompile::calls::TableName,
+            shown: &str,
+        ) -> Option<String> {
+            let answer = self.inner.swift_name(which, shown);
+            if let Some(respelled) = &answer {
+                let mut log = self.log.borrow_mut();
+                let forms = log.extension.swift_names.entry(which.parts()).or_default();
+                match forms.binary_search_by(|(asked, _)| asked.as_str().cmp(shown)) {
+                    Ok(at) => forms[at].1.clone_from(respelled),
+                    Err(at) => forms.insert(at, (shown.to_owned(), respelled.clone())),
+                }
+            }
+            answer
+        }
+
+        fn swift_record_name(
+            &self,
+            which: crate::decompile::calls::TableName,
+            shown: &str,
+        ) -> Option<String> {
+            let answer = self.inner.swift_record_name(which, shown);
+            if let Some(respelled) = &answer {
+                let mut log = self.log.borrow_mut();
+                let forms = log.extension.swift_records.entry(which.parts()).or_default();
+                match forms.binary_search_by(|(asked, _)| asked.as_str().cmp(shown)) {
+                    Ok(at) => forms[at].1.clone_from(respelled),
+                    Err(at) => forms.insert(at, (shown.to_owned(), respelled.clone())),
+                }
+            }
+            answer
+        }
+
+        fn slot_entry(&self, slot: u64) -> Option<(String, bool)> {
+            let answer = self.inner.slot_entry(slot);
+            if let Some((name, inferred)) = &answer {
+                self.log.borrow_mut().extension.slot_entries.insert(
+                    slot,
+                    format!("{name}\0{}", u8::from(*inferred)),
+                );
+            }
+            answer
+        }
+
+        fn import_pointer_class(&self, slot: u64) -> Option<String> {
+            let answer = self.inner.import_pointer_class(slot);
+            if let Some(class) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .import_pointer_classes
+                    .insert(slot, class.clone());
+            }
+            answer
+        }
+
+        fn data_swift_field(
+            &self,
+            address: u64,
+        ) -> Option<crate::swift_names::SwiftFieldOffset> {
+            let answer = self.inner.data_swift_field(address);
+            if let Some(field) = &answer {
+                self.log.borrow_mut().extension.data_swift_fields.insert(
+                    address,
+                    format!(
+                        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+                        field.module,
+                        field.type_path,
+                        field.owner,
+                        field.short_name,
+                        u8::from(field.generic),
+                        field.field,
+                        field.field_type,
+                        field.c_name,
+                    ),
+                );
+            }
+            answer
+        }
+
+        fn data_address_named(&self, name: &str) -> Option<u64> {
+            let answer = self.inner.data_address_named(name);
+            if let Some(address) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .data_address_names
+                    .insert(name.to_owned(), address);
             }
             answer
         }
@@ -7227,6 +7748,249 @@ mod callee_log_tests {
                 assert!(CalleeLog::decode(&empty, ENTRY).is_err());
             }
         }
+        Ok(())
+    }
+
+    /// The Objective-C source layer asks the callee source for Swift types,
+    /// Swift globals and readable Swift callable names. A recorded log
+    /// stores those answers (only when there is one) and replays them; only
+    /// a Mach-O Objective-C profile reads them.
+    #[test]
+    fn swift_answers_are_a_record_after_the_itanium_names() -> Result<()> {
+        use crate::decompile::calls::TableName;
+        const ENTRY: u64 = 0x4000;
+        const GLOBAL: u64 = 0x8000;
+        const ACCESSOR: u64 = 0x9000;
+        const IMPORT_SLOT: u64 = 0xa000;
+        const FIELD_ADDRESS: u64 = 0xb000;
+        struct Source;
+        impl CalleeSource for Source {
+            fn data_swift_type(&self, address: u64) -> Option<String> {
+                (address == GLOBAL).then(|| "NSApplication".to_owned())
+            }
+            fn data_swift_global(&self, address: u64) -> Option<crate::swift_names::SwiftGlobal> {
+                (address == GLOBAL).then(|| crate::swift_names::SwiftGlobal {
+                    module: "Module".to_owned(),
+                    member: "app".to_owned(),
+                    display_type: "NSApplication".to_owned(),
+                    c_name: "Module_app".to_owned(),
+                })
+            }
+            fn swift_type_metadata(&self, function: u64) -> Option<String> {
+                (function == ACCESSOR).then(|| "Module.AppDelegate".to_owned())
+            }
+            fn swift_name(&self, which: TableName, shown: &str) -> Option<String> {
+                (which == TableName::Function(ENTRY) && shown == "Module_AppDelegate_show")
+                    .then(|| "AppDelegate_show".to_owned())
+            }
+            fn swift_record_name(&self, which: TableName, shown: &str) -> Option<String> {
+                (which == TableName::Function(ACCESSOR)
+                    && shown == "Module_AppDelegate_typeMetadata")
+                    .then(|| "AppDelegate_typeMetadata".to_owned())
+            }
+            fn slot_entry(&self, slot: u64) -> Option<(String, bool)> {
+                (slot == ENTRY + 0x100)
+                    .then(|| ("Module_AppDelegate_show".to_owned(), false))
+            }
+            fn import_pointer_class(&self, slot: u64) -> Option<String> {
+                (slot == IMPORT_SLOT).then(|| "NSApplication *".to_owned())
+            }
+            fn data_swift_field(
+                &self,
+                address: u64,
+            ) -> Option<crate::swift_names::SwiftFieldOffset> {
+                (address == FIELD_ADDRESS).then(|| crate::swift_names::SwiftFieldOffset {
+                    module: "Module".to_owned(),
+                    type_path: "Module.Box<Module.Item>".to_owned(),
+                    owner: "Box<Item>".to_owned(),
+                    short_name: "Box".to_owned(),
+                    generic: true,
+                    field: "items".to_owned(),
+                    field_type: "Swift.Array<Module.Item>".to_owned(),
+                    c_name: "Box_items".to_owned(),
+                })
+            }
+            fn data_address_named(&self, name: &str) -> Option<u64> {
+                (name == "_$s6Module3appAA0B8DelegateCvp").then_some(GLOBAL)
+            }
+        }
+        let old = profile::before_objc_source();
+        let now = profile::for_graph(profile::current(), &{
+            let mut graph = crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY);
+            graph.format = "macho".to_owned();
+            graph
+        });
+        assert!(now.renders_objc_source());
+        // An earlier profile's log holds no Swift section: the Swift answers
+        // are written only by a Mach-O Objective-C profile.
+        let prefix = Recording::for_profile(&Source, old)
+            .into_log()
+            .encode(ENTRY)?;
+        let recording = Recording::for_profile(&Source, now);
+        assert_eq!(
+            recording.data_swift_type(GLOBAL).as_deref(),
+            Some("NSApplication")
+        );
+        assert_eq!(recording.data_swift_type(GLOBAL + 8), None);
+        assert_eq!(
+            recording.data_swift_global(GLOBAL).map(|global| global.c_name),
+            Some("Module_app".to_owned())
+        );
+        assert_eq!(recording.data_swift_global(GLOBAL + 8), None);
+        assert_eq!(
+            recording.swift_type_metadata(ACCESSOR).as_deref(),
+            Some("Module.AppDelegate")
+        );
+        assert_eq!(recording.swift_type_metadata(ACCESSOR + 4), None);
+        assert_eq!(
+            recording
+                .swift_name(TableName::Function(ENTRY), "Module_AppDelegate_show")
+                .as_deref(),
+            Some("AppDelegate_show")
+        );
+        assert_eq!(
+            recording.swift_name(TableName::Function(ENTRY), "Other"),
+            None
+        );
+        assert_eq!(
+            recording
+                .swift_record_name(
+                    TableName::Function(ACCESSOR),
+                    "Module_AppDelegate_typeMetadata"
+                )
+                .as_deref(),
+            Some("AppDelegate_typeMetadata")
+        );
+        assert_eq!(
+            recording.swift_record_name(TableName::Function(ACCESSOR), "Other"),
+            None
+        );
+        assert_eq!(
+            recording.slot_entry(ENTRY + 0x100),
+            Some(("Module_AppDelegate_show".to_owned(), false))
+        );
+        assert_eq!(recording.slot_entry(ENTRY + 0x104), None);
+        assert_eq!(
+            recording.import_pointer_class(IMPORT_SLOT).as_deref(),
+            Some("NSApplication *")
+        );
+        assert_eq!(recording.import_pointer_class(IMPORT_SLOT + 8), None);
+        assert_eq!(
+            recording.data_swift_field(FIELD_ADDRESS).map(|f| f.c_name),
+            Some("Box_items".to_owned())
+        );
+        assert_eq!(recording.data_swift_field(FIELD_ADDRESS + 8), None);
+        assert_eq!(
+            recording.data_address_named("_$s6Module3appAA0B8DelegateCvp"),
+            Some(GLOBAL)
+        );
+        assert_eq!(recording.data_address_named("missing"), None);
+        let bytes = recording.into_log().encode(ENTRY)?;
+        assert_eq!(&bytes[..prefix.len()], prefix);
+        assert_ne!(bytes.len(), prefix.len());
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.encode(ENTRY)?, bytes);
+        assert_eq!(replay.data_swift_type(GLOBAL).as_deref(), Some("NSApplication"));
+        assert_eq!(
+            replay.swift_type_metadata(ACCESSOR).as_deref(),
+            Some("Module.AppDelegate")
+        );
+        assert_eq!(replay.data_swift_type(GLOBAL + 8), None);
+        assert_eq!(
+            replay.data_swift_global(GLOBAL),
+            Some(crate::swift_names::SwiftGlobal {
+                module: "Module".to_owned(),
+                member: "app".to_owned(),
+                display_type: "NSApplication".to_owned(),
+                c_name: "Module_app".to_owned(),
+            })
+        );
+        assert_eq!(replay.data_swift_global(GLOBAL + 8), None);
+        assert_eq!(replay.swift_type_metadata(ACCESSOR + 4), None);
+        assert_eq!(
+            replay
+                .swift_name(TableName::Function(ENTRY), "Module_AppDelegate_show")
+                .as_deref(),
+            Some("AppDelegate_show")
+        );
+        assert_eq!(
+            replay.swift_name(TableName::Function(ENTRY), "Other"),
+            None
+        );
+        assert_eq!(
+            replay
+                .swift_record_name(
+                    TableName::Function(ACCESSOR),
+                    "Module_AppDelegate_typeMetadata"
+                )
+                .as_deref(),
+            Some("AppDelegate_typeMetadata")
+        );
+        assert_eq!(
+            replay.swift_record_name(TableName::Function(ACCESSOR), "Other"),
+            None
+        );
+        assert_eq!(
+            replay.slot_entry(ENTRY + 0x100),
+            Some(("Module_AppDelegate_show".to_owned(), false))
+        );
+        assert_eq!(replay.slot_entry(ENTRY + 0x104), None);
+        assert_eq!(
+            replay.import_pointer_class(IMPORT_SLOT).as_deref(),
+            Some("NSApplication *")
+        );
+        assert_eq!(replay.import_pointer_class(IMPORT_SLOT + 8), None);
+        assert_eq!(
+            replay.data_swift_field(FIELD_ADDRESS),
+            Some(crate::swift_names::SwiftFieldOffset {
+                module: "Module".to_owned(),
+                type_path: "Module.Box<Module.Item>".to_owned(),
+                owner: "Box<Item>".to_owned(),
+                short_name: "Box".to_owned(),
+                generic: true,
+                field: "items".to_owned(),
+                field_type: "Swift.Array<Module.Item>".to_owned(),
+                c_name: "Box_items".to_owned(),
+            })
+        );
+        assert_eq!(replay.data_swift_field(FIELD_ADDRESS + 8), None);
+        assert_eq!(
+            replay.data_address_named("_$s6Module3appAA0B8DelegateCvp"),
+            Some(GLOBAL)
+        );
+        assert_eq!(replay.data_address_named("missing"), None);
+        // The Mach-O Objective-C profiles read them; no other format,
+        // graph or profile does.
+        for (id, arch, format) in [
+            (now.id, "x86_64", "macho"),
+            (now.id, "aarch64", "macho"),
+            (now.id, "aarch64_ilp32", "macho"),
+            (old.id, "x86_64", "macho"),
+        ] {
+            assert_eq!(
+                CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format)?.encode(ENTRY)?,
+                bytes,
+                "{arch} {format}"
+            );
+        }
+        for (id, arch, format) in [
+            (now.id, "x86_64", "elf"),
+            (now.id, "x86_64", "pe"),
+            (now.id, "aarch64", "elf"),
+            (now.id, "arm", "macho"),
+            (now.id, "i386", "macho"),
+            (profile::before_objc_messages().id, "x86_64", "macho"),
+        ] {
+            assert!(
+                CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_err(),
+                "{arch} {format}"
+            );
+        }
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
+        // A Swift section written as empty with more after it is refused.
+        let mut empty = prefix.clone();
+        empty.push(0);
+        assert!(CalleeLog::decode(&empty, ENTRY).is_err());
         Ok(())
     }
 
@@ -9260,6 +10024,89 @@ mod tests {
         Ok(())
     }
 
+    /// The Objective-C source-rendering layer at semantic profile bit 89
+    /// changes the text of a Mach-O x86_64 or AArch64 function. An artifact
+    /// written before the layer is not served under the current profile:
+    /// its manifest carries the earlier semantic profile and its cache file
+    /// another name. It stays readable under its own profile, and the new
+    /// artifact gets an id of its own. Graphs of other formats and CPUs keep
+    /// their earlier selection, cache key and text.
+    #[test]
+    fn objc_source_layer_gives_mach_o_artifacts_a_new_profile_and_no_stale_hit() -> Result<()> {
+        use crate::decompile::pipeline;
+        use crate::decompile::profile::{self, OBJC_SOURCE_PROFILE_OFFSET};
+
+        assert_eq!(OBJC_SOURCE_PROFILE_OFFSET, 1 << 89);
+        let root = TestStore::new()?;
+        let mut graph = crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY);
+        // The same graph before it is Mach-O: no bit 89 and no new key.
+        let elf_before = profile::for_graph(profile::before_objc_source(), &graph);
+        let elf_now = profile::for_graph(profile::current(), &graph);
+        assert_eq!(elf_now, elf_before);
+        assert!(!elf_now.renders_objc_source());
+
+        graph.format = "macho".to_owned();
+        let before = profile::for_graph(profile::before_objc_source(), &graph);
+        let now = profile::for_graph(profile::current(), &graph);
+        assert_eq!(now.id, before.id | OBJC_SOURCE_PROFILE_OFFSET);
+        assert_eq!(profile::profile(now.id), Some(now));
+        assert_eq!(profile::profile(before.id), Some(before), "before id {:#x}", before.id);
+        assert!(now.renders_objc_source() && !before.renders_objc_source());
+        assert_eq!(now.passes, before.passes.union(profile::PassSet::OBJC_SOURCE));
+        assert_ne!(
+            profile::for_graph(profile::current(), &graph).id,
+            before.id
+        );
+
+        // An artifact saved before the layer, under the old profile.
+        let old_output = pipeline::run(
+            &graph,
+            &pipeline::Context::for_profile(profile::before_objc_source()),
+        );
+        assert_eq!(old_output.profile, before);
+        let old = save_output(&root.0, BINARY_ID, GRAPH_ID, &old_output)?;
+        let lookup = |profile: &SemanticProfile| {
+            cached_decompilation_for_profile(&root.0, BINARY_ID, ENTRY, GRAPH_ID, profile)
+                .map(|hit| hit.map(|saved| saved.artifact_id))
+        };
+        // The current profile does not find the pre-layer artifact.
+        assert_eq!(lookup(now)?, None);
+        assert_eq!(lookup(before)?.as_deref(), Some(old.artifact_id.as_str()));
+        let directory = function_dir(&root.0, BINARY_ID, ENTRY)?;
+        let old_hint = cache_path(&directory, GRAPH_ID, before);
+        let now_hint = cache_path(&directory, GRAPH_ID, now);
+        assert_ne!(old_hint, now_hint);
+        // Hints are written as short `link` symlinks (`publish_cache_entry`)
+        // or regular `.ref` files on filesystems without symlinks. `Path::exists`
+        // follows a symlink to an artifact-relative `id-...` target that does
+        // not resolve here, so check the link itself.
+        let hint_exists = |path: &Path| {
+            let link = path.with_extension("link");
+            path.exists() || link.try_exists().unwrap_or(false) || link.symlink_metadata().is_ok()
+        };
+        assert!(hint_exists(&old_hint), "old hint {}", old_hint.display());
+        assert!(!hint_exists(&now_hint), "now hint {}", now_hint.display());
+        let (_, old_manifest) = read_manifest(&root.0, BINARY_ID, ENTRY, &old.artifact_id)?;
+        assert_eq!(old_manifest.semantic_profile, before.id);
+        assert!(old_manifest.matches_profile(before));
+        assert!(!old_manifest.matches_profile(now));
+
+        // A new run under the current profile gets its own manifest, cache
+        // name and text slot; the old artifact is left as it was.
+        let new_output = pipeline::run(&graph, &pipeline::Context::current());
+        assert_eq!(new_output.profile, now);
+        let new = save_output(&root.0, BINARY_ID, GRAPH_ID, &new_output)?;
+        assert_ne!(new.artifact_id, old.artifact_id);
+        assert_eq!(lookup(now)?.as_deref(), Some(new.artifact_id.as_str()));
+        assert_eq!(lookup(before)?.as_deref(), Some(old.artifact_id.as_str()));
+        let (_, new_manifest) = read_manifest(&root.0, BINARY_ID, ENTRY, &new.artifact_id)?;
+        assert_eq!(new_manifest.semantic_profile, now.id);
+        assert!(new_manifest.matches_profile(now));
+        assert!(!new_manifest.matches_profile(before));
+        assert!(hint_exists(&now_hint));
+        Ok(())
+    }
+
     /// Security review M1: a link planted in place of `functions` or of a
     /// function directory must not receive a semantic pack.
     #[test]
@@ -11250,10 +12097,12 @@ mod tests {
         let now = profile::before_caller_structs();
         assert_eq!(profile::before_loop_counter_names().id ^ now.id, 1 << 108);
         // Bits 93, 94, 97 and 99 ask the callee source nothing; bits 95,
-        // 96 and 98 each ask a question of their own.
+        // 96, 98 and 89 (the Objective-C source layer) each ask a question
+        // of their own.
         assert_eq!(
             profile::current().id ^ now.id,
-            (1 << 93)
+            (1 << 89)
+                | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
                 | (1 << 96)
@@ -12006,6 +12855,8 @@ mod tests {
         // landing pad, caller call-read, guarded clamp and SIMD conversion
         // layers. The ARM32 subtract-to-zero select (62) and Linux exit
         // (59) layers are also part of the current dispatcher.
+        // The Objective-C source layer at bit 89, selected for Mach-O
+        // x86_64 and AArch64 graphs only.
         assert_eq!(
             profile::before_elf_i386_stack_words().id,
             x1.id
@@ -12104,7 +12955,9 @@ mod tests {
         );
         assert_eq!(
             profile::current().id,
-            profile::before_explicit_returns().id | (1 << 99)
+            profile::before_explicit_returns().id
+                | (1 << 99)
+                | profile::OBJC_SOURCE_PROFILE_OFFSET
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -12177,13 +13030,17 @@ mod tests {
             &graph,
             &pipeline::Context::for_profile(profile::before_code_addresses()),
         );
+        // The Objective-C source layer (bit 89) is not what this test
+        // records; the other layers compose as before over it.
         assert_eq!(
-            profile::with_aarch64_call_arguments(profile::with_slot_layers(
-                profile::with_tail_jumps(profile::with_arm_operands(profile::with_expressions(
-                    old.profile
-                )))
+            profile::without_objc_source(profile::with_aarch64_call_arguments(
+                profile::with_slot_layers(profile::with_tail_jumps(
+                    profile::with_arm_operands(profile::with_expressions(old.profile))
+                ))
             )),
-            pipeline::run(&graph, &pipeline::Context::current()).profile
+            profile::without_objc_source(
+                pipeline::run(&graph, &pipeline::Context::current()).profile
+            )
         );
         assert_eq!(
             profile::with_same_callee_answers(profile::with_source_conditions(

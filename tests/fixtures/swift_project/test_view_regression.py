@@ -1,8 +1,10 @@
 """Small source-independent checks for the Studio regression reports."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,15 +61,24 @@ class RegressionTest(unittest.TestCase):
                'source_view': {'basis': 'swift_integer_cfg', 'text': 'display'}}
         (self.before / 'test.c').write_text('// method\n// Inferred native pseudocode (partial)\nraw')
         (self.before / 'test.swift').write_text('// Native listing: test.c\ndisplay')
-        detail = {'method_view': row['source_view'], 'pseudocode': 'raw'}
-        for stage, message in [('pseudocode', 'native listing'), ('method_view', 'prepared address')]:
-            with patch('subprocess.run') as run:
-                views = [copy.deepcopy(detail), copy.deepcopy(detail)]
-                views[int(stage == 'method_view')][stage] = 'wrong'
+        detail = {'method_view': row['source_view'], 'pseudocode': 'raw', 'binary_id': 'demo',
+                  'graph': {'artifact_id': 'graph'}}
+        evidence = dict(detail, complete_text=True, lines=[{'text': 'raw'}])
+        del evidence['pseudocode']
+        for pos, key, wrong, message in [
+                (0, 'pseudocode', 'wrong', 'native listing'),
+                (1, 'lines', [{'text': 'wrong'}], 'ASM evidence'),
+                (1, 'graph', {'artifact_id': 'stale'}, 'ASM evidence'),
+                (1, 'binary_id', 'other', 'ASM evidence'),
+                (1, 'method_view', None, 'ASM evidence'),
+                (2, 'method_view', 'wrong', 'prepared address')]:
+            with self.subTest(position=pos, key=key), patch('subprocess.run') as run:
+                views = [copy.deepcopy(d) for d in (detail, evidence, detail)]
+                views[pos][key] = wrong
                 run.side_effect = [subprocess.CompletedProcess([], 0, text) for text in
-                                   ['display', json.dumps(views[0]), json.dumps(views[1])]]
+                                   ['display', *(json.dumps(d) for d in views)]]
                 with self.assertRaisesRegex(ValueError, message):
-                    audit['check_method']('tool', image, self.before, row, self.before / stage, index)
+                    audit['check_method']('tool', image, self.before, row, self.before / f'{pos}-{key}', index)
 
     def test_swift_oracle_checks_the_guard_and_order_of_operands(self):
         swift = runpy.run_path(str(Path(__file__).with_name('check_swift_behavior.py')))
@@ -141,13 +152,91 @@ class RegressionTest(unittest.TestCase):
             (folder / row['source_path']).write_text(current['text'])
         self.assertEqual([item['status'] for item in self.compare(0)['changes']], ['changed'])
 
+    def write_composite(self, folder, deployment):
+        folder.mkdir(exist_ok=True)
+        image = bytearray(256) + b'/usr/lib/swift/libswiftSynchronization.dylib'
+        image[0] = deployment
+        fields, rejected = [], []
+        for i, (name, inner) in enumerate([
+                ('empty', '()'), ('pair', '(left: Swift.Int, right: Swift.Int)'),
+                ('target', 'Swift.Optional<__C.NSObject & RecordShapes.Marker>'),
+                ('collection', 'Swift.Array<(Swift.Int, Swift.String)>')]):
+            function, record, ref = 16 + 8 * i, 64 + 8 * i, 128 + 16 * i
+            proof = {'function': function, 'helper': 8, 'length': 2, 'type_ref': ref}
+            if deployment == 13:
+                proof['constructor'] = 'Synchronization.Mutex'
+            if deployment == 13 and name == 'empty':
+                proof['metadata_offset'] = 8
+            else:
+                proof['record'] = record
+                struct.pack_into('<iI', image, record, ref - record, 2)
+            mangled = '\\x09{' + hex(function) + '}'
+            ty = {'mangled': mangled, 'state': 'swift', 'accessor': proof,
+                  'demangled': f'Synchronization.Mutex<{inner}>'}
+            fields.append({'name': name, 'is_var': False, 'type_name': ty})
+            partial = {'mangled': mangled, 'state': 'swift_partial'}
+            rejected.append({'name': name, 'is_var': False, 'type_name': partial})
+        (folder / 'Sample.dylib').write_bytes(image)
+        altered = image.replace(b'Sync', b'Fake')
+        for project, rows, raw in [('Project', fields, image), ('OtherProvider', rejected, altered)]:
+            cls = {'name': 'RecordShapes.CompositeStorage', 'kind': 'class', 'fields': rows}
+            data = {'architecture': 'arm64', 'declarations': [cls], 'binary_id': hashlib.sha256(raw).hexdigest(),
+                    'methods_attempted': 0, 'implementations': []}
+            (folder / project).mkdir()
+            (folder / project / 'index.json').write_text(json.dumps(data))
+
+    def test_composite_storage_requires_exact_types_evidence_and_fallback(self):
+        check = runpy.run_path(str(Path(__file__).with_name('check_storage.py')))['composite_counts']
+        self.write_composite(self.before, 13)
+        self.assertEqual(check(self.before, 'arm64', 13), ([4, 4], [4, 4]))
+        for arch, version in [('x86_64', 13), ('arm64', 15)]:
+            with self.assertRaises(ValueError):
+                check(self.before, arch, version)
+        for project in ('Project', 'OtherProvider'):
+            path = self.before / project / 'index.json'
+            original = path.read_text()
+            data = json.loads(original)
+            empty, pair, target, collection = data['declarations'][0]['fields']
+            cases = [(data, 'binary_id', 'wrong'), (pair, 'name', 'empty'), (target, 'is_var', True),
+                     (collection['type_name'], 'mangled', 'wrong'),
+                     (data, 'methods_attempted', 1), (data, 'methods_attempted', False), (data, 'methods_attempted', None),
+                     (data, 'implementations', [{}]), (data, 'implementations', {}), (data, 'implementations', None)]
+            if project == 'Project':
+                imported = empty['type_name']['accessor']
+                proof = pair['type_name']['accessor']
+                cases.extend((imported, key, None) for key in
+                             ('metadata_offset', 'length', 'type_ref', 'function', 'helper', 'constructor'))
+                cases.extend([(empty['type_name'], 'state', 'swift_partial'),
+                              (imported, 'metadata_offset', 0), (imported, 'record', 64),
+                              (imported, 'length', 3), (proof, 'metadata_offset', 8),
+                              (pair['type_name'], 'demangled', 'Synchronization.Mutex<(Swift.Int, Swift.Int)>'),
+                              (proof, 'helper', proof['function']), (proof, 'constructor', 'Other.Mutex'),
+                              (proof, 'type_ref', proof['type_ref'] + 1), (proof, 'record', 0)])
+            else:
+                cases.extend([(empty['type_name'], 'state', 'swift'), (pair['type_name'], 'accessor', {}),
+                              (target['type_name'], 'demangled', 'stale')])
+            for obj, key, wrong in cases:
+                saved = obj.copy()
+                if wrong is None:
+                    del obj[key]
+                else:
+                    obj[key] = wrong
+                path.write_text(json.dumps(data))
+                with self.subTest(project=project, key=key, wrong=wrong), self.assertRaises(ValueError):
+                    check(self.before, 'arm64', 13)
+                obj.clear()
+                obj.update(saved)
+            path.write_text(original)
+
     def test_storage_callback_links_are_separate_and_rechecked(self):
         root = self.before
         log = 'arm64 unexpected provider rejected 3 / 3\narm64 callback access links 4 / 4\n'
         for deployment in ('13', '15'):
             log += f'arm64-{deployment} mutex 3 / 3, storage 3 / 3, expressions 0 / 0\n'
+            log += f'arm64-{deployment} composite mutex 4 / 4, wrong provider rejected 4 / 4\n'
             folder = root / f'arm64-{deployment}' / 'Project'
             folder.mkdir(parents=True)
+            self.write_composite(folder.parent / 'Composite', int(deployment))
             sample = {'architecture': 'arm64', 'declarations': [{'methods': [{}]}],
                       'implementations': [], 'method_bodies': 0, 'methods_attempted': 0}
             (folder / 'index.json').write_text(json.dumps(sample))
@@ -170,8 +259,13 @@ class RegressionTest(unittest.TestCase):
             'notify_property_bindings': [2, 2], 'header_retain_accessors': [2, 2]})
         for version in ('13', '15'):
             self.assertEqual(result[version]['methods']['attempted_per_row'], [0, 1])
+            self.assertEqual(result[version]['mutex_types'], [3, 3])
+            self.assertEqual(result[version]['composite'], {'mutex_types': [4, 4], 'wrong_provider_rejected': [4, 4]})
+        for prefix in ('callback access links', 'composite mutex', 'wrong provider rejected'):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                score(root, 'arm64', log.replace(f'{prefix} 4 / 4', f'{prefix} 4 / 5'))
         with self.assertRaises(ValueError):
-            score(root, 'arm64', log.replace('4 / 4', '4 / 5'))
+            score(root, 'arm64', log.replace('arm64-13 composite', 'x86_64-13 composite'))
         for item, key, wrong in ((member, 'getter', 4), (member, 'setter', 3), (methods[0], 'backing_ivar', 'other'),
                                  (methods[1], 'property', 'other'), (data, 'architecture', 'x86_64')):
             original = item[key]
@@ -262,14 +356,40 @@ class RegressionTest(unittest.TestCase):
         engine.write_bytes(b'first build')
         arches = ('arm64', 'x86_64')
         checks = {name: {'status': 'passed', 'targets': {arch: {'ok': True} for arch in arches}}
-                  for name in ('accessors', 'branches', 'storage', 'cpp', 'cpp-vector')}
+                  for name in ('accessors', 'branches', 'storage', 'cpp', 'cpp-vector', 'constant-stores')}
+        for arch, hits, refs in [('arm64', 11, 4), ('x86_64', 7, 2)]:
+            checks['constant-stores']['targets'][arch] = {
+                'static_writes': [hits, 11], 'side_effect_fallbacks': [3, 3],
+                'address_views': [14, 14], 'provider_fallbacks': [refs, refs]}
         checks.update({f'{name}-{arch}': {'status': 'passed', 'targets': {arch: {'ok': True}}}
                        for name in ('swift', 'ivars', 'abi', 'qt') for arch in arches})
         report = {'engine': 'version', 'engine_sha256': VERIFY['engine_digest'](engine),
                   'status': 'passed', 'checks': checks}
         validate = VERIFY['validate_report']
+        targets = checks['storage']['targets']
+        for arch in arches:
+            for version in ('13', '15'):
+                targets[arch][version] = {'mutex_types': [3, 3], 'storage': [3, 3]}
+        with self.assertRaisesRegex(ValueError, 'composite'):
+            validate(report, 'version', engine)  # Legacy reports have no composite coverage.
+        for arch in arches:
+            for version in ('13', '15'):
+                targets[arch][version]['composite'] = {'mutex_types': [4, 4], 'wrong_provider_rejected': [4, 4]}
         validate(report, 'version', engine)
-        for missing in ('cpp-vector', 'qt-arm64'):
+        for arch in arches:
+            for version in ('13', '15'):
+                for key, wrong in [('mutex_types', [3, 4]), ('wrong_provider_rejected', [3, 3])]:
+                    incomplete = copy.deepcopy(report)
+                    incomplete['checks']['storage']['targets'][arch][version]['composite'][key] = wrong
+                    with self.subTest(arch=arch, version=version, key=key):
+                        with self.assertRaisesRegex(ValueError, 'composite'):
+                            validate(incomplete, 'version', engine)
+        for key in ('static_writes', 'address_views', 'side_effect_fallbacks', 'provider_fallbacks'):
+            incomplete = copy.deepcopy(report)
+            incomplete['checks']['constant-stores']['targets']['arm64'][key][0] -= 1
+            with self.assertRaisesRegex(ValueError, 'constant store'):
+                validate(incomplete, 'version', engine)
+        for missing in ('cpp-vector', 'qt-arm64', 'constant-stores'):
             incomplete = copy.deepcopy(report)
             del incomplete['checks'][missing]
             with self.assertRaises(ValueError):

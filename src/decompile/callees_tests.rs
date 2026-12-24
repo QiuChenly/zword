@@ -223,6 +223,66 @@ fn display_names_follow_the_format_conventions() {
 }
 
 #[test]
+fn swift_global_and_metadata_symbols_keep_types_and_released_names() {
+    // The released spelling of a Swift global is the demangled text
+    // through `c_identifier`; the short identifier (`Fixture_app`) is the
+    // Objective-C source layer's answer (`SwiftNames`).
+    assert_eq!(
+        display_name("_$s7Fixture3appSo13NSApplicationCvp", "macho"),
+        "Fixture_app___C_NSApplication"
+    );
+    assert_eq!(
+        display_name("_$s7Fixture8delegateAA8DelegateCvp", "macho"),
+        "Fixture_delegate_Fixture_Delegate"
+    );
+    assert_eq!(display_name("_objc_msgSend", "macho"), "objc_msgSend");
+    assert_eq!(display_name("_ZN3foo3barEv", "elf"), "foo::bar");
+    assert_eq!(
+        display_name("_$s7Fixture8DelegateCMa", "macho"),
+        "type_metadata_accessor_for_Fixture_Delegate"
+    );
+    let names = CalleeNames::of_table_names(
+        &[(0x1000, "_$s7Fixture8DelegateCMa")],
+        &[],
+        &[
+            (0x8000, "_$s7Fixture3appSo13NSApplicationCvp"),
+            (0x8008, "_$s7Fixture8delegateAA8DelegateCvp"),
+        ],
+    );
+    assert_eq!(
+        names.data_name(0x8000).as_deref(),
+        Some("Fixture_app___C_NSApplication")
+    );
+    assert_eq!(
+        names.data_swift_type(0x8000).as_deref(),
+        Some("NSApplication")
+    );
+    assert_eq!(
+        names.data_name(0x8008).as_deref(),
+        Some("Fixture_delegate_Fixture_Delegate")
+    );
+    assert_eq!(
+        names
+            .data_swift_global(0x8000)
+            .map(|global| global.c_name)
+            .as_deref(),
+        Some("Fixture_app")
+    );
+    assert_eq!(
+        names.data_swift_type(0x8008).as_deref(),
+        Some("Fixture.Delegate")
+    );
+    assert_eq!(
+        names.swift_type_metadata(0x1000).as_deref(),
+        Some("Fixture.Delegate")
+    );
+    // Ordinary data and functions have neither a Swift global type nor a
+    // metadata accessor type.
+    assert_eq!(names.data_swift_type(0x9000), None);
+    assert_eq!(names.swift_type_metadata(0x1004), None);
+}
+
+#[test]
 fn x86_plt_entries_are_found_at_every_entry_point() {
     // endbr64; bnd jmp [rip+0x10] at 0x1000 (Intel SDM encodings): the
     // jump is at 0x1005 and ends at 0x100b, so the slot is 0x101b.
@@ -1347,5 +1407,65 @@ fn a_name_whose_identifier_ends_in_plt_ends_so_itself() {
         if c_identifier(name).ends_with("_plt") && name.len() <= MAX_NAME_BYTES {
             assert!(trimmed.ends_with("plt"), "{name:?}");
         }
+    }
+}
+
+#[test]
+fn swift_callables_have_readable_identifiers_for_the_source_layer() {
+    // A Swift method symbol's table spelling is the demangled text through
+    // `c_identifier`; its readable Swift identifier comes from
+    // `swift_names::function_display_name` when the source layer asks.
+    let raw = "_$s10FixtureApp0B8DelegateC9showPanelyyF";
+    let table = display_name(raw, "macho");
+    assert!(table.starts_with("FixtureApp_"), "{table}");
+    let names = CalleeNames::of_table_names(&[(0x1000, raw)], &[], &[]);
+    assert_eq!(
+        names
+            .swift_name(calls::TableName::Function(0x1000), &table)
+            .as_deref(),
+        Some("AppDelegate_showPanel")
+    );
+    assert_eq!(
+        names.swift_name(calls::TableName::Function(0x1000), "other"),
+        None
+    );
+    assert_eq!(
+        names.swift_name(calls::TableName::Function(0x1004), &table),
+        None
+    );
+    let thunk = "_$s10FixtureApp0B8DelegateC9showPanelyyFTo";
+    let names = CalleeNames::of_table_names(&[(0x1004, thunk)], &[], &[]);
+    assert_eq!(
+        names
+            .swift_name(
+                calls::TableName::Function(0x1004),
+                &display_name(thunk, "macho")
+            )
+            .as_deref(),
+        Some("AppDelegate_showPanel")
+    );
+    // Non-Swift and non-callable symbols keep their spelling.
+    let names = CalleeNames::of_table_names(
+        &[
+            (0x2000, "_ZN3foo3barEv"),
+            (0x2004, "_$s10FixtureApp11AppDelegateCMa"),
+            (0x2008, "_objc_msgSend"),
+        ],
+        &[],
+        &[],
+    );
+    for (address, raw) in [
+        (0x2000, "_ZN3foo3barEv"),
+        (0x2004, "_$s10FixtureApp11AppDelegateCMa"),
+        (0x2008, "_objc_msgSend"),
+    ] {
+        assert_eq!(
+            names.swift_name(
+                calls::TableName::Function(address),
+                &display_name(raw, "macho")
+            ),
+            None,
+            "{raw}"
+        );
     }
 }

@@ -557,11 +557,46 @@ fn a_named_global_is_one_entity_at_its_address() {
     // mov eax, [0x3000]; ret: the declaration and the use name the
     // address, so a saved global name reaches both.
     let graph = block(&[&[0x8b, 0x04, 0x25, 0x00, 0x30, 0x00, 0x00], RET]);
+    let mut old_text = None;
     for dispatcher in [profile::before_struct_types(), profile::current()] {
         let output = run_with(&graph, dispatcher);
         let text = output.decompilation.text();
         has(&text, "extern uint32_t g_3000;");
         has(&text, "return g_3000;");
+        // Previous profiles keep the declaration inside the body; the
+        // Objective-C source layer puts it at file scope, before the
+        // function.
+        let lines: Vec<&str> = text.lines().collect();
+        let header = lines
+            .iter()
+            .position(|line| !line.starts_with("//") && line.ends_with(" {"))
+            .expect("function header");
+        let inside = lines[header + 1..]
+            .iter()
+            .find(|line| line.trim() == "extern uint32_t g_3000;");
+        let scope = output.profile.renders_objc_source();
+        if scope {
+            assert!(
+                lines[..header]
+                    .iter()
+                    .any(|line| line.trim() == "extern uint32_t g_3000;"),
+                "{text}"
+            );
+            assert!(
+                lines[header + 1..]
+                    .iter()
+                    .all(|line| !line.trim_start().starts_with("extern ")),
+                "{text}"
+            );
+        } else {
+            assert!(inside.is_some(), "{text}");
+            assert!(
+                lines[..header]
+                    .iter()
+                    .all(|line| !line.trim_start().starts_with("extern ")),
+                "{text}"
+            );
+        }
         for (text, entity) in global_tokens(&output, 2) {
             assert_eq!(text, "g_3000");
             assert_eq!(
@@ -569,5 +604,108 @@ fn a_named_global_is_one_entity_at_its_address() {
                 Some(super::tokens::EntityRef::Address { address: 0x3000 })
             );
         }
+        if old_text.is_none() {
+            old_text = Some(text);
+        }
     }
+    // The profile before the Objective-C source layer prints the same text
+    // byte for byte: the declaration stays inside the body.
+    let before = run_with(&graph, profile::before_objc_source());
+    assert!(!before.profile.renders_objc_source());
+    let earlier = before.decompilation.text();
+    assert_eq!(earlier, old_text.unwrap(), "{earlier}");
+    assert!(
+        earlier
+            .lines()
+            .any(|line| line == "    extern uint32_t g_3000;"),
+        "{earlier}"
+    );
+}
+
+#[test]
+fn extern_globals_are_file_scope_only_under_the_objc_source_layer() {
+    // mov rax, [0x3000]; mov rdx, [0x2000]; add rax, rdx; ret: a 64-bit
+    // global loaded into the return register and into another register that
+    // is added to it; the declaration is one `extern uint64_t g_3000;`
+    // line either way.
+    let graph = block(&[
+        &[0x48, 0x8b, 0x04, 0x25, 0x00, 0x30, 0x00, 0x00],
+        &[0x48, 0x8b, 0x14, 0x25, 0x00, 0x20, 0x00, 0x00],
+        &[0x48, 0x01, 0xd0],
+        RET,
+    ]);
+    // The source layer is selected for Mach-O graphs; this graph is a PE
+    // block, so force the layer's twin explicitly to exercise placement.
+    // The source layer is selected for Mach-O graphs; this block is PE, so
+    // make it Mach-O for the selection to carry the layer.
+    let mut graph = graph;
+    graph.format = "macho".to_owned();
+    let before = run_with(&graph, profile::before_objc_source());
+    let after = run_with(&graph, profile::current());
+    assert!(!before.profile.renders_objc_source());
+    assert!(after.profile.renders_objc_source());
+    let (old, new) = (before.decompilation.text(), after.decompilation.text());
+    // Both globals share one declaration line (`g_3000, g_2000`).
+    let declaration = old
+        .lines()
+        .find(|line| line.contains("extern uint64_t") && line.contains("g_3000"))
+        .map(|line| line.trim().to_owned())
+        .expect("global declaration");
+    assert!(declaration.contains("g_2000"), "{old}");
+    assert!(
+        old.lines().any(|line| line == format!("    {declaration}")),
+        "{old}"
+    );
+    assert!(old.lines().all(|line| line != declaration), "{old}");
+    let lines: Vec<&str> = new.lines().collect();
+    let header = lines
+        .iter()
+        .position(|line| !line.starts_with("//") && line.ends_with(" {"))
+        .expect("function header");
+    assert_eq!(lines[header - 1], declaration, "{new}");
+    assert!(
+        lines[header + 1..]
+            .iter()
+            .all(|line| !line.trim_start().starts_with("extern ")),
+        "{new}"
+    );
+    // The move changes only where the declaration stands.
+    let moved = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.trim() != declaration)
+            .map(|line| line.trim().to_owned())
+            .collect()
+    };
+    assert_eq!(moved(&old), moved(&new));
+
+    // The same holds for a global only stored a function's address
+    // (declared `code_ptr_t` by the use-types layer).
+    let mut graph = block(&[
+        &[0x48, 0xb8, 0x60, 0x54, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00], // movabs rax, 0x140005460
+        &[0x48, 0x89, 0x04, 0x25, 0xa0, 0x53, 0x00, 0x40],             // mov [0x1400353a0], rax
+        &[0x31, 0xc0],
+        RET,
+    ]);
+    graph.format = "macho".to_owned();
+    let before = run_with(&graph, profile::before_objc_source());
+    let after = run_with(&graph, profile::current());
+    let declaration = "extern uint64_t g_400053a0;";
+    let old = before.decompilation.text();
+    let new = after.decompilation.text();
+    assert!(
+        old.lines().any(|line| line == format!("    {declaration}")),
+        "{old}"
+    );
+    let lines: Vec<&str> = new.lines().collect();
+    let header = lines
+        .iter()
+        .position(|line| !line.starts_with("//") && line.ends_with(" {"))
+        .expect("function header");
+    assert_eq!(lines[header - 1], declaration, "{new}");
+    assert!(
+        lines[header + 1..]
+            .iter()
+            .all(|line| !line.trim_start().starts_with("extern ")),
+        "{new}"
+    );
 }

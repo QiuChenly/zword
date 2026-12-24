@@ -213,7 +213,15 @@ pub(in crate::onecall) fn render(
             view["branch"]["merge"] = json!(hex(merge));
         }
         view["signature_inferred"] = json!(true);
-    } else if let Some(Method::ConstantStore { literal, signed }) = &access.method {
+    } else if let Some(Method::ConstantStore {
+        literal,
+        signed,
+        descriptor,
+    }) = &access.method
+    {
+        if let Some(import) = descriptor {
+            view["field_type_import"] = json!({"slot":hex(import.slot), "symbol":import.symbol, "provider":import.provider});
+        }
         view["signature_inferred"] = json!(false);
         view["constant"] = json!({"literal":literal, "signed":signed, "bits":64});
     }

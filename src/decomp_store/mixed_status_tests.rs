@@ -101,6 +101,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
             profile::current().id,
             PREVIOUS
                 | STATUS_BIT
+                | profile::OBJC_SOURCE_PROFILE_OFFSET
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)

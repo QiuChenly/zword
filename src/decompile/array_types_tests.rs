@@ -139,7 +139,8 @@ fn a_global_also_stored_keeps_its_integer_declaration() {
 #[test]
 fn a_fixed_address_indexed_by_its_element_size_is_an_array() {
     // mov rax, [rcx*8 + 0x3000]; ret
-    let (before, after) = texts(&[&[0x48, 0x8b, 0x04, 0xcd, 0x00, 0x30, 0x00, 0x00], RET]);
+    let instructions = &[&[0x48, 0x8b, 0x04, 0xcd, 0x00, 0x30, 0x00, 0x00], RET];
+    let (before, after) = texts(instructions);
     assert!(
         before.contains("*(uint64_t*)(rcx * 8 + 0x3000)"),
         "{before}"
@@ -147,6 +148,33 @@ fn a_fixed_address_indexed_by_its_element_size_is_an_array() {
     // `g_3000[rcx]` is the 64 bits at `0x3000 + rcx * 8`.
     has(&after, "extern uint64_t g_3000[];");
     has(&after, "return g_3000[rcx];");
+    // The array is declared at file scope, before the function, under the
+    // Objective-C source layer; earlier profiles keep it inside the body.
+    let graph = block(instructions);
+    let current = run_with(&graph, profile::current());
+    let earlier_output = run_with(&graph, profile::before_objc_source());
+    assert!(!earlier_output.profile.renders_objc_source());
+    let earlier = earlier_output.decompilation.text();
+    let declaration = "extern uint64_t g_3000[];";
+    let scope = |text: &str| {
+        let lines: Vec<&str> = text.lines().collect();
+        let header = lines
+            .iter()
+            .position(|line| !line.starts_with("//") && line.ends_with(" {"))
+            .expect("function header");
+        let at_scope = lines[..header].iter().any(|line| line == &declaration);
+        let inside = lines[header + 1..]
+            .iter()
+            .any(|line| line == &format!("    {declaration}"));
+        (at_scope, inside)
+    };
+    if current.profile.renders_objc_source() {
+        assert_eq!(scope(&after), (true, false), "{after}");
+        assert_eq!(scope(&earlier), (false, true), "{earlier}");
+    } else {
+        assert_eq!(scope(&after), (false, true), "{after}");
+        assert_eq!(scope(&earlier), (false, true), "{earlier}");
+    }
 }
 
 #[test]

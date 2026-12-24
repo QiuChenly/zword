@@ -94,6 +94,15 @@ def check_method(cli, image, project, row, folder, prepared=None):
             raise ValueError('address query differs from project evidence')
         if direct.get('pseudocode', '').rstrip() != body:
             raise ValueError('address query differs from native listing')
+        # Studio requests per-line evidence for the ASM comparison. Keep the
+        # language-level view and all native lines on the exact same artifact.
+        evidence = json.loads(invoke('decompile', pc, '--detail', 'full', '--evidence',
+                                     '--max-bytes', '1048576', '--store', folder / 'cold'))
+        if (evidence.get('method_view') != expected or not evidence.get('complete_text')
+                or evidence['graph']['artifact_id'] != direct['graph']['artifact_id']
+                or evidence['binary_id'] != direct['binary_id']
+                or ''.join(line['text'] + '\n' for line in evidence['lines']).rstrip() != body):
+            raise ValueError('ASM evidence lost method information or changed native listing')
         if prepared is not None:
             indexed = json.loads(invoke('decompile', pc, '--detail', 'full', '--store', prepared))
             if indexed.get('method_view') != expected:

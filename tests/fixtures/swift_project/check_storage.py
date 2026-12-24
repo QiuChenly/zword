@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compile local Darwin fixtures and check storage and inferred Swift expressions."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -11,20 +12,37 @@ HERE = Path(__file__).resolve().parent
 check_bridges = runpy.run_path(str(HERE / 'check.py'))['check_bridges']
 TYPES = {'active': 'Swift.Bool', 'titles': 'Swift.Dictionary<Swift.Int, Swift.String>',
          'selection': 'Swift.Set<Swift.String>'}
+COMPOSITE_TYPES = {
+    'empty': '()',
+    'pair': '(left: Swift.Int, right: Swift.Int)',
+    'target': 'Swift.Optional<__C.NSObject & RecordShapes.Marker>',
+    'collection': 'Swift.Array<(Swift.Int, Swift.String)>',
+}
 
 
-def check_wrong_provider(tool, out, image, arch):
+def wrong_provider_bytes(original):
     # Change only the provider path in a private, never executed fixture copy.
     # All symbol names and code remain identical, including the constructor.
     provider = b'/usr/lib/swift/libswiftSynchronization.dylib'
-    original = image.read_bytes()
-    assert original.count(provider) == 1
+    if original.count(provider) != 1:
+        raise ValueError('expected exactly one Synchronization provider')
+    return original.replace(provider, provider.replace(b'Sync', b'Fake'))
+
+
+def export_project(tool, image, store, project, *options):
+    subprocess.run([tool, 'swift-project', image, '--store', store, '--budget-ms', '60000',
+                    '--output', project, *options], check=True, stdout=subprocess.DEVNULL)
+
+
+def export_wrong_provider(tool, out, image, *options):
     altered = out / 'OtherProvider.dylib'
-    altered.write_bytes(original.replace(provider, provider.replace(b'Sync', b'Fake')))
-    project = out / 'OtherProvider'
-    subprocess.run([tool, 'swift-project', altered, '--store', out/'negative-store',
-                    '--budget-ms', '60000', '--output', project], check=True, stdout=subprocess.DEVNULL)
-    data = json.loads((project/'index.json').read_text())
+    altered.write_bytes(wrong_provider_bytes(image.read_bytes()))
+    export_project(tool, altered, out / 'negative-store', out / 'OtherProvider', *options)
+
+
+def check_wrong_provider(tool, out, image, arch):
+    export_wrong_provider(tool, out, image)
+    data = json.loads((out/'OtherProvider'/'index.json').read_text())
     assert data['architecture'] == arch
     fields, = [c['fields'] for c in data['declarations'] if c['name'] == 'FieldStore.Snapshot']
     assert len(fields) == len(TYPES) and {f['name'] for f in fields} == TYPES.keys()
@@ -95,19 +113,85 @@ def check_constant_store(tool, out, image, classes, info, negatives):
         assert (project / row['body_path']).is_file() and 'source_view' not in row and 'source_path' not in row, name
 
 
+def build_image(out, target, module, source, *objects):
+    image = out / 'Sample.dylib'
+    subprocess.run(['xcrun', 'swiftc', '-target', target, '-emit-library', '-O', '-whole-module-optimization',
+                    '-gnone', '-Xlinker', '-dead_strip', '-module-name', module, HERE / source, *objects,
+                    '-o', image], check=True)
+    subprocess.run(['xcrun', 'strip', '-S', '-x', image], check=True)
+    subprocess.run(['xcrun', 'codesign', '--force', '--sign', '-', image], check=True)
+    return image
+
+
+def composite_fields(project, arch, image):
+    data = json.loads((project / 'index.json').read_text())
+    if data['architecture'] != arch or data['binary_id'] != hashlib.sha256(image).hexdigest():
+        raise ValueError(f'wrong composite input for {arch} in {project}')
+    attempted = data.get('methods_attempted')
+    if type(attempted) is not int or attempted != 0 or data.get('implementations') != []:
+        raise ValueError(f'expected declarations only for {arch} in {project}')
+    cls, = (c for c in data['declarations'] if c['name'] == 'RecordShapes.CompositeStorage')
+    fields = cls['fields']
+    if (cls['kind'] != 'class' or len(fields) != len(COMPOSITE_TYPES)
+            or {f['name'] for f in fields} != COMPOSITE_TYPES.keys() or any(f['is_var'] is not False for f in fields)):
+        raise ValueError(f'unexpected composite fields in {project}')
+    return {f['name']: f['type_name'] for f in fields}
+
+
+def composite_counts(out, arch, deployment):
+    # Recheck both exports against the exact same thin input except for the provider.
+    image = (out / 'Sample.dylib').read_bytes()
+    fields = composite_fields(out / 'Project', arch, image)
+    rejected = composite_fields(out / 'OtherProvider', arch, wrong_provider_bytes(image))
+    for name, inner in COMPOSITE_TYPES.items():
+        label = f'{arch}-{deployment} CompositeStorage.{name}'
+        ty = fields[name]
+        if ty['state'] != 'swift' or ty.get('demangled') != f'Synchronization.Mutex<{inner}>':
+            raise ValueError(f'{label}: unexpected type {ty}')
+        proof = ty.get('accessor', {})
+        if (any(type(proof.get(k)) is not int or not 0 < proof[k] < len(image)
+                for k in ('function', 'helper', 'type_ref', 'length'))
+                or proof['function'] == proof['helper'] or ty['mangled'] != f"\\x09{{{proof['function']:#x}}}"
+                or proof.get('constructor') != ('Synchronization.Mutex' if deployment == 13 else None)):
+            raise ValueError(f'{label}: invalid accessor {proof}')
+        # Only the macOS 13 empty tuple uses the imported _$sytN address point + 8.
+        # Other paths use relative records in __TEXT, mapped at zero in these thin images.
+        if deployment == 13 and name == 'empty':
+            if 'record' in proof or proof.get('metadata_offset') != 8 or proof['length'] != len('yt'):
+                raise ValueError(f'{label}: invalid imported tuple metadata {proof}')
+        else:
+            record = proof.get('record')
+            if 'metadata_offset' in proof or type(record) is not int or not 0 < record <= len(image) - 8:
+                raise ValueError(f'{label}: invalid type record {proof}')
+            delta, length = struct.unpack_from('<iI', image, record)
+            if (record + delta, length) != (proof['type_ref'], proof['length']):
+                raise ValueError(f'{label}: inconsistent type record')
+        other = rejected[name]
+        if (other['state'] != 'swift_partial' or other['mangled'] != ty['mangled']
+                or 'accessor' in other or 'demangled' in other):
+            raise ValueError(f'{label}: unexpected provider accepted {other}')
+    return [len(fields), len(COMPOSITE_TYPES)], [len(rejected), len(COMPOSITE_TYPES)]
+
+
+def build_composite(tool, work, arch, deployment):
+    # Keep this image outside the original Storage method inventory.
+    out = work / f'{arch}-{deployment}' / 'Composite'
+    out.mkdir()
+    image = build_image(out, f'{arch}-apple-macos{deployment}.0', 'RecordShapes', 'CompositeStorage.swift')
+    export_project(tool, image, work / 'store', out / 'Project', '--method-limit', '0')
+    export_wrong_provider(tool, out, image, '--method-limit', '0')
+    (resolved, total), (rejected, count) = composite_counts(out, arch, deployment)
+    print(f'{arch}-{deployment} composite mutex {resolved} / {total}, wrong provider rejected {rejected} / {count}')
+
+
 def build(tool, work, arch, deployment):
     out = work / f'{arch}-{deployment}'
     out.mkdir()
     target = f'{arch}-apple-macos{deployment}.0'
-    obj, image, project = out / 'Storage.o', out / 'Sample.dylib', out / 'Project'
+    obj, project = out / 'Storage.o', out / 'Project'
     subprocess.run(['xcrun', 'clang', '-target', target, '-O2', '-fobjc-arc', '-c', HERE/'Storage.m', '-o', obj], check=True)
-    subprocess.run(['xcrun', 'swiftc', '-target', target, '-emit-library', '-O', '-whole-module-optimization',
-                    '-gnone', '-Xlinker', '-dead_strip', '-module-name', 'FieldStore', HERE/'Storage.swift', obj,
-                    '-o', image], check=True)
-    subprocess.run(['xcrun', 'strip', '-S', '-x', image], check=True)
-    subprocess.run(['xcrun', 'codesign', '--force', '--sign', '-', image], check=True)
-    subprocess.run([tool, 'swift-project', image, '--store', work/'store', '--budget-ms', '60000',
-                    '--output', project], check=True, stdout=subprocess.DEVNULL)
+    image = build_image(out, target, 'FieldStore', 'Storage.swift', obj)
+    export_project(tool, image, work / 'store', project)
     result = json.loads((project/'index.json').read_text())
     classes = {c['name']: c for c in result['declarations']}
     fields = {v['name']: v for v in classes['StoragePacket']['ivars']}
@@ -130,6 +214,7 @@ def build(tool, work, arch, deployment):
         assert ty['mangled'].startswith('\\x09{') and ty['state'] == 'swift', ty
         assert ty['demangled'] == f"Synchronization.Mutex<{TYPES[f['name']]}>"
         proof = ty['accessor']
+        assert 'metadata_offset' not in proof, proof
         assert proof['length'] > 0 and proof['type_ref'] > 0 and proof['function'] > 0
         if deployment == 13:
             assert proof['constructor'] == 'Synchronization.Mutex'
@@ -206,6 +291,7 @@ def main():
     for arch in ('x86_64', 'arm64'):
         for deployment in (15, 13):
             build(args.zword.resolve(), args.work.resolve(), arch, deployment)
+            build_composite(args.zword.resolve(), args.work.resolve(), arch, deployment)
         callback_accesses(args.zword.resolve(), args.work.resolve(), arch)
 
 

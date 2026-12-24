@@ -44,7 +44,18 @@ pub(super) struct FieldAccess {
 #[derive(Debug)]
 pub(super) enum Method {
     Guarded(guarded::Guard),
-    ConstantStore { literal: String, signed: bool },
+    ConstantStore {
+        literal: String,
+        signed: bool,
+        descriptor: Option<DescriptorImport>,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct DescriptorImport {
+    pub(super) slot: u64,
+    pub(super) symbol: String,
+    pub(super) provider: String,
 }
 
 // A label or a stub-shaped instruction sequence alone cannot identify the
@@ -740,7 +751,7 @@ pub(super) fn infer(
         let begin = |addr| runtime(image, md, &table, addr) == Some("_swift_beginAccess");
         if ir.blocks.len() == 1 {
             let (proof, value) = constant::infer(&ir, md.meta.is_arm64(), begin)?;
-            return constant::link(proof, value, md, class, ty);
+            return constant::link(proof, value, md, &table, class, ty);
         }
         let (proof, guard) = guarded::infer(&ir, md.meta.is_arm64(), begin)?;
         let mut hit = link(proof, md, class, ty)?;

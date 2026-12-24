@@ -724,6 +724,23 @@ struct Printer<'a> {
     goto_counts: Vec<u32>,
     merged_jumps: Vec<u32>,
     entered: Vec<bool>,
+    /// The Objective-C source layer (`PassSet::OBJC_SOURCE`): a global
+    /// declared with `extern` is a file-scope declaration, printed before
+    /// the function's signature line rather than inside its body. Earlier
+    /// profiles keep their declarations inside the body as before.
+    file_scope_globals: bool,
+    /// The Objective-C source layer (`PassSet::OBJC_SOURCE`): an
+    /// `objc_msgSend*` call whose sent selector the built-in SDK
+    /// declaration accounts for at the printed argument count drops the
+    /// `/* arguments inferred */` and `argument count unknown` notes
+    /// (see [`Printer::send_signature`]). Earlier profiles keep them.
+    quiet_send_arguments: bool,
+    /// The receiver class facts of an Objective-C send call
+    /// (`objc_messages::ReceiverResolver`), built once from the call table
+    /// when it is first needed.
+    send_receivers: Option<super::objc_messages::ReceiverResolver<'a>>,
+    /// The name source of the call table, for the send receiver rules.
+    callees: &'a dyn super::calls::CalleeSource,
 }
 
 /// A statement an unoptimized frame runs between two tests of one
@@ -4155,13 +4172,20 @@ impl Printer<'_> {
                 line.text.push('(');
             }
         }
+        // The Objective-C source layer: the built-in SDK declaration of the
+        // sent selector, at the printed argument count, accounts for what
+        // follows the receiver and selector: the inferred-argument notes
+        // of the call are dropped (a stub whose SDK row gives more or fewer
+        // arguments keeps its unknown-count note).
+        let send_signature = self.send_signature(call);
         let unknown_arguments = self.explicit_call_arguments
             && (call.hide_arguments
                 || call.incomplete_arguments
                 || matches!(call.arity, Source::Unknown | Source::AbiDefault)
                 || (call.arity == Source::Heuristic
                     && args.is_empty()
-                    && !(self.valid_c && call.inferred_arity)));
+                    && !(self.valid_c && call.inferred_arity)))
+            && send_signature.is_none();
         for (index, arg) in args.iter().enumerate() {
             if index > 0 {
                 line.text.push_str(", ");
@@ -4184,7 +4208,18 @@ impl Printer<'_> {
             }
             // An Objective-C send prints its selector argument as the
             // selector's string literal (docs/pseudocode-semantics.md).
-            if index == 1
+            // An x86-64 `_stret` send puts its return pointer first and
+            // the selector third.
+            let selector_index = if call
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains("stret"))
+            {
+                2
+            } else {
+                1
+            };
+            if index == selector_index
                 && let Some(selector) = &call.selector
             {
                 let origin = function.value(arg.value).origin;
@@ -4361,12 +4396,14 @@ impl Printer<'_> {
                 && call.inferred_arity
                 && !unknown_arguments
                 && !args.is_empty()
+                && send_signature.is_none()
             {
                 line.text.push_str(" /* arguments inferred */");
             }
         } else if self.explicit_call_arguments
             && call.arity == Source::Heuristic
             && !args.is_empty()
+            && send_signature.is_none()
         {
             line.text.push_str(" /* arguments inferred */");
         }
@@ -4387,6 +4424,62 @@ impl Printer<'_> {
                 super::callees::c_identifier(via)
             );
         }
+    }
+
+    /// The SDK declaration that accounts for the printed argument list of
+    /// an Objective-C message send call, when `quiet_send_arguments` (the
+    /// Objective-C source layer) is on.
+    ///
+    /// It holds when all of these do:
+    /// - the call is `objc_msgSend`, `objc_msgSendSuper2` or a `_stret`
+    ///   form whose selector literal is printed (the call table recovered
+    ///   the selector reference), or an `objc_msgSend_<selector>` stub
+    ///   whose selector the image's metadata answers; a `self` or `super`
+    ///   send (or a selector only the runtime's own binary could declare)
+    ///   has no SDK class to rest on;
+    /// - the receiver's class is proven by the message rules: a class
+    ///   object (`objc_opt_self`, a class reference, a Swift metatype
+    ///   global) is a class method's receiver, any other known class an
+    ///   instance's;
+    /// - the first class of the receiver's chain that declares (or
+    ///   inherits) the selector has an SDK row whose colons equal the
+    ///   arguments printed after the receiver and the selector, and whose
+    ///   argument count agrees.
+    ///
+    /// A `_stret` send on x86_64 prints the struct return pointer as its
+    /// first argument: the row's arguments would need the return type to
+    /// account for it, so that list is never quieted. The selector stub's
+    /// printed list holds a recovered selector literal only when the stub
+    /// met an argument list the text knows (and then the stub hides
+    /// nothing else); a stub with hidden arguments keeps its note.
+    fn send_signature(&mut self, call: &RecoveredCall) -> Option<super::objc_api::Method> {
+        if !self.quiet_send_arguments || !self.valid_c {
+            return None;
+        }
+        let callees = self.callees;
+        let (entry, _) = super::objc_messages::send_entry(call, callees)?;
+        // A struct-return send prints a return pointer the SDK row's
+        // arguments do not name (`objc_msgSend_stret(struct *, id, SEL,
+        // ...)` on x86-64); its list is left as it was.
+        if matches!(entry, super::objc_messages::Entry::SendStret) {
+            return None;
+        }
+        let selector = match entry {
+            super::objc_messages::Entry::Stub(_) => {
+                super::objc_messages::stub_selector(call, callees)?
+            }
+            _ => call.selector.clone()?,
+        };
+        // The arguments printed after the receiver and the selector.
+        let args = call.displayed_arguments();
+        let explicit = args.len().checked_sub(2)?;
+        if call.incomplete_arguments {
+            return None;
+        }
+        let resolver = self.send_receivers.get_or_insert_with(|| {
+            super::objc_messages::ReceiverResolver::extended(self.function, self.calls, callees)
+        });
+        resolver.send_declaration(call, &selector, explicit)
     }
 
     /// `__effect(reg=value, ...)` of an effect intrinsic: with `.reg` for
@@ -8891,11 +8984,14 @@ impl Printer<'_> {
         grouped
     }
 
-    /// The declarations after the header: the variables that are assigned
-    /// on several paths or named outside the block of their assignment,
-    /// unless the function's own block declared them where it first
-    /// assigns them. Inserted after the header, with nothing recorded.
-    fn declaration_lines(&mut self, individual_widths: u16) -> Vec<Line> {
+    /// The declarations: locals after the header, and globals apart. The
+    /// local declarations are the variables that are assigned on several
+    /// paths or named outside the block of their assignment, unless the
+    /// function's own block declared them where it first assigns them;
+    /// inserted after the header, with nothing recorded. Globals
+    /// (`extern ...;`) are file-scope declarations, inserted before the
+    /// function's signature line.
+    fn declaration_lines(&mut self, individual_widths: u16) -> (Vec<Line>, Vec<Line>) {
         // A variable with a library type (`library_types`) is declared on a
         // line of its own after the others: `T *a, b` would not make `b`
         // a pointer.
@@ -8945,6 +9041,7 @@ impl Printer<'_> {
             }
         }
         let mut lines = Vec::new();
+        let mut globals = Vec::new();
         // The frame slots and globals the inferred-types layer names, by
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
@@ -9001,7 +9098,11 @@ impl Printer<'_> {
                             line
                         }
                         None => {
-                            let mut line = self.line(1);
+                            // Under the Objective-C source layer globals are
+                            // file-scope declarations, printed at the left
+                            // margin; earlier profiles keep them in the body.
+                            let scope = global && self.file_scope_globals;
+                            let mut line = self.line(if scope { 0 } else { 1 });
                             if global {
                                 line.text.push_str("extern ");
                             }
@@ -9034,7 +9135,11 @@ impl Printer<'_> {
                 }
                 if let Some(mut line) = pending {
                     line.text.push(';');
-                    lines.push(line);
+                    if global && self.file_scope_globals {
+                        globals.push(line);
+                    } else {
+                        lines.push(line);
+                    }
                 }
                 lines.extend(pointers.map(|(_, line)| line));
             }
@@ -9045,7 +9150,7 @@ impl Printer<'_> {
             if !self.arrays_used[index] {
                 continue;
             }
-            let mut line = self.line(1);
+            let mut line = self.line(if self.file_scope_globals { 0 } else { 1 });
             line.text.push_str("extern ");
             line.text.push_str(&type_name(bits));
             line.text.push(' ');
@@ -9062,7 +9167,11 @@ impl Printer<'_> {
             line.text.push_str("[]");
             self.symbol_comment(&mut line, &name, Some(EntityRef::Address { address: base }));
             line.text.push(';');
-            lines.push(line);
+            if self.file_scope_globals {
+                globals.push(line);
+            } else {
+                lines.push(line);
+            }
         }
         // The propagated-types layer: the slots and globals of a library
         // type or `const char *`, by type; a pointer spelled with `*` on a
@@ -9093,7 +9202,8 @@ impl Printer<'_> {
                 }
             }
             for (ty, names) in groups {
-                let mut line = self.line(1);
+                let scope = global && self.file_scope_globals;
+                let mut line = self.line(if scope { 0 } else { 1 });
                 if global {
                     line.text.push_str("extern ");
                 }
@@ -9114,7 +9224,11 @@ impl Printer<'_> {
                     self.symbol_comment(&mut line, name, *entity);
                 }
                 line.text.push(';');
-                lines.push(line);
+                if scope {
+                    globals.push(line);
+                } else {
+                    lines.push(line);
+                }
             }
         }
         // The stack buffers of the readable-text layer, first.
@@ -9193,7 +9307,7 @@ impl Printer<'_> {
                 lines.push(line);
             }
         }
-        lines
+        (globals, lines)
     }
 
     /// Include the lines added after printing. Reserve definitions of
@@ -9254,22 +9368,23 @@ impl Printer<'_> {
         };
         // Never displace a body line for the expanded form. Discard its
         // buffers before rebuilding compact declarations at either limit.
-        let (lines, wanted) = loop {
-            let lines = self.declaration_lines(widths);
-            if lines.is_empty() {
+        let (globals, locals, wanted) = loop {
+            let (globals, locals) = self.declaration_lines(widths);
+            if globals.is_empty() && locals.is_empty() {
                 return;
             }
-            let wanted: usize = lines
+            let wanted: usize = globals
                 .iter()
+                .chain(&locals)
                 .map(|line| line.text.len() + 1 + line.tokens.len() * 16)
                 .sum();
-            if widths == 0 || self.frame_layout_fits(lines.len(), wanted) {
-                break (lines, wanted);
+            if widths == 0 || self.frame_layout_fits(globals.len() + locals.len(), wanted) {
+                break (globals, locals, wanted);
             }
             widths = 0;
         };
         // The body gives way to the declarations at the output limits.
-        let room = (MAX_LINES - 1).saturating_sub(lines.len());
+        let room = (MAX_LINES - 1).saturating_sub(globals.len() + locals.len());
         let size = |line: &SourceLine| {
             line.text.len() + 1 + line.tokens.len() * 16 + call_site_bytes(&line.call_sites)
         };
@@ -9284,12 +9399,18 @@ impl Printer<'_> {
         if self.record {
             self.runs.truncate(self.lines.len());
         }
+        // The globals are file-scope declarations: they go before the
+        // function's signature line, after any comments above it. The
+        // locals go right after the signature, inside the body.
+        let global_at = opening_line(self.lines.iter().map(|line| line.text.as_str()))
+            .unwrap_or_else(|| self.header_end.min(self.lines.len()));
         let at = self.header_end.min(self.lines.len());
-        // Append the declarations, then move the body just once. Pushing
-        // one at a time preserves the growth policy of the old inserts.
-        let added = lines.len();
+        // Append the declarations, then move what follows them once.
+        // Pushing one at a time preserves the growth policy of the old
+        // inserts.
         self.bytes += wanted;
-        for line in lines {
+        let added = locals.len();
+        for line in locals {
             self.stats.tokens += line.tokens.len() as u32;
             self.lines.push(SourceLine {
                 text: line.text,
@@ -9306,6 +9427,53 @@ impl Printer<'_> {
                 self.runs.push(Vec::new());
             }
             self.runs[start..].rotate_right(added);
+        }
+        if globals.is_empty() {
+            return;
+        }
+        // Previous profiles keep their declarations inside the body, after
+        // the signature, as before; the Objective-C source layer prints the
+        // globals at file scope instead.
+        if self.file_scope_globals {
+            let added = globals.len();
+            for line in globals {
+                self.stats.tokens += line.tokens.len() as u32;
+                self.lines.push(SourceLine {
+                    text: line.text,
+                    source: None,
+                    call_sites: Vec::new(),
+                    stack_accesses: Vec::new(),
+                    tokens: line.tokens,
+                });
+            }
+            self.lines[global_at..].rotate_right(added);
+            if self.record {
+                let start = global_at.min(self.runs.len());
+                for _ in 0..added {
+                    self.runs.push(Vec::new());
+                }
+                self.runs[start..].rotate_right(added);
+            }
+        } else {
+            // One at a time after the signature, as the earlier printer
+            // inserted them.
+            for line in globals {
+                self.stats.tokens += line.tokens.len() as u32;
+                self.lines.push(SourceLine {
+                    text: line.text,
+                    source: None,
+                    call_sites: Vec::new(),
+                    stack_accesses: Vec::new(),
+                    tokens: line.tokens,
+                });
+                let cut = at.min(self.lines.len());
+                self.lines[cut..].rotate_right(1);
+                if self.record {
+                    let start = cut.min(self.runs.len());
+                    self.runs.push(Vec::new());
+                    self.runs[start..].rotate_right(1);
+                }
+            }
         }
     }
 }
@@ -9838,6 +10006,27 @@ pub fn emit_typed(
     Ok(emitted)
 }
 
+/// As [`emit_typed`], with a name source for the Objective-C send rules
+/// of the source layer (`objc_messages`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_typed_with_callees(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    budget: Budget,
+    types: Option<&super::library_types::Typing>,
+    callees: &dyn super::calls::CalleeSource,
+) -> Result<Emitted, EmitError> {
+    let (mut emitted, scalar_inputs) = emit_pending_with_callees(
+        ir, function, calls, summary, profile, jump_tables, budget, types, callees,
+    )?;
+    scalar_inputs.reprint(&mut emitted.decompilation, summary, types);
+    Ok(emitted)
+}
+
 /// The outer pipeline has more evidence to apply before reporting parameters.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_pending(
@@ -9850,6 +10039,34 @@ pub(super) fn emit_pending(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, ScalarInputs), EmitError> {
+    emit_pending_with_callees(
+        ir,
+        function,
+        calls,
+        summary,
+        profile,
+        jump_tables,
+        budget,
+        types,
+        &super::calls::NoCallees,
+    )
+}
+
+/// As [`emit_pending`], with the name source the Objective-C send rules
+/// read (`CalleeSource::objc_selector`, `objc_class_ref`,
+/// `data_swift_type`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_pending_with_callees(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    budget: Budget,
+    types: Option<&super::library_types::Typing>,
+    callees: &dyn super::calls::CalleeSource,
+) -> Result<(Emitted, ScalarInputs), EmitError> {
     emit_with(
         ir,
         function,
@@ -9860,6 +10077,7 @@ pub(super) fn emit_pending(
         budget,
         false,
         types,
+        callees,
     )
     .map(|(emitted, _, scalar_inputs)| (emitted, scalar_inputs))
 }
@@ -9877,6 +10095,33 @@ pub fn emit_recorded(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Recorded), EmitError> {
+    emit_recorded_with_callees(
+        ir,
+        function,
+        calls,
+        summary,
+        profile,
+        jump_tables,
+        budget,
+        types,
+        &super::calls::NoCallees,
+    )
+}
+
+/// As [`emit_recorded`], with the name source the Objective-C send rules
+/// read.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_recorded_with_callees(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    budget: Budget,
+    types: Option<&super::library_types::Typing>,
+    callees: &dyn super::calls::CalleeSource,
+) -> Result<(Emitted, Recorded), EmitError> {
     let (mut emitted, recorded, scalar_inputs) = emit_with(
         ir,
         function,
@@ -9887,6 +10132,7 @@ pub fn emit_recorded(
         budget,
         true,
         types,
+        callees,
     )?;
     scalar_inputs.reprint(&mut emitted.decompilation, summary, types);
     Ok((
@@ -9999,6 +10245,7 @@ fn emit_with(
     budget: Budget,
     record: bool,
     types: Option<&super::library_types::Typing>,
+    callees: &dyn super::calls::CalleeSource,
 ) -> Result<(Emitted, Option<Recorded>, ScalarInputs), EmitError> {
     // A caller can reprint an approved summary with an earlier profile.
     // Hide the words from both the header and the type report in that
@@ -10640,6 +10887,10 @@ fn emit_with(
             goto_counts: Vec::new(),
             merged_jumps: Vec::new(),
             entered: Vec::new(),
+            file_scope_globals: profile.renders_objc_source(),
+            quiet_send_arguments: profile.renders_objc_source(),
+            send_receivers: None,
+            callees,
         };
         if printer.source_shape {
             printer.count_gotos();

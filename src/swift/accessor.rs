@@ -4,7 +4,7 @@ mod direct;
 #[cfg(test)]
 mod tests;
 
-use crate::demangle_swift::{Demangled, SymbolicResolver, demangle_type};
+use crate::demangle_swift::{DescriptorKind, SymbolicResolver, accessor_type};
 use crate::dyld_code::{add_imm, adrp, branch, ldr_imm};
 use crate::macho_meta::{CPU_TYPE_ARM64, CPU_TYPE_X86_64, MachoMeta, PointerSource, PtrRead};
 use serde::Serialize;
@@ -34,8 +34,27 @@ pub(crate) fn verified_import<'a>(
         read: &|address, size| Some(image.read_mapped_bytes(address, size).ok()?.bytes),
         arm: meta.is_arm64(),
     };
-    let slot = ctx.stub_slot(pc)?;
-    ctx.import(slot)?;
+    strong_import(meta, table, ctx.stub_slot(pc)?)
+}
+
+fn got_slot(meta: &MachoMeta, slot: u64) -> Option<()> {
+    let end = slot.checked_add(8)?;
+    (slot.is_multiple_of(8)
+        && meta.sections.iter().any(|s| {
+            matches!(s.name.as_str(), "__got" | "__auth_got")
+                && slot >= s.address
+                && end - s.address <= s.size
+        }))
+    .then_some(())
+}
+
+fn strong_import<'a>(
+    meta: &MachoMeta,
+    table: &'a crate::macho_fixups::FixupTable,
+    slot: u64,
+) -> Option<(&'a str, &'a str)> {
+    got_slot(meta, slot)?;
+    crate::macho_meta::FixupPointers { meta, table }.import_at(slot)?;
     let crate::macho_fixups::FixupTarget::Bind { import, .. } = table.at(slot)?.target else {
         return None;
     };
@@ -44,6 +63,33 @@ pub(crate) fn verified_import<'a>(
         return None;
     }
     Some((row.name.as_deref()?, row.library.as_deref()?))
+}
+
+/// Verify an entire field type encoded as one indirect nominal reference.
+/// Re-read the record by ordinal so display text cannot supply a binding.
+pub(crate) fn field_import<'a>(
+    meta: &MachoMeta,
+    table: &'a crate::macho_fixups::FixupTable,
+    descriptor: u64,
+    index: usize,
+) -> Option<(u64, &'a str, &'a str)> {
+    let stride = u64::from(meta.u16(descriptor.checked_add(10)?)?);
+    if stride < 12 || index >= meta.u32(descriptor.checked_add(12)?)? as usize {
+        return None;
+    }
+    let record = descriptor
+        .checked_add(16)?
+        .checked_add(stride.checked_mul(index as u64)?)?;
+    meta.bytes(record, 12)?;
+    let reference = meta.relative_nonnull(record.checked_add(4)?)??;
+    if !meta.in_section(reference, "__swift5_typeref")
+        || !matches!(meta.bytes(reference, 6)?, [0x02, _, _, _, _, 0])
+    {
+        return None;
+    }
+    let slot = meta.relative_nonnull(reference.checked_add(1)?)??;
+    let (symbol, provider) = strong_import(meta, table, slot)?;
+    Some((slot, symbol, provider))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +104,9 @@ pub struct AccessorType {
     pub helper: Option<u64>,
     pub type_ref: u64,
     pub length: usize,
+    /// Bytes added to an imported symbol to reach the metadata address point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_offset: Option<u8>,
     /// A direct deployment-target accessor can use an imported standard type
     /// metadata symbol instead of a local `__swift5_typeref` record. Keep the
     /// spelling private because it is an internal demangler input.
@@ -153,16 +202,7 @@ impl Context<'_> {
     }
 
     fn import(&self, slot: u64) -> Option<(&str, &str)> {
-        let end = slot.checked_add(8)?;
-        if !slot.is_multiple_of(8)
-            || !self.meta.sections.iter().any(|s| {
-                matches!(s.name.as_str(), "__got" | "__auth_got")
-                    && slot >= s.address
-                    && end - s.address <= s.size
-            })
-        {
-            return None;
-        }
+        got_slot(self.meta, slot)?;
         self.pointers.import_at(slot)
     }
 
@@ -203,43 +243,35 @@ fn type_from_record(meta: &MachoMeta, pc: u64, record: u64) -> Option<AccessorTy
         helper: None,
         type_ref,
         length,
+        metadata_offset: None,
         spelling: None,
     })
 }
 
-// These runtime lookups pass no generic environment. The demangler can
-// legitimately render open parameters (A, B, ...) and bare generic bases
-// for other callers. For accessors accept only qualified nominal types and
-// check the arities of known standard substitutions, including nested ones.
-fn nominal(text: &str, depth: usize, imported: bool) -> Option<&str> {
-    if depth > 64 {
-        return None;
-    }
-    let end = text.find(['<', '>', ',']).unwrap_or(text.len());
-    let (name, mut rest) = text.split_at(end);
-    if !name.contains('.')
-        || name
-            .split('.')
-            .any(|part| part.is_empty() || !part.chars().all(|c| c.is_alphanumeric() || c == '_'))
-    {
-        return None;
-    }
-    let mut count = 0;
-    if let Some(args) = rest.strip_prefix('<') {
-        rest = args;
-        loop {
-            rest = nominal(rest, depth + 1, imported)?;
-            count += 1;
-            if let Some(tail) = rest.strip_prefix('>') {
-                rest = tail;
-                break;
-            }
-            rest = rest.strip_prefix(", ")?;
-        }
-    }
+// The demangler supplies each nominal's argument count from the parsed tree.
+fn valid_arity(name: &str, count: usize, imported: bool) -> bool {
     let expected = match name {
         "Swift.Dictionary" | "Swift.Result" => 2,
-        "Synchronization.Mutex" if !imported => 1,
+        "Swift.Task"
+        | "Swift.CheckedContinuation"
+        | "Swift.UnsafeContinuation"
+        | "Swift.ThrowingTaskGroup"
+        | "Swift.AsyncThrowingStream"
+            if !imported =>
+        {
+            2
+        }
+        "Synchronization.Mutex" | "Swift.TaskGroup" | "Swift.AsyncStream" if !imported => 1,
+        "Swift.CancellationError"
+        | "Swift.UnownedSerialExecutor"
+        | "Swift.UnownedJob"
+        | "Swift.MainActor"
+        | "Swift.TaskPriority"
+        | "Swift.UnsafeCurrentTask"
+            if !imported =>
+        {
+            0
+        }
         "Swift.Array"
         | "Swift.Set"
         | "Swift.Optional"
@@ -274,10 +306,10 @@ fn nominal(text: &str, depth: usize, imported: bool) -> Option<&str> {
         | "Swift.UnsafeMutableRawBufferPointer" => 0,
         // A libswiftCore metadata import must be a known concrete standard
         // type. A reflection record can also name a user-defined nominal.
-        _ if imported => return None,
+        _ if imported => return false,
         _ => count,
     };
-    (count == expected).then_some(rest)
+    count == expected
 }
 
 pub(super) fn resolve(
@@ -316,22 +348,48 @@ pub(super) fn resolve(
         .or_else(|| meta.bytes(proof.type_ref, proof.length))?;
     let descriptor = |kind, target| {
         let name = resolver(kind, target)?;
-        if kind == 0x02 && matches!(pointers.read_ptr(target), PtrRead::Bind { .. }) {
-            let (_, provider) = ctx.import(target)?;
-            match name.split_once('.')?.0 {
-                "Swift" if provider != CORE => return None,
-                "Synchronization" if provider != SYNC => return None,
-                _ => {}
-            }
-        }
-        Some(name)
+        let local = |address| match meta.u32(address)? & 0x1f {
+            3 => Some(DescriptorKind::Protocol),
+            16 => Some(DescriptorKind::Class),
+            17 | 18 => Some(DescriptorKind::Value),
+            _ => None,
+        };
+        let role = match kind {
+            0x01 => local(target)?,
+            0x02 => match pointers.read_ptr(target) {
+                PtrRead::Target { address, .. } => local(address)?,
+                PtrRead::Bind { .. } => {
+                    let (symbol, provider) = ctx.import(target)?;
+                    match name.split_once('.')?.0 {
+                        "Swift" if provider != CORE => return None,
+                        "Synchronization" if provider != SYNC => return None,
+                        _ => {}
+                    }
+                    // The resolver has already required a fully decoded descriptor.
+                    // A nominal descriptor alone does not imply a class.
+                    if symbol.ends_with("Mp") {
+                        DescriptorKind::Protocol
+                    } else if symbol.ends_with("CMn") {
+                        DescriptorKind::Class
+                    } else {
+                        DescriptorKind::Value
+                    }
+                }
+                _ => return None,
+            },
+            0x0c => DescriptorKind::Protocol,
+            _ => return None,
+        };
+        Some((name, role))
     };
-    let Demangled::Full(inner) = demangle_type(spelling, proof.type_ref, Some(&descriptor)) else {
-        return None;
-    };
-    if !nominal(&inner, 0, proof.spelling.is_some())?.is_empty() {
-        return None;
-    }
+    let imported = proof.spelling.is_some();
+    let inner = accessor_type(
+        spelling,
+        proof.type_ref,
+        &descriptor,
+        imported,
+        |name, count| valid_arity(name, count, imported),
+    )?;
     let name = match proof.constructor {
         Some(outer) => format!("{outer}<{inner}>"),
         None => inner,

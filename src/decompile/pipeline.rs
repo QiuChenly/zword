@@ -629,6 +629,13 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
             Some(spelled) => spelled,
             None => callees,
         };
+        // The Objective-C source layer prints readable Swift function and
+        // global names.
+        let swift = super::swift_names_layer::SwiftNames::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &swift {
+            Some(swift) => swift,
+            None => callees,
+        };
         let ir = lift_function_for_profile(graph, profile);
         let mut side = GraphSideInfo::for_semantics(graph, profile, callees);
         let expected =
@@ -849,6 +856,13 @@ pub fn run_owned_with(
             Some(spelled) => spelled,
             None => callees,
         };
+        // The Objective-C source layer prints readable Swift function and
+        // global names.
+        let swift = super::swift_names_layer::SwiftNames::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &swift {
+            Some(swift) => swift,
+            None => callees,
+        };
         let ir = lift_function_for_profile(&graph, profile);
         let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
@@ -1032,6 +1046,13 @@ pub(crate) fn run_owned_selected_with_signature(
             Some(spelled) => spelled,
             None => callees,
         };
+        // The Objective-C source layer prints readable Swift function and
+        // global names.
+        let swift = super::swift_names_layer::SwiftNames::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &swift {
+            Some(swift) => swift,
+            None => callees,
+        };
         let ir = lift_function_for_profile(&graph, profile);
         let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
@@ -1095,6 +1116,16 @@ pub(crate) fn run_owned_selected_with_signature(
         });
         let fork_named: Option<&dyn CalleeSource> = match &fork_spelled {
             Some(spelled) => Some(spelled),
+            None => fork_named,
+        };
+        let fork_swift = fork.as_ref().and_then(|fork| {
+            super::swift_names_layer::SwiftNames::for_profile(
+                fork.profile,
+                fork_named.unwrap_or(fork.callees),
+            )
+        });
+        let fork_named: Option<&dyn CalleeSource> = match &fork_swift {
+            Some(swift) => Some(swift),
             None => fork_named,
         };
         let output = match (fork, fork_named) {
@@ -2924,7 +2955,7 @@ fn typed_text(
         && emit_text::arm32_output::candidate(ir, function, &summary)
         && callees.arm32_output_layout();
     // The second printing, when there is one, starts from the same budget.
-    let mut printed = emit_text::emit_pending(
+    let mut printed = emit_text::emit_pending_with_callees(
         ir,
         function,
         &table,
@@ -2933,6 +2964,7 @@ fn typed_text(
         jump_tables,
         budget.clone(),
         types.as_ref(),
+        callees,
     );
     // A word is only a parameter when the finished body reads it by
     // name. Keep the original summary and print on any incomplete proof.
@@ -2943,7 +2975,7 @@ fn typed_text(
     {
         stack_words = false;
         summary.params.clear();
-        printed = emit_text::emit_pending(
+        printed = emit_text::emit_pending_with_callees(
             ir,
             function,
             &table,
@@ -2952,6 +2984,7 @@ fn typed_text(
             jump_tables,
             budget.clone(),
             types.as_ref(),
+            callees,
         );
     }
     // Bit 123 never types a parameter the text then converts back to an
@@ -2976,7 +3009,7 @@ fn typed_text(
             typing.call_pointers &= !vetoed;
             typing.string_slots &= !(vetoed as u8);
             typing.translated_strings &= !(vetoed as u8);
-            printed = emit_text::emit_pending(
+            printed = emit_text::emit_pending_with_callees(
                 ir,
                 function,
                 &table,
@@ -2985,6 +3018,7 @@ fn typed_text(
                 jump_tables,
                 budget,
                 types.as_ref(),
+                callees,
             );
         }
     }
@@ -2994,8 +3028,17 @@ fn typed_text(
                 types.scalar_inputs = inputs;
             }
             let mut decompilation = result.decompilation;
-            if profile.renders_objc_messages() {
-                super::objc_messages::annotate(function, &table, callees, &mut decompilation);
+            let source_level = purpose == Purpose::Output
+                && profile.renders_objc_source()
+                && super::objc_source::render(function, &table, callees, &mut decompilation);
+            if profile.renders_objc_messages() && !source_level {
+                super::objc_messages::annotate(
+                    profile,
+                    function,
+                    &table,
+                    callees,
+                    &mut decompilation,
+                );
             }
             // A 32-bit x86 call shown with fewer arguments than
             // its evidence fixes (`calls::i386`).

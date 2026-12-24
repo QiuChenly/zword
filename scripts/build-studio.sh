@@ -5,6 +5,19 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 case $(uname -s) in Darwin) ;; *) printf '%s\n' 'This packaging script requires macOS.' >&2; exit 1;; esac
+case ${ZWORD_STUDIO_PREVIEW:-0} in
+  0) dest="$root/target/release" ;;
+  1) dest="$root/target/studio-preview" ;;
+  *) printf '%s\n' 'ZWORD_STUDIO_PREVIEW must be 0 or 1.' >&2; exit 1 ;;
+esac
+case ${ZWORD_WITH_LLDB:-0} in
+  0) ;;
+  1)
+    if [ "${ZWORD_WITH_UNICORN:-0}" != 1 ]; then printf '%s\n' 'Snapshot replay requires ZWORD_WITH_UNICORN=1.' >&2; exit 1; fi
+    if [ "${ZWORD_STUDIO_PREVIEW:-0}" = 1 ]; then dest="$root/target/studio-dev"; fi
+    ;;
+  *) printf '%s\n' 'ZWORD_WITH_LLDB must be 0 or 1.' >&2; exit 1 ;;
+esac
 cache=${ZWORD_BUILD_CACHE:-"$HOME/Library/Caches/zword/build"}
 engine_target=${CARGO_TARGET_DIR:-"$cache/engine"}
 case "$engine_target" in /*) ;; *) engine_target="$root/$engine_target";; esac
@@ -33,15 +46,37 @@ except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
 PY
 }
 check_studio_report "$ZWORD_ENGINE"
+# Optional trace providers are separate executables. The core CLI and the
+# default app do not build or link Unicorn.
+case ${ZWORD_WITH_UNICORN:-0} in
+  0) ;;
+  1)
+    trace_target=${ZWORD_TRACE_TARGET:-"$cache/trace"}
+    CARGO_TARGET_DIR="$trace_target" cargo build --locked --release --manifest-path desktop/unicorn-trace/Cargo.toml
+    trace_bin="$trace_target/release/zword-unicorn"
+    /usr/bin/lipo "$trace_bin" -verify_arch "$(uname -m)"
+    ;;
+  *) printf '%s\n' 'ZWORD_WITH_UNICORN must be 0 or 1.' >&2; exit 1 ;;
+esac
 if [ ! -x desktop/node_modules/.bin/tauri ]; then npm --prefix desktop ci; fi
 (cd desktop && npm exec -- tauri build --bundles app --no-sign)
-dest="$root/target/release"
 mkdir -p "$dest"
 work=$(mktemp -d "$root/target/studio-install.XXXXXXXX")
 app="$work/Zword Studio.app"
 ditto "$CARGO_TARGET_DIR/release/bundle/macos/Zword Studio.app" "$app"
 # Check the staged executable before ad-hoc signing changes its bytes.
 check_studio_report "$app/Contents/MacOS/zword"
+if [ -e "$app/Contents/MacOS/zword-unicorn" ] || [ -L "$app/Contents/MacOS/zword-unicorn" ]; then
+  printf '%s\n' 'Unexpected trace provider in base bundle. Installation stopped.' >&2
+  exit 1
+fi
+if [ "${ZWORD_WITH_UNICORN:-0}" = 1 ]; then
+  install -m 755 "$trace_bin" "$app/Contents/MacOS/zword-unicorn"
+  codesign --force --sign - "$app/Contents/MacOS/zword-unicorn"
+fi
+if [ "${ZWORD_WITH_LLDB:-0}" = 1 ]; then
+  python3 -I -B desktop/lldb-recorder/build.py "$app/Contents/Resources/Recording"
+fi
 codesign --force --sign - "$app/Contents/MacOS/zword"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"

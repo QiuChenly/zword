@@ -1728,6 +1728,17 @@ pub struct NameWork {
     per_name: u64,
     /// Units still to be added that way.
     grants_left: u64,
+    /// Only function indexes retain a result, local to this build.
+    previous: Option<IndexName>,
+}
+
+/// One bounded entry for repeated symbol rows. Keep the full decoder's
+/// answer (including a refusal), never the fallback chosen by the caller.
+#[derive(Debug, Default)]
+struct IndexName {
+    mangled: String,
+    result: Option<(String, &'static str)>,
+    units: u64,
 }
 
 impl NameWork {
@@ -1767,7 +1778,9 @@ impl NameWork {
     /// For the names of one function index: linear in their number up to
     /// [`Self::INDEX_GRANTS`], and no more than that whatever their number.
     pub fn for_index() -> Self {
-        Self::new(Self::INDEX, Self::INDEX_NAME, Self::INDEX_GRANTS)
+        let mut work = Self::new(Self::INDEX, Self::INDEX_NAME, Self::INDEX_GRANTS);
+        work.previous = Some(IndexName::default());
+        work
     }
 
     /// For the names one search decodes.
@@ -1792,6 +1805,7 @@ impl NameWork {
             work: crate::classes::demangle::Work::new(units),
             per_name,
             grants_left: grants,
+            previous: None,
         }
     }
 
@@ -1836,7 +1850,6 @@ thread_local! {
 /// `itanium_name_only` texts). None for any other name, for one the decoder
 /// refuses and for one `work` does not cover.
 fn full_itanium_name(name: &str, work: &mut NameWork) -> Option<(String, &'static str)> {
-    use crate::classes::demangle::itanium_shown_name;
     if !name.starts_with("_Z") {
         return None;
     }
@@ -1846,7 +1859,30 @@ fn full_itanium_name(name: &str, work: &mut NameWork) -> Option<(String, &'stati
         return None;
     }
     let (mangled, _) = split_version(name);
-    let shown = itanium_shown_name(mangled, &mut work.work).ok()?;
+    let Some(previous) = &mut work.previous else {
+        return decode_itanium(mangled, &mut work.work);
+    };
+    // Each row still gets its ordinary grant and pays the same units. This
+    // keeps later rows and the index warning independent of cache hits.
+    if previous.mangled == mangled && work.work.replay(previous.units) {
+        return previous.result.clone();
+    }
+    let before = work.work.left();
+    let cuts = work.work.cuts();
+    let result = decode_itanium(mangled, &mut work.work);
+    if work.work.cuts() == cuts && mangled.len() <= MAX_DEMANGLED_BYTES {
+        mangled.clone_into(&mut previous.mangled);
+        previous.result.clone_from(&result);
+        previous.units = before - work.work.left();
+    }
+    result
+}
+
+fn decode_itanium(
+    mangled: &str,
+    work: &mut crate::classes::demangle::Work,
+) -> Option<(String, &'static str)> {
+    let shown = crate::classes::demangle::itanium_shown_name(mangled, work).ok()?;
     let mut text = shown.text;
     // Clone suffixes end the text as `c++filt` prints them:
     // ` [clone .isra.0] [clone .cold]`. They come from the parsed symbol.
@@ -1963,6 +1999,55 @@ pub fn demangle_name_only(name: &str) -> Option<(String, &'static str)> {
 pub(crate) mod tests {
     use super::*;
     use crate::strings::{fixtures, import_fixture};
+
+    #[test]
+    fn repeated_index_names_preserve_answers_and_work_at_budget_boundaries() {
+        use crate::classes::demangle::units_done;
+        for name in [
+            "_ZNSt6vectorIiSaIiEE9push_backEOi",
+            "_Z1fI1A",
+            "_Z3foov.cold",
+        ] {
+            let mut single = NameWork::of(100_000);
+            let expected = demangle_within(name, &mut single);
+            let cost = 100_000 - single.left();
+            assert!(cost > 0 && !single.limited());
+            let mut index = NameWork::for_index();
+            assert_eq!(demangle_within(name, &mut index), expected);
+            let before = units_done();
+            let left = index.left();
+            assert_eq!(
+                demangle_within(&format!("{name}@@V2"), &mut index),
+                expected
+            );
+            assert_eq!(units_done(), before);
+            assert_eq!(index.left(), left + NameWork::INDEX_NAME - cost);
+            for available in [0, 16, cost - 1, cost, cost + 1] {
+                let mut plain = NameWork::of(cost + available);
+                let mut cached = NameWork::of(cost + available);
+                cached.previous = Some(IndexName::default());
+                for raw in [name, name, "_Z3barv", name] {
+                    assert_eq!(
+                        demangle_within(raw, &mut cached),
+                        demangle_within(raw, &mut plain)
+                    );
+                    assert_eq!(cached.work, plain.work);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_index_decode_cannot_hide_a_later_success() {
+        let mut work = NameWork::new(0, 10, 10);
+        work.previous = Some(IndexName::default());
+        let name = "_ZNSt6vectorIiSaIiEE9push_backEOi";
+        assert!(demangle_within(name, &mut work).is_none());
+        assert!(work.limited());
+        work.work.grant(10_000);
+        assert_eq!(demangle_within(name, &mut work), demangle(name));
+        assert_eq!(work.work.cuts(), 1);
+    }
 
     fn rows(root: &Path, binary_id: &str, view: &str) -> SymbolPage {
         let query = SymbolQuery {

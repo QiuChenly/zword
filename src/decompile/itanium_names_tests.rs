@@ -456,6 +456,7 @@ fn every_question_of_the_callee_source_is_forwarded() {
         "ElfPltExports",
         "Pe32ImportThunks",
         "Recording",
+        "SwiftNames",
     ] {
         assert_eq!(named(target), 1, "{target}");
     }
@@ -666,13 +667,15 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
     for format in ["macho", "pe"] {
         let graph = graph(format);
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
-        let now = profile::for_graph(profile::current(), &graph);
+        // A Mach-O graph carries the Objective-C source layer (bit 89) in
+        // current(); before it, the profile is the prior one.
+        let now = profile::without_objc_source(profile::for_graph(profile::current(), &graph));
         assert_eq!(now, prior, "{format}");
         let text = |dispatcher| {
             let output = pipeline::run_with(&graph, &Context::for_profile(dispatcher), &Names);
             output.decompilation.text()
         };
-        let after = text(profile::current());
+        let after = text(profile::without_objc_source(profile::current()));
         assert_eq!(text(profile::before_itanium_names()), after, "{format}");
         assert!(after.contains("_ZN3fooIiE3barEv("), "{format}:\n{after}");
     }
@@ -1830,7 +1833,7 @@ fn a_text_that_is_no_spelling_is_not_searched_for() {
     }
     for format in ["elf", "macho", "pe"] {
         let graph = graph(format);
-        let selected = profile::for_graph(profile::current(), &graph);
+        let selected = profile::without_objc_source(profile::for_graph(profile::current(), &graph));
         assert_eq!(
             selected.has_itanium_names(),
             printed_for(&graph.format, &graph.architecture),
