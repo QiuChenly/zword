@@ -397,3 +397,152 @@ fn two_word_slot_pairs_alias_independently() {
     assert_eq!(rewrite_spill_reads(&mut arm), 1);
     assert_eq!(arm[2].text, "uint64_t v40 = f(v34, v35);");
 }
+
+#[test]
+fn single_store_dominates_nested_blocks_below_its_depth() {
+    // A store at the top of the function body (depth 1) is read inside a
+    // `while (true)` loop and a nested `if` at depth 3.
+    let mut lines = vec![
+        line("void buildPanel() {", 1),
+        line("    *(uint64_t*)(rsp - 0x48) = v11;", 2),
+        line("    while (true) {", 3),
+        line("        if (v2 != 0) {", 4),
+        line(
+            "            uint64_t v30 = objc_msgSend(*(uint64_t*)(rsp - 0x48), \"addRowWithViews:\", v29);",
+            5,
+        ),
+        line("        }", 6),
+        line("        v3 = *(uint64_t*)(rsp - 0x48);", 7),
+        line("    }", 8),
+        line("}", 9),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut lines), 2);
+    assert_eq!(lines[1].text, "    *(uint64_t*)(rsp - 0x48) = v11;");
+    assert_eq!(
+        lines[4].text,
+        "            uint64_t v30 = objc_msgSend(v11, \"addRowWithViews:\", v29);"
+    );
+    assert_eq!(lines[6].text, "        v3 = v11;");
+
+    // The arm64 `sp` slot behaves the same across depths.
+    let mut arm = vec![
+        line("void buildPanel() {", 1),
+        line("    *(uint64_t*)(sp - 0x50) = v7;", 2),
+        line("    while (true) {", 3),
+        line("        if (v2 != 0) {", 4),
+        line("            uint64_t v8 = *(uint64_t*)(sp - 0x50);", 5),
+        line("        }", 6),
+        line("    }", 7),
+        line("}", 8),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut arm), 1);
+    assert_eq!(arm[4].text, "            uint64_t v8 = v7;");
+
+    // A line that reads the slot without assigning it is not a second
+    // write and does not defeat the single-store alias.
+    let mut mentioned = vec![
+        line("*(uint64_t*)(rsp - 0x48) = v11;", 1),
+        line("while (v4 != *(uint64_t*)(rsp - 0x48)) {", 2),
+        line("    uint64_t v5 = *(uint64_t*)(rsp - 0x48);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut mentioned), 2);
+    assert_eq!(mentioned[1].text, "while (v4 != v11) {");
+    assert_eq!(mentioned[2].text, "    uint64_t v5 = v11;");
+
+    // An equality comparison against the slot is a read, not an assignment.
+    let mut compared = vec![
+        line("*(uint64_t*)(rsp - 0x48) = v11;", 1),
+        line("if (*(uint64_t*)(rsp - 0x48) == v4) {", 2),
+        line("    uint64_t v5 = *(uint64_t*)(rsp - 0x48);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut compared), 2);
+    assert_eq!(compared[1].text, "if (v11 == v4) {");
+    assert_eq!(compared[2].text, "    uint64_t v5 = v11;");
+
+    // A store inside a branch dominates a read nested deeper in the same
+    // branch; a read after the branch stays unaliased.
+    let mut nested_branch = vec![
+        line("if (v1 != 0) {", 1),
+        line("    *(uint64_t*)(rsp - 0x48) = v11;", 2),
+        line("    while (v2 != 0) {", 3),
+        line("        uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 4),
+        line("    }", 5),
+        line("}", 6),
+        line("uint64_t v4 = *(uint64_t*)(rsp - 0x48);", 7),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut nested_branch), 1);
+    assert_eq!(nested_branch[3].text, "        uint64_t v3 = v11;");
+    assert_eq!(
+        nested_branch[6].text,
+        "uint64_t v4 = *(uint64_t*)(rsp - 0x48);"
+    );
+
+    // A read in a sibling branch at the same depth is not dominated.
+    let mut sibling = vec![
+        line("if (v1 != 0) {", 1),
+        line("    *(uint64_t*)(rsp - 0x48) = v11;", 2),
+        line("} else {", 3),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut sibling), 0);
+    assert_eq!(
+        sibling[3].text,
+        "    uint64_t v3 = *(uint64_t*)(rsp - 0x48);"
+    );
+}
+
+#[test]
+fn jump_before_store_and_writes_between_keep_nested_reads() {
+    // A jump label or goto before the single store could jump past it.
+    let mut label_before = vec![
+        line("L_1:", 1),
+        line("*(uint64_t*)(rsp - 0x48) = v11;", 2),
+        line("while (true) {", 3),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut label_before), 0);
+    assert_eq!(
+        label_before[3].text,
+        "    uint64_t v3 = *(uint64_t*)(rsp - 0x48);"
+    );
+
+    let mut goto_before = vec![
+        line("if (v1 != 0) { goto L_1; }", 1),
+        line("*(uint64_t*)(rsp - 0x48) = v11;", 2),
+        line("while (true) {", 3),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut goto_before), 0);
+
+    // A one-line conditional store nested between the store and the read
+    // is a second write even though it is not a standalone store line.
+    let mut one_line_write = vec![
+        line("*(uint64_t*)(rsp - 0x48) = v11;", 1),
+        line("while (true) {", 2),
+        line("    if (v2 != 0) { *(uint64_t*)(rsp - 0x48) = v9; }", 3),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut one_line_write), 0);
+
+    // A return between the store and a nested read still blocks the alias.
+    let mut returned = vec![
+        line("*(uint64_t*)(rsp - 0x48) = v11;", 1),
+        line("while (true) {", 2),
+        line("    if (v2 != 0) {", 3),
+        line("        return v9;", 4),
+        line("    }", 5),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 6),
+        line("}", 7),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut returned), 0);
+    assert_eq!(
+        returned[5].text,
+        "    uint64_t v3 = *(uint64_t*)(rsp - 0x48);"
+    );
+}

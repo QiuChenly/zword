@@ -4,17 +4,22 @@
 //! v25` on x86_64, `*(uint64_t*)(sp - 0x70) = v9` on AArch64) and later
 //! reloads it (`objc_msgSend(*(uint64_t*)(rsp - 0x68), "labelColor")`).
 //! Swift source has no such unnamed slot: the reload is a use of the spilled
-//! value. Slots may be written several times, so each read is resolved to
-//! the nearest preceding store of the same slot in the same brace depth.
-//! The slot key keeps the stack-pointer base (`rsp-0x68` and `sp-0x68` are
-//! distinct slots). That store's value may be spelled by a plain local
+//! value. The slot key keeps the stack-pointer base (`rsp-0x68` and `sp-0x68`
+//! are distinct slots). That store's value may be spelled by a plain local
 //! (`vN`) only when the local is never assigned again as a plain statement
-//! and the store is unconditional. A slot with exactly one unconditional
-//! store at an outer or equal scope aliases every later read at that depth
-//! (the write dominates); a slot written more than once requires no
-//! control-flow boundary line (`if`, `else`, `while`, `for`, `switch`,
-//! `do`, `goto`, `return`, `break`, `continue`, labels, or any brace)
-//! between the store and the read.
+//! and the store is unconditional (not the brace-less body of a control
+//! line).
+//!
+//! A slot written exactly once aliases every later read that lies in the
+//! store's own block or in a block nested inside it: the single store
+//! dominates the read even across loops and branches, as long as no jump
+//! label or `goto` precedes the store (it could jump past it), no `goto`,
+//! `return`, `break`, `continue` or label line sits between store and read,
+//! and no intervening line assigns the slot. A slot written more than once
+//! stays conservative: each read resolves to the nearest preceding store at
+//! the same brace depth, and only with no control-flow boundary line (`if`,
+//! `else`, `while`, `for`, `switch`, `do`, `goto`, `return`, `break`,
+//! `continue`, labels, or any brace) between the store and the read.
 //!
 //! Two-word values spilled into adjacent slots (`rsp - 0x90` and `rsp - 0x88`)
 //! are independent slots: each aliases its own single-write store, so a
@@ -35,13 +40,17 @@ pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
     let mut meta: Vec<LineMeta> = Vec::with_capacity(lines.len());
     let mut stores: Vec<SlotStore> = Vec::new();
     let mut depth = 0i32;
+    let mut block_stack: Vec<usize> = Vec::new();
+    let mut next_block = 0usize;
     for (index, line) in lines.iter().enumerate() {
         let text = line.text.as_str();
         let trimmed = text.trim();
         let before = depth;
+        let block_path = block_stack.clone();
         let (opens, closes) = brace_delta(text);
         let boundary = is_control_boundary(trimmed);
         let hard_boundary = is_hard_boundary(trimmed);
+        let jump = is_jump_line(trimmed);
         let mut rhs_start = None;
         if let Some(parts) = parse_store_line(text) {
             rhs_start = Some(parts.rhs_start);
@@ -54,14 +63,31 @@ pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
                 reassigned: false,
             });
         }
-        depth = (depth + opens - closes).max(0);
+        let after = (before + opens - closes).max(0);
+        // Track which brace blocks enclose each line. A one-line block
+        // (`if (c) { ... }`) leaves the enclosing stack unchanged; a line
+        // such as `} else {` closes one block and opens a new one.
+        let self_contained = opens > 0 && closes > 0 && !trimmed.starts_with('}');
+        if !self_contained {
+            let pop = (closes.max(0) as usize).min(block_stack.len());
+            block_stack.truncate(block_stack.len() - pop);
+        }
+        let target = after as usize;
+        while block_stack.len() < target {
+            next_block += 1;
+            block_stack.push(next_block);
+        }
+        block_stack.truncate(target);
+        depth = after;
         let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
         meta.push(LineMeta {
             depth: before,
             boundary,
             hard_boundary,
+            jump,
             rhs_start,
             compact,
+            block_path,
         });
     }
     if stores.is_empty() {
@@ -97,40 +123,51 @@ pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
         }
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         for key in &keys {
-            // The nearest preceding store of the slot at the same brace
-            // depth decides the value; never fall back to an older store.
+            let mut count = 0usize;
+            let mut only: Option<&SlotStore> = None;
             let mut nearest: Option<&SlotStore> = None;
             for store in &stores {
-                if store.key.as_str() != *key || store.line >= index || store.depth != info.depth {
+                if store.key.as_str() != *key {
+                    continue;
+                }
+                count += 1;
+                only = Some(store);
+                if store.line >= index || store.depth != info.depth {
                     continue;
                 }
                 if nearest.is_none_or(|best| store.line > best.line) {
                     nearest = Some(store);
                 }
             }
-            let Some(store) = nearest else { continue; };
-            let Some(value) = store.value.as_deref() else { continue; };
+            if count == 1 {
+                let Some(store) = only else {
+                    continue;
+                };
+                let Some(value) = store.value.as_deref() else {
+                    continue;
+                };
+                if !sole_store_dominates(store, index, info, &meta, *key) {
+                    continue;
+                }
+                collect_reads(&line.text, *key, value, &mut replacements);
+                continue;
+            }
+            // A slot written more than once stays conservative: nearest
+            // preceding store at the same brace depth and a straight-line
+            // path only.
+            let Some(store) = nearest else {
+                continue;
+            };
+            let Some(value) = store.value.as_deref() else {
+                continue;
+            };
             if store.conditional || store.reassigned {
                 continue;
             }
-            let crossed = ((store.line + 1)..index)
-                .any(|line_index| meta[line_index].boundary || meta[line_index].depth != info.depth);
-            // A slot written exactly once and unconditionally holds that
-            // value for a later read at the same depth across structured
-            // blocks: no jump/label/return can bypass the write, and no
-            // intervening line names the slot (a one-line conditional
-            // store would). A multi-write slot needs a straight-line path.
-            let single_unconditional = stores
-                .iter()
-                .filter(|other| other.key == *key)
-                .count()
-                == 1
-                && !store.conditional
-                && store.depth == info.depth
-                && !((store.line + 1)..index).any(|line_index| {
-                    meta[line_index].hard_boundary || meta[line_index].compact.contains(*key)
-                });
-            if crossed && !single_unconditional {
+            let crossed = ((store.line + 1)..index).any(|line_index| {
+                meta[line_index].boundary || meta[line_index].depth != info.depth
+            });
+            if crossed {
                 continue;
             }
             collect_reads(&line.text, *key, value, &mut replacements);
@@ -149,15 +186,50 @@ pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
     changed
 }
 
+/// Whether the sole store of a slot dominates a read on line `index`.
+/// A single unconditional store at an enclosing or equal brace scope runs
+/// on every fallthrough path to a read inside its own block or a block
+/// nested below it. It is defeated by a jump label or `goto` before the
+/// store (which could jump past it), by a hard control-flow boundary
+/// between store and read, and by any intervening line that assigns the
+/// slot (such as a one-line conditional store the store parser does not
+/// split out).
+fn sole_store_dominates(
+    store: &SlotStore,
+    index: usize,
+    info: &LineMeta,
+    meta: &[LineMeta],
+    key: &str,
+) -> bool {
+    if store.line >= index || store.conditional || store.reassigned {
+        return false;
+    }
+    if !info.block_path.starts_with(&meta[store.line].block_path) {
+        return false;
+    }
+    if meta[..store.line].iter().any(|line| line.jump) {
+        return false;
+    }
+    !((store.line + 1)..index).any(|line_index| {
+        let line = &meta[line_index];
+        line.hard_boundary || line.jump || compact_writes_slot(&line.compact, key)
+    })
+}
+
 struct LineMeta {
     depth: i32,
     boundary: bool,
     /// A jump, return, break/continue or jump label: control can bypass
     /// the linear order, so no earlier store is known to dominate a read.
     hard_boundary: bool,
+    /// A jump label or `goto` line; before the store it could jump past it.
+    jump: bool,
     rhs_start: Option<usize>,
-    /// The line with whitespace removed, for slot address mentions.
+    /// The line with whitespace removed, for slot write detection.
     compact: String,
+    /// Enclosing brace blocks, outermost first; each block is identified by
+    /// the order in which its opening brace was seen.
+    block_path: Vec<usize>,
 }
 
 struct SlotStore {
@@ -204,6 +276,45 @@ fn is_hard_boundary(trimmed: &str) -> bool {
         || core.starts_with("goto ")
         || core == "break"
         || core == "continue"
+}
+
+/// A jump label or `goto` statement, including a `goto` inside a one-line
+/// conditional body (`if (c) { goto L_1; }`).
+fn is_jump_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if is_goto_label(trimmed) {
+        return true;
+    }
+    let code = trimmed.split("//").next().unwrap_or(trimmed);
+    code.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .any(|word| word == "goto")
+}
+
+/// Whether the whitespace-free `compact` line assigns to the slot `key`,
+/// including a one-line conditional body the store parser does not see as
+/// a standalone store line and assignments of another width. A comparison
+/// (`==`) or a plain read of the slot is not an assignment.
+fn compact_writes_slot(compact: &str, key: &str) -> bool {
+    let needle = format!("({key})");
+    let mut search = 0usize;
+    while let Some(offset) = compact[search..].find(&needle) {
+        let after = search + offset + needle.len();
+        let rest = &compact[after..];
+        if rest.starts_with("==") {
+            search = after;
+            continue;
+        }
+        if [
+            "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--",
+        ]
+        .iter()
+        .any(|operator| rest.starts_with(operator))
+        {
+            return true;
+        }
+        search = after;
+    }
+    false
 }
 
 /// Whether `text` is a plain assignment (or increment) to `name`.
