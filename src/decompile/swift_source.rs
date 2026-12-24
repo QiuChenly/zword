@@ -2303,6 +2303,34 @@ fn simplify_pointee(text: &str) -> String {
         out.push(ch);
         index += ch.len_utf8();
     }
+    strip_self_pointee(&out)
+}
+
+/// `self.<field>.pointee` → `self.<field>`: the field load already reads
+/// the stored value.
+fn strip_self_pointee(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(offset) = text[cursor..].find(".pointee") {
+        let at = cursor + offset;
+        let before = &text[..at];
+        let start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let chain = &before[start..];
+        let simple = chain.starts_with("self.")
+            && chain[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && chain.len() > 5;
+        if simple {
+            out.push_str(&text[cursor..at]);
+            cursor = at + ".pointee".len();
+            continue;
+        }
+        out.push_str(&text[cursor..at + 1]);
+        cursor = at + 1;
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 
