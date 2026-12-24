@@ -2282,15 +2282,14 @@ fn simplify_pointee(text: &str) -> String {
         if text[index..].starts_with(".pointee") {
             // `self.field.pointee` is the field itself: the offset or r13 +
             // offset load already dereferences the object.
-            if out.ends_with("field") {
-                if let Some(start) = out.rfind("self.") {
-                    let tail = &out[start..];
-                    if tail.starts_with("self.")
-                        && tail[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
-                        index += ".pointee".len();
-                        continue;
-                    }
+            if let Some(start) = out.rfind("self.") {
+                let tail = &out[start..];
+                if tail.starts_with("self.")
+                    && tail[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && tail.len() > 5
+                {
+                    index += ".pointee".len();
+                    continue;
                 }
             }
             if let Some((start, replacement)) = simplify_operand_before(&out) {
