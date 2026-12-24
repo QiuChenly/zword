@@ -1305,3 +1305,116 @@ fn printed_objc_class_extension_columns_stay_unclaimed() {
         assert!(swift_call_name(name).is_none(), "{name}");
     }
 }
+
+#[test]
+fn mangled_stdlib_metadata_records_decode_to_the_type_metadata() {
+    // `_$sShySSGMd` is the demangling cache variable for the type metadata
+    // of `Swift.Set<Swift.String>`; `_sShySSGMd` is the same symbol with
+    // `$` printed as `_`.
+    for written in ["_$sShySSGMd", "_sShySSGMd"] {
+        let cache = call(written);
+        assert_eq!(cache.kind, SwiftCallKind::TypeMetadata);
+        assert_eq!(cache.receiver_kind, ReceiverKind::Static);
+        assert!(cache.is_static);
+        assert_eq!(cache.module, "Swift");
+        assert_eq!(cache.owner.as_deref(), Some("Set<String>"));
+        assert_eq!(cache.member, "self");
+        assert_eq!(cache.path, "Set<String>.self");
+        assert_eq!(cache.call_display, "Set<String>.self");
+        assert!(
+            cache.evidence.contains("metadata record suffix `Md`"),
+            "{}",
+            cache.evidence
+        );
+        assert!(
+            cache.evidence.contains("demangling cache variable for type metadata"),
+            "{}",
+            cache.evidence
+        );
+    }
+
+    // `_$sShySSGMR` is the mangled name reference for the same type's
+    // metadata; it names the same type metadata.
+    let reference = call("_sShySSGMR");
+    assert_eq!(reference.kind, SwiftCallKind::TypeMetadata);
+    assert_eq!(reference.receiver_kind, ReceiverKind::Static);
+    assert_eq!(reference.module, "Swift");
+    assert_eq!(reference.owner.as_deref(), Some("Set<String>"));
+    assert_eq!(reference.path, "Set<String>.self");
+    assert!(
+        reference
+            .evidence
+            .contains("metadata record suffix `MR`"),
+        "{}",
+        reference.evidence
+    );
+    assert!(
+        reference.evidence.contains("mangled name ref for type metadata"),
+        "{}",
+        reference.evidence
+    );
+
+    // The dictionary type `SDySSSiG` demangles to `Swift.Dictionary<Swift.String, Swift.Int>`.
+    let dictionary = call("_sSDySSSiGMd");
+    assert_eq!(dictionary.kind, SwiftCallKind::TypeMetadata);
+    assert_eq!(dictionary.module, "Swift");
+    assert_eq!(dictionary.path, "Dictionary<String, Int>.self");
+    assert_eq!(
+        dictionary.owner.as_deref(),
+        Some("Dictionary<String, Int>")
+    );
+
+    let nested = call("_sSDySSSaySSGGMR");
+    assert_eq!(nested.path, "Dictionary<String, Array<String>>.self");
+
+    let item = call("_s10Foundation4DataVMd");
+    assert_eq!(item.kind, SwiftCallKind::TypeMetadata);
+    assert_eq!(item.module, "Foundation");
+    assert_eq!(item.owner.as_deref(), Some("Data"));
+    assert_eq!(item.path, "Data.self");
+
+    // A merged `Tm` record keeps the record kind in its evidence.
+    let merged = call("_sShySSGMdTm");
+    assert_eq!(merged.path, "Set<String>.self");
+    assert!(merged.evidence.contains("merged Tm"));
+    assert!(merged.evidence.contains("merged demangling cache variable"));
+
+    // A bare stdlib value type is qualified (`Swift.String` -> `String`).
+    let string = call("_sSSMd");
+    assert_eq!(string.kind, SwiftCallKind::TypeMetadata);
+    assert_eq!(string.module, "Swift");
+    assert_eq!(string.path, "String.self");
+}
+
+#[test]
+fn mangled_metadata_records_without_a_type_prefix_stay_unclaimed() {
+    // Only a prefix that demangles completely to one type is a metadata
+    // record. A suffix on a non-type or truncated mangling keeps the
+    // partial-symbol handling and is never claimed by the metadata record
+    // decoder.
+    for name in [
+        "_sMd",
+        "_sMR",
+        "_sMdTm",
+        "_sShySSGX",
+        "_sSS5countSivgMd",
+        "_s10FixtureApp4ItemV4initMd",
+    ] {
+        let decoded = swift_call_name(name);
+        if let Some(decoded) = decoded {
+            assert!(
+                !decoded.evidence.contains("metadata record suffix"),
+                "{name}: must not be claimed as a metadata record: {}",
+                decoded.evidence
+            );
+        }
+    }
+    // A method accessor whose mangled name ends in `Md` is not a metadata
+    // record either (`Ma` is the accessor; `Md` after a parameter type is
+    // part of that type).
+    let accessor = call("_s10FixtureApp4ItemVMa");
+    assert_eq!(accessor.kind, SwiftCallKind::TypeMetadataAccessor);
+    assert_eq!(accessor.path, "FixtureApp.Item.self");
+    assert!(!accessor.evidence.contains("metadata record suffix"));
+}
+

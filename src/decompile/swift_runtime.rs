@@ -2855,6 +2855,9 @@ fn mangled_call_name(raw: &str, shown: &str) -> Option<SwiftCallName> {
     if let Some(call) = outlined_call_name(raw, shown) {
         return Some(call);
     }
+    if let Some(call) = metadata_record_call(raw, shown) {
+        return Some(call);
+    }
     match demangle_swift::demangle(raw) {
         Demangled::Full(text) => {
             if let Some(call) = witness_text_call(&text, raw, shown) {
@@ -2888,6 +2891,126 @@ fn mangled_call_name(raw: &str, shown: &str) -> Option<SwiftCallName> {
         }
         Demangled::NotSwift => None,
     }
+}
+
+/// A metadata record suffix: `Md` is the demangling cache variable holding
+/// a nominal type's metadata value, `MR` is the reference to that type's
+/// mangled name (the data a metadata accessor passes to
+/// `swift_getTypeByMangledNameInContext`). Both name the type's metadata in
+/// Swift (`Type.self`).
+#[derive(Clone, Copy)]
+enum MetadataRecord {
+    LazyCache,
+    MangledNameRef,
+}
+
+/// Decode a mangled metadata record (`...Md`, `...MR`, and their `Tm`
+/// merged forms) whose type prefix is a type spelling
+/// (`_$sShySSGMd`: `Set<String>`'s demangling cache variable;
+/// `_$sSDySSSiGMR`: `Dictionary<String, Int>`'s mangled name reference).
+///
+/// The in-tree demangler stops at these suffixes, so the record is read
+/// here: the demangler decodes the type prefix before the suffix, and the
+/// suffix names which metadata record it is. Only a prefix that demangles
+/// completely to one type (`looks_like_metadata_type`) is accepted, so a
+/// suffix on anything that is not a type returns `None` and leaves the
+/// partial-symbol handling in place.
+fn metadata_record_call(raw: &str, shown: &str) -> Option<SwiftCallName> {
+    let (core, merged) = match raw.strip_suffix("Tm") {
+        Some(core) => (core, true),
+        None => (raw, false),
+    };
+    let (prefix, record) = if let Some(prefix) = core.strip_suffix("Md") {
+        (prefix, MetadataRecord::LazyCache)
+    } else if let Some(prefix) = core.strip_suffix("MR") {
+        (prefix, MetadataRecord::MangledNameRef)
+    } else {
+        return None;
+    };
+    if prefix.len() < 4 || prefix.len() > MAX_INPUT {
+        return None;
+    }
+    let Demangled::Full(text) = demangle_swift::demangle(prefix) else {
+        return None;
+    };
+    let text = strip_unmangled_suffix(&text);
+    if !looks_like_metadata_type(text) {
+        return None;
+    }
+    let owner = witness_type_display(&strip_objc_module(text));
+    let module = module_of_witness_type(text);
+    let path = format!("{owner}.self");
+    let (suffix, word) = match record {
+        MetadataRecord::LazyCache => ("Md", "demangling cache variable for type metadata"),
+        MetadataRecord::MangledNameRef => ("MR", "mangled name ref for type metadata"),
+    };
+    let mut evidence = format!(
+        "raw Swift symbol `{shown}`: metadata record suffix `{suffix}`{}; type prefix demangles to `{text}` ({}{word})",
+        if merged { " (merged Tm)" } else { "" },
+        if merged { "merged " } else { "" }
+    );
+    if shown != raw {
+        evidence.push_str(&format!(" (printed `$` as `_`: `{raw}`)"));
+    }
+    Some(SwiftCallName {
+        receiver_kind: ReceiverKind::Static,
+        call_display: path.clone(),
+        path,
+        evidence,
+        module,
+        extension_module: None,
+        owner: Some(owner),
+        member: "self".to_owned(),
+        labels: Vec::new(),
+        kind: SwiftCallKind::TypeMetadata,
+        is_static: true,
+        is_thunk: false,
+        demangled: Some(format!(
+            "{}{word} for {text}",
+            if merged { "merged " } else { "" }
+        )),
+    })
+}
+
+/// Whether demangled text is a type a metadata record names: one nominal
+/// path, a bound generic (`Swift.Set<Swift.String>`), a sugar collection
+/// spelling (`[Swift.String : Swift.Int]`, `[Swift.Int]`,
+/// `Swift.String?`) or a Clang class path (`__C.NSView`). Anything with an
+/// entity signature (`(...)`, `->`), an attribute/thunk word or an
+/// unmangled suffix is not a type record.
+fn looks_like_metadata_type(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_INPUT {
+        return false;
+    }
+    if text.contains(" -> ")
+        || text.contains(" : ")
+        || text.contains(" in ")
+        || text.contains('(')
+        || text.contains(')')
+        || text.contains('"')
+    {
+        return false;
+    }
+    if [
+        "static ",
+        "merged ",
+        "dispatch thunk",
+        "method descriptor",
+        "dynamic ",
+        "super ",
+        "type metadata",
+        "protocol ",
+    ]
+    .iter()
+    .any(|word| text.starts_with(word))
+    {
+        return false;
+    }
+    let first = text.chars().next();
+    let boundary = first.is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '[');
+    let shape = text.contains('.') || text.contains('[') || text.ends_with('?');
+    boundary && shape
 }
 
 /// Which witness/conformance record a demangled record prefix names.
