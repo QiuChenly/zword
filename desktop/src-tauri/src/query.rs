@@ -422,6 +422,154 @@ fn parameter_evidence(view: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// Function call links carried by the pseudocode's token entities: a token
+/// whose entity is an image address (a direct callee, a named function)
+/// links the printed name to that address, so a Swift-rendered call or a
+/// renamed thunk still jumps to its target instead of searching by name.
+fn token_links(data: &Value, pc: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in rows(&data["lines"]) {
+        let Some(text) = line["text"].as_str() else {
+            continue;
+        };
+        for token in rows(&line["tokens"]) {
+            let Some(fields) = token.as_array() else {
+                continue;
+            };
+            if fields.len() < 8 {
+                continue;
+            }
+            // Token wire fields: start, len, kind, origin, basis, flags,
+            // entity kind, entity value. Kind 4 is Function; entity kind 2
+            // is Address; FLAG_ENTITY is 2.
+            if fields[2].as_u64() != Some(4)
+                || fields[5].as_u64().is_none_or(|flags| flags & 2 == 0)
+                || fields[6].as_u64() != Some(2)
+            {
+                continue;
+            }
+            let Some(addr) = hex(&fields[7]) else {
+                continue;
+            };
+            if addr == pc {
+                continue;
+            }
+            let (Some(start), Some(len)) = (fields[0].as_u64(), fields[1].as_u64()) else {
+                continue;
+            };
+            let (Ok(start), Ok(len)) = (usize::try_from(start), usize::try_from(len)) else {
+                continue;
+            };
+            let Some(name) = text.get(start..start + len) else {
+                continue;
+            };
+            if name.is_empty()
+                || name.len() > 200
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            {
+                continue;
+            }
+            if !seen.insert((name.to_owned(), addr.clone())) {
+                continue;
+            }
+            out.push(json!({"id":format!("token:{addr}:{name}"),"kind":"function","address":addr,"name":name,"detail":"调用的函数"}));
+        }
+    }
+    out
+}
+
+/// The detail view of a string item: its decoded text, address and
+/// attributes, then the functions whose instructions statically reference
+/// it. A string in writable data may have no static reference; the view
+/// says so instead of showing an empty page or trying to decompile data.
+fn string_view(job: &Job, id: &str, r: &Request, pc: &str) -> Result<Value> {
+    let data = job.invoke("strings", &[id, "--address", pc, "--limit", "1"])?;
+    let row = rows(&data["strings"]).first().cloned().unwrap_or(Value::Null);
+    let name = row["text"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| r.item["name"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let mut text = String::new();
+    let _ = writeln!(text, "字符串: {name}");
+    let _ = writeln!(text, "地址: {pc}");
+    if let Some(length) = row["byte_length"].as_u64() {
+        let _ = writeln!(text, "长度: {length} 字节");
+    }
+    if let Some(chars) = row["chars"].as_u64() {
+        let _ = writeln!(text, "字符: {chars}");
+    }
+    if let Some(encoding) = row["encoding"].as_str() {
+        let _ = writeln!(text, "编码: {encoding}");
+    }
+    if let Some(section) = row["section"].as_str() {
+        let _ = writeln!(text, "区段: {section}");
+    }
+    if let Some(evidence) = row["evidence"].as_str() {
+        let _ = writeln!(text, "来源: {evidence}");
+    }
+    let mut related = Vec::new();
+    let mut notes = warnings(&data);
+    let mut status = "complete".to_owned();
+    match job.invoke(
+        "xrefs",
+        &[
+            id,
+            pc,
+            "--limit",
+            "128",
+            "--offset",
+            "0",
+            "--budget-ms",
+            "180000",
+        ],
+    ) {
+        Ok(refs) => {
+            status = refs["status"].as_str().unwrap_or("complete").to_owned();
+            notes.extend(warnings(&refs));
+            let rows = rows(&refs["references"]);
+            if rows.is_empty() {
+                text.push_str("\n交叉引用: 0\n");
+                if let Some(note) = refs["note"].as_str() {
+                    let _ = writeln!(text, "{note}");
+                } else {
+                    text.push_str("未发现静态交叉引用。\n");
+                }
+            } else {
+                let _ = writeln!(text, "\n交叉引用: {}", refs["total"].as_u64().unwrap_or(rows.len() as u64));
+                for row in rows {
+                    let owner = if row["function"].is_object() {
+                        &row["function"]
+                    } else {
+                        row
+                    };
+                    let Some(addr) = hex(&owner["address"]).or_else(|| hex(&row["source"])) else {
+                        continue;
+                    };
+                    let name = owner["name"].as_str().unwrap_or(&addr);
+                    let via = row["kind"]
+                        .as_str()
+                        .or(row["via"].as_str())
+                        .unwrap_or("ref");
+                    let site = hex(&row["source"])
+                        .or_else(|| hex(&row["call_sites"][0]))
+                        .unwrap_or_default();
+                    let _ = writeln!(text, "{addr:<18} {via:<12} {name}  {site}");
+                    related.push(json!({"id":format!("{addr}:{site}"),"name":name,"address":addr,"kind":"function","detail":format!("{via} {site}")}));
+                }
+            }
+        }
+        Err(error) => {
+            notes.push(format!("无法读取交叉引用 · {error}"));
+            text.push_str("\n交叉引用: 不可用\n");
+        }
+    }
+    Ok(json!({"title":name,"address":pc,"text":text,"language":"text","status":status,"warnings":notes,"related":related}))
+}
+
 pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Result<Value> {
     let id = binary.id.as_str();
     let name = r.item["name"].as_str().unwrap_or("");
@@ -434,6 +582,9 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
             .declaration(target, r.item["id"].as_str().ok_or("没有指定类型")?);
     }
     let pc = hex(&r.item["address"]).ok_or("该记录没有可定位的虚拟地址。")?;
+    if r.item["kind"] == "string" {
+        return string_view(job, id, r, &pc);
+    }
     let mut related = Vec::new();
     let mut source = None;
     let mut source_basis = None;
@@ -482,6 +633,13 @@ pub fn view(job: &Job, target: &Target, binary: &Prepared, r: &Request) -> Resul
                 graph = crate::function_graph::Pin::from_view(id, &data);
                 (text, sites) = crate::function_graph::native_lines(&data)?;
                 language = "c";
+                for link in token_links(&data, &pc) {
+                    if !related.iter().any(|known: &Value| {
+                        known["name"] == link["name"] && known["address"] == link["address"]
+                    }) {
+                        related.push(link);
+                    }
+                }
                 if let Some(import) = data["import_view"]["text"].as_str() {
                     source = Some(import.to_owned());
                     notes.push(

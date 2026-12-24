@@ -135,10 +135,30 @@ export function Listing({ data, text, declaration, label, go, find, notify, onFi
   const fields = useMemo(() => new Set(data.fields?.map(item => item.name)), [data])
   const symbols = useMemo(() => {
     const byName = new Map<string, Item | null>()
+    const keys = (name: string) => {
+      const out = new Set<string>([name])
+      const head = name.split('(')[0].trim()
+      out.add(head)
+      for (const sep of ['.', '::']) {
+        const parts = head.split(sep)
+        if (parts.length > 1) {
+          out.add(parts[parts.length - 1])
+          out.add(parts.slice(-2).join(sep))
+        }
+      }
+      return [...out].filter(Boolean)
+    }
     for (const row of data.related ?? []) {
       if (!row.name || !isCode(row)) continue
-      // Overloads need a user choice. Never pick an implementation by array order.
-      byName.set(row.name, byName.has(row.name) ? null : row)
+      const direct = row.id?.startsWith('token:') || row.id?.startsWith('call:')
+      for (const key of keys(row.name)) {
+        const prior = byName.get(key)
+        if (prior === undefined) byName.set(key, row)
+        // Overloads need a user choice, except a direct call-site token
+        // link pins the very address the printed call goes to.
+        else if (direct && (!prior || !prior.address || prior.id === row.id)) byName.set(key, row)
+        else if (prior?.id !== row.id) byName.set(key, null)
+      }
     }
     return byName
   }, [data])

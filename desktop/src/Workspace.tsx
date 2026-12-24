@@ -117,6 +117,7 @@ export function Workspace({ session, open, home, switchSlice, theme, toggle, sho
   const navTitle = loc.bookmarks ? '书签' : sections[section].title
   const tabOptions = (Object.keys(viewLabels) as View[]).filter(v => {
     if (!item) return false
+    if (item.kind === 'string' || item.kind === 'segment') return v === 'references' || v === 'bytes'
     if (v === 'trace') return canTrace
     if (v === 'declaration') return isType(section) && (item.kind === section || (section === 'classes' && item.kind === 'class'))
     if (v === 'assembly' && item.kind === 'instruction') return true
