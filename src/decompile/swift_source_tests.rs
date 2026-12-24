@@ -154,6 +154,7 @@ fn facts<'a>(entry: &'a Entry) -> Facts<'a> {
         line_sends: std::cell::RefCell::new(Vec::new()),
         param_decls: Vec::new(),
         param_names: BTreeMap::new(),
+        module_name: String::new(),
     }
 }
 
@@ -176,6 +177,7 @@ fn facts_with<'a>(entry: &'a Entry, callees: &'a dyn CalleeSource) -> Facts<'a> 
         line_sends: std::cell::RefCell::new(Vec::new()),
         param_decls: Vec::new(),
         param_names: BTreeMap::new(),
+        module_name: String::new(),
     }
 }
 
@@ -766,5 +768,6 @@ fn facts_unknown<'a>(entry: &'a Entry) -> Facts<'a> {
         line_sends: std::cell::RefCell::new(Vec::new()),
         param_decls: Vec::new(),
         param_names: BTreeMap::new(),
+        module_name: String::new(),
     }
 }
