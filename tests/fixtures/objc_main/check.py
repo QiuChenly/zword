@@ -82,10 +82,16 @@ def find_function(code, name=None):
         else:
             continue
         # Signature ends at the next '{' after the parameter list; reject
-        # declarations or calls that end with ';' first.
+        # declarations or calls that end with ';' first. A Swift `func`
+        # signature may carry a return clause (`-> Int`) before the brace.
         cursor = index + 1
         while cursor < len(code) and code[cursor] in ' \t\r\n':
             cursor += 1
+        if code.startswith('->', cursor):
+            while cursor < len(code) and code[cursor] != '{':
+                if code[cursor] in ';}\n':
+                    break
+                cursor += 1
         if cursor >= len(code) or code[cursor] != '{':
             continue
         depth = 0
@@ -426,12 +432,19 @@ LONG_CALL_IDENT = re.compile(r'(?<![\w$])(?<!\bswift_)[A-Za-z_$][A-Za-z0-9_$]{27
 def swift_style_checks(text, method):
     """Swift-language pseudocode checks for one Swift-defined method.
 
-    The header must be a Swift `func` declaration carrying the method name;
-    locals use `let`/`var`; stored-property accesses through the field offset
-    table appear as `self.<field>`; C spellings, C casts, runtime lowering,
-    field-offset symbols, raw stdlib linkage names and `arguments inferred`
-    annotations must be gone. `launchApp` has no stored-property access, so
-    its `self.` expectation is "no field offset symbols" rather than a count.
+    The header must be a Swift `func` declaration carrying the method name
+    and no C return type; locals use `let`/`var`; stored-property accesses
+    through the field offset table appear as `self.<field>`; C spellings,
+    synthetic `struct s_...` types, C casts, `__result_<reg>()`, Swift runtime
+    lowering and `__trap`, `direct_field_offset_for_`, raw stdlib linkage
+    names, `arguments inferred`, optional sentinels and C-struct pointer
+    headers must be gone. `launchApp` has no stored-property access, so its
+    `self.` expectation is "no field offset symbols" rather than a count.
+
+    Every method gets the same 12 checks: one header check (Swift `func`
+    signature named after the method, without a C return type), one
+    `self.<property>` check (for `launchApp`: no field offset symbols or
+    C struct-pointer parameters), and 10 absence checks.
     """
     checks = []
 
@@ -446,12 +459,12 @@ def swift_style_checks(text, method):
             continue
         header = line
         break
-    add(f'Swift header `func ...` names {method}',
+    blunt = re.match(r'^(?:u?int\w+_t|void|struct\s+\w+|char|long)\b', header)
+    add(f'Swift `func` header names {method} without a C return type',
         header.startswith('func ') and method in header.split('(')[0]
-        and re.match(r'^func\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\(', header) is not None,
+        and re.match(r'^func\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\(', header) is not None
+        and blunt is None,
         repr(header[:160]))
-    add('Swift header without a C return type',
-        not re.match(r'^(?:u?int\w+_t|void|struct\s+\w+|char|long)\b', header), repr(header[:80]))
     add('no C integer types in the body', not C_INT_TYPES.search(code),
         ', '.join(sorted(set(C_INT_TYPES.findall(code)))[:4]))
     add('no synthetic struct s_<address> types', not re.search(r'\bstruct\s+s_[0-9a-fA-F]+_\d+', code))
@@ -477,13 +490,14 @@ def swift_style_checks(text, method):
             not FIELD_OFFSET_NAME.search(code), repr(selfs))
     if method == 'makeView':
         add('self.settings read', 'settings' in selfs, repr(selfs))
-    if method in ('showPanel', 'hidePanel'):
+    elif method in ('showPanel', 'hidePanel'):
         add('self.panel and self.visible members used',
             {'panel', 'visible'}.issubset(set(selfs)), repr(selfs))
-    if method == 'applicationDidFinishLaunching':
+    elif method == 'applicationDidFinishLaunching':
         add('self.panel stored through a member', 'panel' in selfs, repr(selfs))
-    add('no legacy C signature names (rdi/x0 struct pointer header)',
-        not re.search(r'struct\s+\w+\s*\*\s*(?:rdi|x0)\b', header), repr(header[:120]))
+    else:
+        add('no legacy C struct-pointer parameter in the header',
+            not re.search(r'struct\s+\w+\s*\*\s*(?:rdi|x0)\b', header), repr(header[:120]))
     return checks
 
 
@@ -552,8 +566,10 @@ def plain_checks(text, function_name):
                     break
     add(f'{function_name} function definition present', span is not None)
     body = body_of(code, span) if span is not None else ''
+    # A Swift-defined control function keeps its Swift rendering (`return a + b`
+    # has no semicolon); the C body also ends its return with `;`.
     add('arithmetic return retained in body',
-        bool(re.search(r'\breturn\b[^;\n]*\+[^;\n]*;', body)))
+        bool(re.search(r'\breturn\b[^;\n]*\+[^;\n]*;?\s*$', body, re.M)))
     add('no Objective-C lowering', 'objc_' not in code)
     add('no AppKit types or messages',
         'NSApplication' not in text and 'sharedApplication' not in text)
@@ -675,7 +691,7 @@ def main():
                 parser.error(f'output directory already exists: {build}')
         run(HERE / 'build.sh', build)
         store = build / 'store'
-        store.mkdir()
+        store.mkdir(mode=0o700)
 
         arches = universal_arches(build / 'FixtureApp-universal')
         if sorted(arches) != ['arm64', 'x86_64']:

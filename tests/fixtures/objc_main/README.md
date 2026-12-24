@@ -53,26 +53,23 @@ python3 -I -B tests/fixtures/objc_main/check.py \
 
 ## Swift 语言伪代码目标（`Swift-style targets`）
 
-`check.py` 对 `delegate.swift` 中由 Swift 定义的函数（无后缀的 `$s...F` 符号：`applicationDidFinishLaunching`、`showPanel`、`hidePanel`、`makeView`、`launchApp`，不含 `@objc` thunk `...FTo` 与正例 `plainAdd`）另列一组 **Swift 语言伪代码目标**：每架构 4 个带存储属性访问的方法各 14 项检查，加 `launchApp` 的 9 项（没有存储属性，改为检查没有字段 offset 符号），合计每架构 65 项、两架构 8 个函数用例共 130 项。表内除 `launchApp` 的 `self.` 一行外，其余检查对 5 个函数都适用：
+`check.py` 对 `delegate.swift` 中由 Swift 定义的函数（无后缀的 `$s...F` 符号：`applicationDidFinishLaunching`、`showPanel`、`hidePanel`、`makeView`、`launchApp`，不含 `@objc` thunk `...FTo` 与正例 `plainAdd`）另列一组 **Swift 语言伪代码目标**：每架构 4 个带存储属性访问的方法与 `launchApp` 各 12 项检查，两架构共 8 个函数用例、96 项检查（`launchApp` 没有存储属性，其 `self.` 一行改为检查没有字段 offset 符号和 C 结构体指针参数头）：
 
 | 目标 | 检查内容 |
 |---|---|
-| `Swift header \`func ...\` names <method>` | 签名行以 `func ` 开头、方法名在函数名中、不是 `uint64_t ...` 等 C 返回类型 |
-| `Swift header without a C return type` | 同上，拒绝 `uint64_t`/`struct ...` 返回类型 |
-| `let`/`var` 局部声明 | 以 `let `/`var ` 声明局部；报告中 `let/var=` 计数 |
+| `Swift \`func\` header names <method> without a C return type` | 签名行以 `func ` 开头、方法名在函数名中，且不是 `uint64_t ...`/`struct ...` 等 C 返回类型 |
 | 无 C 整数类型 | 正文中不出现 `uint64_t`/`int32_t`/`uint128_t`/`size_t` 等 |
 | 无合成 `struct s_<地址>_<n>` | 不打印匿名结构体类型 |
 | 无 C 指针强转 | 不出现 `*(uint64_t*)`、`(struct s_...)` 等 |
 | 无 `__result_<reg>()` | 不出现 `__result_rdx()` 这类返回寄存器占位 |
 | 无 Swift 运行时降级 | 不出现 `swift_bridgeObjectRetain/Release`、`swift_retain/release(_n)`、`swift_beginAccess/endAccess`、`swift_isUniquelyReferenced*`、`swift_allocObject`、`swift_unknownObjectWeakInit/Assign`、`swift_initStaticObject`、`swift_once`、`__trap(` |
 | 无 `direct_field_offset_for_` | 字段 offset 符号不直接出现在表达式里 |
-| `self.<存储属性>` | `showPanel`/`hidePanel` 使用 `self.panel` 和 `self.visible`；`makeView` 读取 `self.settings`；`applicationDidFinishLaunching` 经 `self.panel` 写入；`launchApp` 无字段 offset 符号 |
 | 无原始 stdlib 链接名 | 不出现 `_sS...`/`_ss...` 原样名字（`_s8...` 是应用自身符号） |
 | 无 `arguments inferred` | 注解不再出现 |
 | 无 `^?`/`_?`/`N?` 可选哨兵 | 不出现可选值的内部哨兵常量名 |
-| 无 C 签名的 `struct ... *rdi`/`*x0` 头 | 头部不带 C 结构体指针参数 |
+| `self.<存储属性>` | `showPanel`/`hidePanel` 使用 `self.panel` 和 `self.visible`；`makeView` 读取 `self.settings`；`applicationDidFinishLaunching` 经 `self.panel` 写入；`launchApp` 行改为检查没有字段 offset 符号和 `struct ... *rdi`/`*x0` 头 |
 
-每项以 `[swift-style]`（全部满足）或 `[swift-gap]`（未满足，列出具体检查）打印，行首附指标：`func_header`、`let/var`、`c_types`、`c_casts`、`runtime`、`self_fields`、`field_offset`、`raw_stdlib`、`long_ids`（超过 27 字符的对象式调用名）。汇总行是 `Swift-style targets (informational unless --strict-swift): N cases, U open items out of T checks`。默认只报告，不影响退出码；加 `--strict-swift` 时未达成项与门禁一起决定退出状态（当前基线为 76 项未达成，`--strict-swift` 退出码 1，符合预期）。
+`let `/`var ` 局部声明由行首指标 `let/var=` 单独计数（暂无纯文本检查项，渲染层落地后 12 项检查需增加这一项）。每项以 `[swift-style]`（全部满足）或 `[swift-gap]`（未满足，列出具体检查）打印，行首附指标：`func_header`、`let/var`、`c_types`、`c_casts`、`runtime`、`self_fields`、`field_offset`、`raw_stdlib`、`long_ids`（超过 27 字符的对象式调用名）。汇总行是 `Swift-style targets (informational unless --strict-swift): N cases, U open items out of T checks`。默认只报告，不影响退出码；加 `--strict-swift` 时未达成项与门禁一起决定退出状态（当前基线为 68 项未达成 / 96 项，`--strict-swift` 退出码 1，符合预期）。
 
 渲染层落地时的参考形态（来自 `delegate.swift` 源码，仅作人工对照，不参与检查）：
 

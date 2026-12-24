@@ -957,6 +957,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='zword-objc-main-check-', dir=temp_parent) as tmp:
         store = args.store.resolve() if args.store is not None else Path(tmp) / 'store'
         store.mkdir(parents=True, exist_ok=True)
+        store.chmod(0o700)
         for index, arch in slices:
             print(f'=== slice {index if index is not None else "-"} ({arch}) ===')
             slice_record = {'image': index, 'arch': arch, 'main': None, 'methods': []}
