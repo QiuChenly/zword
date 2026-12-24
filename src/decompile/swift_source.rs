@@ -115,6 +115,9 @@ fn rewrite(
     {
         super::swift_self_fields::rewrite_lines(&mut working, &evidence);
     }
+    // A stack slot written once with a plain local is that local when it
+    // is read back; the reload is not a Swift expression of its own.
+    super::swift_spills::rewrite_spill_reads(&mut working);
     let self_register = self_register(function, &entry);
     let self_spills = self_spills(&working, self_register);
     let self_copies = self_copies(&working, &self_spills);
@@ -127,6 +130,7 @@ fn rewrite(
     param_names
         .entry(self_register.to_owned())
         .or_insert_with(|| "self".to_owned());
+    let suppress_globals = selector_reference_globals(&working, callees);
     let facts = Facts {
         entry: &entry,
         printed_name: &printed_name,
@@ -146,6 +150,7 @@ fn rewrite(
         param_decls,
         param_names,
         module_name: entry.symbol.module.clone(),
+        suppress_globals,
     };
     let mut origins = std::mem::take(&mut function.origins);
     let result = rewrite_all(&working, header_index, &facts, &mut origins, function.insns.len() as u32);
@@ -168,6 +173,12 @@ struct Entry {
     /// An `@objc` thunk: enters in the Objective-C ABI (`self` in `rdi` /
     /// `x0`, `_cmd` in `rsi` / `x1`), not the Swift register convention.
     objc_thunk: bool,
+    /// Whether the symbol states the parameter list (a parsed Swift
+    /// function, including a zero-parameter `...yyF` method: Swift then
+    /// takes no ABI argument registers). A readable identifier or a
+    /// specialization fallback says nothing about the arity, so the printed
+    /// ABI registers stand in for the parameters.
+    params_known: bool,
 }
 
 impl Entry {
@@ -175,44 +186,54 @@ impl Entry {
         if !swift_names::is_swift_symbol(raw) {
             return None;
         }
-        let symbol = swift_names::function(raw).or_else(|| {
-            // Compiler-generated Swift code symbols that are not source
-            // callables: value witnesses (`Vwst`, `Vwxx`, ...), metadata
-            // accessors (`Ma`), method lookup / metadata completion /
-            // witness table accessors and outlined value-witness operations.
-            let symbol = swift_names::symbol(raw)?;
-            let callable = match symbol.kind {
-                SwiftNameKind::TypeMetadataAccessor => true,
-                SwiftNameKind::Metadata => {
-                    const METADATA_CODE_TAGS: &[&str] = &[
-                        "methodLookup",
-                        "objcMetadataUpdate",
-                        "typeMetadataInstantiation",
-                        "typeMetadataCompletion",
-                        "protocolWitnessTableAccessor",
-                        "baseWitnessTable",
-                        "outlinedInitWithCopy",
-                        "outlinedInitWithTake",
-                        "outlinedAssignWithTake",
-                        "outlinedConsume",
-                        "outlinedAssignWithCopy",
-                        "outlinedDestroy",
-                        "outlinedCopy",
-                    ];
-                    METADATA_CODE_TAGS.iter().any(|tag| {
-                        symbol.name == *tag || symbol.name.ends_with(&format!(".{tag}"))
-                    }) || symbol.name.ends_with("ValueWitness")
-                        || symbol.name.ends_with(".witness")
+        // A parsed callable carries its parameter list (an empty one for a
+        // zero-parameter function); the metadata-code fallback below has no
+        // statement of its arity.
+        let (symbol, params_known) = match swift_names::function(raw) {
+            Some(symbol) => (symbol, true),
+            None => {
+                // Compiler-generated Swift code symbols that are not source
+                // callables: value witnesses (`Vwst`, `Vwxx`, ...), metadata
+                // accessors (`Ma`), method lookup / metadata completion /
+                // witness table accessors and outlined value-witness operations.
+                let symbol = swift_names::symbol(raw)?;
+                let callable = match symbol.kind {
+                    SwiftNameKind::TypeMetadataAccessor => true,
+                    SwiftNameKind::Metadata => {
+                        const METADATA_CODE_TAGS: &[&str] = &[
+                            "methodLookup",
+                            "objcMetadataUpdate",
+                            "typeMetadataInstantiation",
+                            "typeMetadataCompletion",
+                            "protocolWitnessTableAccessor",
+                            "baseWitnessTable",
+                            "outlinedInitWithCopy",
+                            "outlinedInitWithTake",
+                            "outlinedAssignWithTake",
+                            "outlinedConsume",
+                            "outlinedAssignWithCopy",
+                            "outlinedDestroy",
+                            "outlinedCopy",
+                        ];
+                        METADATA_CODE_TAGS.iter().any(|tag| {
+                            symbol.name == *tag || symbol.name.ends_with(&format!(".{tag}"))
+                        }) || symbol.name.ends_with("ValueWitness")
+                            || symbol.name.ends_with(".witness")
+                    }
+                    _ => false,
+                };
+                if !callable {
+                    return None;
                 }
-                _ => false,
-            };
-            callable.then_some(symbol)
-        })?;
+                (symbol, false)
+            }
+        };
         application_module(&symbol).then_some(Self {
             symbol,
             raw: raw.to_owned(),
             stdlib: false,
             objc_thunk: raw.ends_with("FTo") || raw.ends_with("FToTm"),
+            params_known,
         })
     }
 
@@ -235,6 +256,7 @@ impl Entry {
             raw: raw.to_owned(),
             stdlib: true,
             objc_thunk: false,
+            params_known: false,
             symbol: SwiftSymbol {
                 kind: SwiftNameKind::Function,
                 module: "Swift".to_owned(),
@@ -444,6 +466,7 @@ fn readable_entry(shown: &str) -> Option<Entry> {
         raw: String::new(),
         stdlib: false,
         objc_thunk: false,
+        params_known: false,
         symbol: SwiftSymbol {
             kind,
             module: String::new(),
@@ -583,6 +606,11 @@ struct Facts<'a> {
     line_sends: std::cell::RefCell<Vec<super::objc_messages::SendFact>>,
     /// The function's Swift module name (`LaunchOS`).
     module_name: String,
+    /// Synthetic `g_<hex>` globals on lines that hold an Objective-C
+    /// message send or `objc_msgSend` stub call: the selector/Method
+    /// reference argument, removed with its call so no raw `#selector`
+    /// spelling is invented for an unbound `SEL` word.
+    suppress_globals: BTreeSet<String>,
     /// The Swift header's parameter declarations (labels and types where
     /// the symbol states them; ABI register names are not shown).
     param_decls: Vec<String>,
@@ -779,6 +807,48 @@ fn import_variables(lines: &[SourceLine], _callees: &dyn CalleeSource) -> BTreeM
     out
 }
 
+/// Synthetic `g_<hex>` globals printed on lines that hold an Objective-C
+/// message send or stub call: the `SEL`/Method argument of the send. The
+/// member call the line becomes does not spell them (`setTarget:` →
+/// `target =`), so a bare `g_<hex>` stays as a comment-only token instead
+/// of becoming a guessed `#selector`.
+fn selector_reference_globals(
+    lines: &[SourceLine],
+    callees: &dyn CalleeSource,
+) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for line in lines {
+        let text = line.text.as_str();
+        if !text.contains("objc_msgSend") {
+            continue;
+        }
+        let bytes = text.as_bytes();
+        let mut index = 0usize;
+        while index + 2 < bytes.len() {
+            if bytes[index] == b'g' && bytes[index + 1] == b'_' {
+                let mut end = index + 2;
+                while end < bytes.len() && (bytes[end].is_ascii_hexdigit()) {
+                    end += 1;
+                }
+                let name = &text[index..end];
+                let valid = name.len() >= 8
+                    && name.len() <= 18
+                    && !bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                if valid
+                    && let Ok(address) = u64::from_str_radix(&name[2..], 16)
+                    && callees.objc_selector(address).is_some()
+                {
+                    out.insert(name.to_owned());
+                }
+                index = end.max(index + 1);
+                continue;
+            }
+            index += 1;
+        }
+    }
+    out
+}
+
 /// Locals a printed line initializes with the class object of an
 /// Objective-C class reference: `uint64_t v12 = objc_opt_self(g_100053320
 /// /* NSMenuItem */);` or the class-reference load `v12 = *(uint64_t*)&...
@@ -966,6 +1036,81 @@ fn short_type_path(path: &str) -> String {
     } else {
         path.to_owned()
     }
+}
+
+/// The short type a printed type metadata accessor names and whether it
+/// is a `merged` accessor, or `None` when the name is not one or its
+/// columns do not parse.
+///
+/// The plain accessor (`type_metadata_accessor_for_...`) and the `merged`
+/// accessor (`merged_type_metadata_accessor_for_...`, the accessor
+/// specialized for a type that is already complete) are both read by the
+/// name layer's metadata heuristic.
+fn metadata_accessor_short(name: &str) -> Option<(String, bool)> {
+    let meta = swift_names::metadata_accessor_display(name)?;
+    let merged = name
+        .trim_start_matches('_')
+        .starts_with("merged_type_metadata_accessor_for_");
+    Some((short_type_path(&meta.type_path), merged))
+}
+
+/// Whether a rewritten argument of a merged metadata accessor is fixed
+/// data of the accessor: the metadata request (`0`, `1`), a metatype
+/// (`X.self`, the lazy cache variable of a type's metadata), a constant
+/// address (`0x...`, `g_...`), with any trailing emitter comment ignored.
+fn is_metadata_accessor_fixed(arg: &str) -> bool {
+    let trimmed = without_comments(arg);
+    let trimmed = trimmed.trim().trim_start_matches('&').trim_start();
+    if trimmed == "0" || trimmed == "1" {
+        return true;
+    }
+    if let Some(hex) = trimmed.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(rest) = trimmed.strip_prefix("g_") {
+        return rest.len() >= 6 && rest.len() <= 16 && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(base) = trimmed.strip_suffix(".self") {
+        return !base.is_empty()
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+    }
+    false
+}
+
+/// `text` without its `/* ... */` comments.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        let Some(close) = rest[start + 2..].find("*/") else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 2 + close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The type printed by a metadata accessor's arguments
+/// (`&lazy_cache_variable_for_type_metadata_for_X` → `X.self`), or `None`.
+/// The lazy cache variable is the storage the accessor checks before it
+/// builds the metadata: it names the same type as the accessor itself.
+fn metadata_cache_argument_short(arg: &str) -> Option<String> {
+    let trimmed = without_comments(arg);
+    let trimmed = trimmed.trim().trim_start_matches('&').trim_start();
+    if !trimmed.starts_with("lazy_cache_variable_for_type_metadata_for_")
+        && !trimmed.starts_with("merged_lazy_cache_variable_for_type_metadata_for_")
+    {
+        return None;
+    }
+    let display = swift_names::type_metadata_display(trimmed)?;
+    Some(format!(
+        "{}.self",
+        short_type_path(&display.metadata.type_path)
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,10 +1581,15 @@ fn swift_header(
         symbol.path.clone()
     };
     let mut text = format!("func {path}");
-    let params = if facts.param_decls.is_empty() {
-        swift_parameters(symbol, facts.abi_params)
-    } else {
+    let params = if !facts.param_decls.is_empty() {
         facts.param_decls.clone()
+    } else if facts.entry.params_known && symbol.parameters.is_empty() {
+        // A parsed Swift symbol with no parameters (`...yyF`) states an
+        // empty parameter list: Swift passes no argument registers, so
+        // the ABI names the C header printed are not Swift parameters.
+        Vec::new()
+    } else {
+        swift_parameters(symbol, facts.abi_params)
     };
     // A Swift function declaration always carries its parameter list, even
     // when the symbol has none (no parens would not parse as Swift).
@@ -1582,7 +1732,7 @@ fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Fac
     if let Some(outcome) = rewrite_declaration(core, indent, facts) {
         return outcome;
     }
-    if is_implicit_statement(core) {
+    if is_implicit_statement(core) || is_noisy_swift_runtime_statement(core) {
         return LineOutcome::Drop;
     }
     if core == "__trap()" {
@@ -1604,7 +1754,11 @@ fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Fac
 }
 
 /// A bare statement whose Swift spelling is still an implicit runtime
-/// helper (`LaunchSettings.witnessTable()`, `Representation_consume(v1)`).
+/// helper (`LaunchSettings.witnessTable()`, `Representation_consume(v1)`,
+/// `Swift.retain(v3)`): dropped only when that call is the whole statement
+/// (its opening `(` closes at the very end). A wrapper around a value that
+/// is used (`Swift.retain(v3) + 1`, `x = Swift.retain(v3)`) and an assigned
+/// result (`let v2 = Swift.beginAccess(...)`) stay.
 fn is_implicit_rewritten_statement(text: &str) -> bool {
     let trimmed = text.trim();
     let Some(open) = trimmed.find('(') else {
@@ -1613,7 +1767,22 @@ fn is_implicit_rewritten_statement(text: &str) -> bool {
     if !trimmed.ends_with(')') {
         return false;
     }
+    let inner = &trimmed[open + 1..];
+    if matching_close(inner) != Some(inner.len()) {
+        return false;
+    }
     let name = trimmed[..open].trim();
+    if matches!(
+        name,
+        "Swift.beginAccess"
+            | "Swift.endAccess"
+            | "Swift.retain"
+            | "Swift.release"
+            | "Swift.bridgeObjectRetain"
+            | "Swift.bridgeObjectRelease"
+    ) {
+        return true;
+    }
     name.ends_with(".witnessTable")
         || outlined_operation(name.rsplit('.').next().unwrap_or(name))
 }
@@ -1737,6 +1906,26 @@ fn is_implicit_statement(core: &str) -> bool {
         || name.starts_with("lazy_protocol_witness_table_accessor_for_")
         || name.starts_with("protocol_witness_table_accessor_for_")
         || outlined_operation(name)
+}
+
+/// A bare `Swift.<runtime>` call statement the emitter's own rewriting
+/// leaves (`Swift.beginAccess(...)`, `Swift.retain(...)`): Swift source does
+/// not spell these runtime lifetime/access calls, and their result is not
+/// used. A used or assigned result is not a bare statement and stays.
+fn is_noisy_swift_runtime_statement(core: &str) -> bool {
+    const PREFIXES: [&str; 6] = [
+        "Swift.beginAccess(",
+        "Swift.endAccess(",
+        "Swift.retain(",
+        "Swift.release(",
+        "Swift.bridgeObjectRetain(",
+        "Swift.bridgeObjectRelease(",
+    ];
+    let Some(prefix) = PREFIXES.iter().find(|prefix| core.starts_with(**prefix)) else {
+        return false;
+    };
+    let rest = &core[prefix.len()..];
+    matching_close(rest).is_some_and(|len| prefix.len() + len == core.len())
 }
 
 /// A printed outlined value-witness operation (`Representation_consume`,
@@ -2078,12 +2267,18 @@ fn collapse_initializer_calls(text: &str) -> String {
 /// to Objective-C bridges implicitly, and the bridge call is a runtime
 /// detail.
 fn collapse_string_bridges(text: &str) -> String {
-    const HEAD: &str = "String.bridgeToObjectiveC(";
+    const HEADS: [&str; 2] = [
+        "String.bridgeToObjectiveC(",
+        "String._bridgeToObjectiveC(",
+    ];
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    while let Some(offset) = text[cursor..].find(HEAD) {
-        let start = cursor + offset;
-        let open = start + HEAD.len();
+    while let Some((start, head)) = HEADS
+        .iter()
+        .filter_map(|head| text[cursor..].find(head).map(|offset| (cursor + offset, *head)))
+        .min_by_key(|(start, _)| *start)
+    {
+        let open = start + head.len();
         let Some(len) = matching_close(&text[open..]) else {
             break;
         };
@@ -2467,37 +2662,111 @@ fn simplify_operand_before(prefix: &str) -> Option<(usize, String)> {
 /// Remove the retain/release wrappers that only hold a value for ARC
 /// (`objc_retainAutoreleasedReturnValue(x)` → `x`, `objc_retain(x)` → `x`,
 /// `swift_retain(x)` → `x`): in Swift source the value is the argument.
+///
+/// A wrapper is stripped only when it covers the whole expression it
+/// starts: its `(` closes at the end of the text (or of the right-hand
+/// side of a simple `lhs = ...` assignment), whatever nested parentheses or
+/// commas the inner value carries
+/// (`objc_retainAutoreleasedReturnValue(objc_msgSend(a, b))` →
+/// `objc_msgSend(a, b)`). A wrapper inside a larger expression
+/// (`objc_retain(x) + y`) stays. The Mach-O spelling with a leading
+/// underscore (`_objc_retainAutoreleasedReturnValue`) is accepted too.
 fn unwrap_retainers(text: &str) -> String {
-    const WRAPPERS: [&str; 6] = [
-        "objc_retainAutoreleasedReturnValue",
-        "objc_claimAutoreleasedReturnValue",
-        "objc_unsafeClaimAutoreleasedReturnValue",
-        "objc_autoreleaseReturnValue",
-        "objc_retain",
-        "swift_retain",
-    ];
+    if text.len() > MAX_LINE {
+        return text.trim().to_owned();
+    }
     let mut out = text.trim().to_owned();
     for _ in 0..8 {
-        let mut unwrapped = None;
-        for wrapper in WRAPPERS {
-            if let Some(rest) = out.strip_prefix(wrapper)
-                && let Some(inner) = rest.strip_prefix('(')
-                && let Some(len) = matching_close(inner)
-                && len == inner.len()
-            {
-                let arg = inner[..len - 1].trim();
-                if !arg.is_empty() && !arg.contains(',') && !arg.contains(['(', ')']) {
-                    unwrapped = Some(arg.to_owned());
-                    break;
-                }
-            }
+        if let Some(inner) = whole_retainer_argument(&out) {
+            out = inner;
+            continue;
         }
-        match unwrapped {
-            Some(inner) => out = inner,
-            None => break,
+        // `lhs = wrapper(...)`: the wrapper covers the whole right-hand
+        // side; the assignment itself stays.
+        if let Some((lhs, rhs)) = split_top_level_assign(&out)
+            && let Some(inner) = whole_retainer_argument(rhs.trim_start())
+        {
+            out = format!("{} = {}", lhs.trim_end(), inner);
+            continue;
         }
+        break;
     }
     out
+}
+
+/// The argument of a retain/release pass-through wrapper that spans all of
+/// `text` (`objc_retainAutoreleasedReturnValue(x)` → `Some("x")`), or
+/// `None`. The wrapper's opening `(` must close at the end of `text`, so
+/// nested parentheses and commas inside the value are preserved.
+fn whole_retainer_argument(text: &str) -> Option<String> {
+    const WRAPPERS: [&str; 12] = [
+        "objc_retainAutoreleasedReturnValue",
+        "_objc_retainAutoreleasedReturnValue",
+        "objc_claimAutoreleasedReturnValue",
+        "_objc_claimAutoreleasedReturnValue",
+        "objc_unsafeClaimAutoreleasedReturnValue",
+        "_objc_unsafeClaimAutoreleasedReturnValue",
+        "objc_autoreleaseReturnValue",
+        "_objc_autoreleaseReturnValue",
+        "objc_retain",
+        "_objc_retain",
+        "swift_retain",
+        "_swift_retain",
+    ];
+    for wrapper in WRAPPERS {
+        let Some(rest) = text.strip_prefix(wrapper) else {
+            continue;
+        };
+        let Some(inner) = rest.strip_prefix('(') else {
+            continue;
+        };
+        if matching_close(inner) != Some(inner.len()) {
+            continue;
+        }
+        let arg = inner[..inner.len() - 1].trim();
+        if !arg.is_empty() {
+            return Some(arg.to_owned());
+        }
+    }
+    None
+}
+
+/// Split `lhs = rhs` at the first top-level single `=` (`==`, `!=`, `<=`,
+/// `>=`, compound assignments and `=` inside parentheses or brackets do not
+/// count). `None` when the text has no such assignment.
+fn split_top_level_assign(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    for (index, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let before = index.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+                let after = bytes.get(index + 1).copied();
+                let compound = matches!(
+                    before,
+                    Some(b'!')
+                        | Some(b'<')
+                        | Some(b'>')
+                        | Some(b'=')
+                        | Some(b'+')
+                        | Some(b'-')
+                        | Some(b'*')
+                        | Some(b'/')
+                        | Some(b'%')
+                        | Some(b'&')
+                        | Some(b'|')
+                        | Some(b'^')
+                );
+                if after != Some(b'=') && !compound {
+                    return Some((&text[..index], &text[index + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Remove the emitter's annotation comments (`/* arguments inferred */`,
@@ -2668,18 +2937,33 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
             _ => format!("{class}()"),
         });
     }
-    if name.starts_with("type_metadata_accessor_for_")
-        && let Some(meta) = swift_names::metadata_accessor_display(name)
-    {
-        let short = short_type_path(&meta.type_path);
+    if let Some((short, merged)) = metadata_accessor_short(name) {
         let rewritten: Vec<String> = args
             .iter()
-            .map(|arg| rewrite_names_and_fields(arg, facts))
+            .map(|arg| {
+                metadata_cache_argument_short(arg)
+                    .unwrap_or_else(|| rewrite_names_and_fields(arg, facts))
+            })
             .collect();
-        if rewritten.len() == 1 && rewritten[0].trim() == "0" {
+        if !merged {
+            if rewritten.len() == 1 && rewritten[0].trim() == "0" {
+                return Some(format!("{short}.self"));
+            }
+            return Some(format!("{short}.self({})", rewritten.join(", ")));
+        }
+        // A merged accessor's fixed arguments are the accessor's own
+        // identity (the type metadata request, the lazy cache variable of a
+        // type's metadata and the context/descriptor address): they are
+        // dropped and only a dynamic argument is shown.
+        let rest: Vec<&str> = rewritten
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| !is_metadata_accessor_fixed(arg))
+            .collect();
+        if rest.is_empty() {
             return Some(format!("{short}.self"));
         }
-        return Some(format!("{short}.self({})", rewritten.join(", ")));
+        return Some(format!("{short}.self({})", rest.join(", ")));
     }
     let rewritten: Vec<String> = args
         .iter()
@@ -2689,17 +2973,20 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
     // arguments untouched for the rest of the line pass — unless the
     // runtime table gives a witness-table/accessor spelling, which is the
     // better name for a mangled runtime callee.
+    let descriptive = descriptive_call(name, &rewritten, facts);
     if plain_spell(name, true, facts, 0).is_some() || readable_call(name, facts).is_some() {
-        if let Some(rendered) = runtime_call(name, &rewritten) {
-            return Some(rendered);
-        }
-        // A descriptive call with labels is handled below before the
-        // plain two-column spelling takes over.
-        if !descriptive_candidate(name) {
-            return None;
+        // A descriptive call whose printed columns state labels is the
+        // richer spelling; otherwise the runtime table may name it.
+        if descriptive.is_none() {
+            if let Some(rendered) = runtime_call(name, &rewritten) {
+                return Some(rendered);
+            }
+            if !descriptive_candidate(name) {
+                return None;
+            }
         }
     }
-    if let Some((path, labels)) = descriptive_call(name, &rewritten, facts) {
+    if let Some((path, labels)) = descriptive {
         return Some(render_labeled_call(&path, &labels, &rewritten));
     }
     runtime_call(name, &rewritten)
@@ -2710,6 +2997,13 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
 /// generic stdlib specializations): its readable path with the labels the
 /// table states.
 fn runtime_call(name: &str, args: &[String]) -> Option<String> {
+    // Lowering helpers (`swift_retain`, `swift_isUniquelyReferenced...`,
+    // `objc_retain...`) are handled by the dedicated passes: their Swift
+    // spellings are `isKnownUniquelyReferenced`, `Swift.allocObject`, or
+    // dropped as implicit calls, never a runtime table path.
+    if name.starts_with("swift_") || name.starts_with("objc_") {
+        return None;
+    }
     let call = super::swift_runtime::swift_call_name(name)?;
     if call.path.is_empty() || call.path == name && call.labels.is_empty() {
         return None;
@@ -2717,6 +3011,14 @@ fn runtime_call(name: &str, args: &[String]) -> Option<String> {
     let mut path = call.path.clone();
     if let Some(base) = path.strip_suffix(".self") {
         path = format!("{}.self", short_type_path(base));
+    }
+    // Inside the module's own source, a type path needs no leading module
+    // (`Dispatch.DispatchWorkItemFlags` → `DispatchWorkItemFlags`).
+    if !call.module.is_empty()
+        && let Some(rest) = path.strip_prefix(&format!("{}.", call.module))
+        && !rest.is_empty()
+    {
+        path = rest.to_owned();
     }
     if args.len() == 1
         && args[0].trim() == "0"
@@ -2729,7 +3031,7 @@ fn runtime_call(name: &str, args: &[String]) -> Option<String> {
     {
         return Some(path);
     }
-    if !call.labels.is_empty() && call.labels.len() <= args.len() {
+    if !call.labels.is_empty() && call.labels.len() == args.len() {
         return Some(render_labeled_call(&path, &call.labels, args));
     }
     if matches!(
@@ -2744,7 +3046,7 @@ fn runtime_call(name: &str, args: &[String]) -> Option<String> {
             || path.ends_with(".protocolWitnessTableAccessor")
             || path.ends_with(".witnessTable"))
     {
-        return Some(path);
+        return Some(format!("{path}()"));
     }
     Some(format!("{path}({})", args.join(", ")))
 }
@@ -2760,12 +3062,22 @@ fn render_labeled_call(path: &str, labels: &[String], args: &[String]) -> String
     if labels.is_empty() || labels.len() > args.len() {
         return format!("{path}({})", args.join(", "));
     }
+    let last_label = &labels[labels.len() - 1];
+    let rest = &args[labels.len() - 1..];
+    if last_label.is_empty() || last_label == "_" {
+        // Unlabeled arguments take no tuple: the labels cover the named
+        // prefix only, and the remaining arguments stay plain.
+        let mut parts: Vec<String> = Vec::with_capacity(args.len());
+        for (index, label) in labels.iter().enumerate().take(labels.len() - 1) {
+            parts.push(label_argument(label, &args[index]));
+        }
+        parts.extend(rest.iter().cloned());
+        return format!("{path}({})", parts.join(", "));
+    }
     let mut parts: Vec<String> = Vec::with_capacity(labels.len());
     for (index, label) in labels.iter().enumerate().take(labels.len() - 1) {
         parts.push(label_argument(label, &args[index]));
     }
-    let last_label = &labels[labels.len() - 1];
-    let rest = &args[labels.len() - 1..];
     let value = if rest.len() == 1 {
         rest[0].clone()
     } else {
@@ -2787,6 +3099,12 @@ fn label_argument(label: &str, value: &str) -> String {
 /// columns (module/owner/member/labels).
 fn descriptive_candidate(name: &str) -> bool {
     if name.len() < 4 || name.len() > 260 || !name.contains('_') {
+        return false;
+    }
+    // A `merged_` printed record (`merged_protocol_conformance_descriptor_for_...`)
+    // is excluded by its own prefix below.
+    let stem = name.strip_prefix("merged_").unwrap_or(name);
+    if stem.starts_with("protocol_conformance_descriptor_for_") {
         return false;
     }
     for excluded in [
@@ -2859,7 +3177,9 @@ fn descriptive_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<(S
     if position == owner_start || position >= columns.len() || !lower(columns[position]) {
         return None;
     }
-    let owner = columns[owner_start..position].join(".");
+    let type_columns = &columns[owner_start..position];
+    let owner = reconstruct_type_columns(type_columns)
+        .unwrap_or_else(|| type_columns.join("."));
     let member = columns[position];
     position += 1;
     // Lowercase columns after the member are argument labels; capitalized
@@ -2895,6 +3215,106 @@ fn descriptive_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<(S
         format!("{owner}.{member}")
     };
     Some((path, labels))
+}
+
+/// The column count of a Swift standard-library generic container type:
+/// the printed identifier loses the angle brackets, so a flattened type
+/// path (`Swift_Array_Swift_String`) is rebuilt into `Array<String>` only
+/// for containers whose arity is fixed (`Array`, `Set`, `Optional`,
+/// `Dictionary`, ...).
+fn stdlib_type_arity(name: &str) -> Option<usize> {
+    Some(match name {
+        "Array" | "Set" | "Optional" | "ContiguousArray" | "ArraySlice"
+        | "Range" | "ClosedRange" | "CollectionOfOne" | "UnsafeBufferPointer"
+        | "UnsafeMutableBufferPointer" => 1,
+        "Dictionary" | "Result" | "KeyValuePairs" => 2,
+        _ => return None,
+    })
+}
+
+fn is_printable_module_column(column: &str) -> bool {
+    matches!(
+        column,
+        "Swift" | "Foundation" | "Dispatch" | "CoreGraphics" | "ObjectiveC"
+    )
+}
+
+/// Rebuild a flattened printed type path: stdlib generic containers get
+/// their arguments back (`Array<String>`, `Dictionary<String, Int>`), and
+/// other capitalized columns join as a qualified type path
+/// (`LaunchOS.LayoutEntry`). `None` when the columns do not form one whole
+/// type expression (the caller keeps its plain column join).
+fn reconstruct_type_columns(columns: &[&str]) -> Option<String> {
+    let mut index = 0usize;
+    let text = reconstruct_type(columns, &mut index)?;
+    (index == columns.len()).then_some(text)
+}
+
+fn reconstruct_type(columns: &[&str], index: &mut usize) -> Option<String> {
+    let column = *columns.get(*index)?;
+    *index += 1;
+    if let Some(arity) = stdlib_type_arity(column) {
+        let start = *index;
+        let mut args: Vec<String> = Vec::with_capacity(arity);
+        let mut probe = start;
+        for _ in 0..arity {
+            if probe >= columns.len() {
+                break;
+            }
+            let Some(arg) = reconstruct_type(columns, &mut probe) else {
+                break;
+            };
+            args.push(arg);
+        }
+        if args.len() == arity {
+            *index = probe;
+            return Some(format!("{column}<{}>", args.join(", ")));
+        }
+        *index = start;
+        return Some(column.to_owned());
+    }
+    if is_printable_module_column(column) {
+        let name = *columns.get(*index)?;
+        *index += 1;
+        if let Some(arity) = stdlib_type_arity(name) {
+            let start = *index;
+            let mut args: Vec<String> = Vec::with_capacity(arity);
+            let mut probe = start;
+            for _ in 0..arity {
+                if probe >= columns.len() {
+                    break;
+                }
+                let Some(arg) = reconstruct_type(columns, &mut probe) else {
+                    break;
+                };
+                args.push(arg);
+            }
+            if args.len() == arity {
+                *index = probe;
+                return Some(format!("{name}<{}>", args.join(", ")));
+            }
+            *index = start;
+        }
+        return Some(name.to_owned());
+    }
+    if column.len() == 1 && column.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return Some(column.to_owned());
+    }
+    // A module-qualified type (`LaunchOS.LayoutEntry`): capitalized columns
+    // up to a standard-library module or a known container.
+    let mut parts = vec![column.to_owned()];
+    while let Some(next) = columns.get(*index) {
+        if next.starts_with(|c: char| c.is_ascii_uppercase())
+            && !is_printable_module_column(next)
+            && stdlib_type_arity(next).is_none()
+        {
+            parts.push((*next).to_owned());
+            *index += 1;
+        } else {
+            break;
+        }
+    }
+    Some(parts.join("."))
 }
 
 /// Remove `*(uint64_t*)(<slot>) + ` before a field offset name when the
@@ -2933,6 +3353,8 @@ fn strip_offset_load(out: &mut String) {
     for prefix in [
         "*(uint64_t*)&",
         "*(uint64_t*) &",
+        "*(uint64_t *)&",
+        "*(uint64_t *) &",
         "(uint64_t)&",
         "(uint64_t) &",
         "&",
@@ -2940,8 +3362,35 @@ fn strip_offset_load(out: &mut String) {
         if out.ends_with(prefix) {
             let new_len = out.len() - prefix.len();
             out.truncate(new_len);
+            strip_offset_load_paren(out);
             return;
         }
+    }
+}
+
+/// Drop the opening `(` of a parenthesised operand whose first token was
+/// the offset load (`(uint64_t *)(*(uint64_t*)&symbol + r13)`): once the
+/// load is rewritten to `self.<field>`, that `(` would be left open in
+/// `(uint64_t *)(self.<field>` (its `)` is still in the unprocessed input,
+/// the rewrite stands right after the `(`). Only a `(` in operand
+/// position (after a cast `)`, an operator, a comma or at the start) is
+/// dropped; the `(` of a call `foo(*(uint64_t*)&symbol + r13)` belongs to
+/// the call and stays.
+fn strip_offset_load_paren(out: &mut String) {
+    for _ in 0..4 {
+        let trimmed = out.trim_end();
+        let Some(open) = trimmed.strip_suffix('(').map(|head| head.len()) else {
+            return;
+        };
+        let before = trimmed[..open].trim_end();
+        let operand_position = before
+            .as_bytes()
+            .last()
+            .is_none_or(|b| matches!(b, b')' | b'(' | b',' | b'=' | b'+' | b'-' | b'*' | b'&'));
+        if !operand_position {
+            return;
+        }
+        out.truncate(open);
     }
 }
 
@@ -3017,16 +3466,38 @@ fn remove_self_register_prefix(text: &str, facts: &Facts<'_>) -> String {
                         .get(after)
                         .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
                     {
-                        matched = Some(end);
+                        matched = Some((end, after));
                         break;
                     }
                 }
             }
         }
         match matched {
-            Some(truncate_to) => {
+            Some((truncate_to, after_tail)) => {
+                // A call's closing `)` follows the self arithmetic
+                // (`retain(*(uint64_t*)&field + r13)`); keep as many
+                // closers as the kept prefix has unmatched `(`.
+                let open = out[..truncate_to].bytes().filter(|&b| b == b'(').count();
+                let close = out[..truncate_to].bytes().filter(|&b| b == b')').count();
+                let unmatched = open.saturating_sub(close);
+                let mut closers = 0usize;
+                let trailing = &out[after_tail..];
+                let start = trailing
+                    .find(|c: char| c != ' ')
+                    .unwrap_or(trailing.len());
+                for byte in trailing.as_bytes()[start..].iter() {
+                    if *byte == b')' {
+                        closers += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let keep = unmatched.min(closers);
                 out.truncate(truncate_to);
-                search = truncate_to;
+                for _ in 0..keep {
+                    out.push(')');
+                }
+                search = out.len();
             }
             None => search = end.max(at + 5),
         }
@@ -3097,10 +3568,30 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     if let Some(spelled) = resolve_global(name, facts, depth) {
         return Some(spelled);
     }
-    if name.starts_with("type_metadata_accessor_for_")
-        && let Some(meta) = swift_names::metadata_accessor_display(name)
+    if let Some((short, _)) = metadata_accessor_short(name) {
+        return Some(format!("{short}.self"));
+    }
+    // The lazy metadata cache variable a metadata accessor checks before
+    // building the record: the cache is proof of the type's metadata, so
+    // the reference spells the metatype.
+    if let Some(display) = swift_names::type_metadata_display(name)
+        && !display.accessor
     {
-        return Some(format!("{}.self", short_type_path(&meta.type_path)));
+        return Some(format!(
+            "{}.self",
+            short_type_path(&display.metadata.type_path)
+        ));
+    }
+    // A protocol conformance descriptor record: the runtime table reads
+    // its printed columns and spells `<Type>.<Protocol>.conformance`
+    // (also for a `merged_` descriptor). The `&` of a reference stays, as
+    // on a witness table reference; an ambiguous name is left as printed.
+    if (name.starts_with("protocol_conformance_descriptor_for_")
+        || name.starts_with("merged_protocol_conformance_descriptor_for_"))
+        && let Some(call) = super::swift_runtime::swift_call_name(name)
+        && !call.path.is_empty()
+    {
+        return Some(call.path);
     }
     if let Some(rest) = name.strip_prefix("type_metadata_for_") {
         if !rest.is_empty() {
@@ -3111,6 +3602,7 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     if let Some(table) = name
         .strip_prefix("lazy_protocol_witness_table_accessor_for_type_")
         .or_else(|| name.strip_prefix("protocol_witness_table_accessor_for_type_"))
+        .or_else(|| name.strip_prefix("merged_lazy_protocol_witness_table_accessor_for_type_"))
     {
         let type_part = table.split("_and_").next().unwrap_or(table);
         let short = type_part.rsplit('_').next().unwrap_or(type_part);
@@ -3127,6 +3619,8 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     if let Some(table) = name
         .strip_prefix("protocol_witness_table_for_")
         .or_else(|| name.strip_prefix("generic_protocol_witness_table_for_"))
+        .or_else(|| name.strip_prefix("merged_lazy_protocol_witness_table_cache_variable_for_type_"))
+        .or_else(|| name.strip_prefix("lazy_protocol_witness_table_cache_variable_for_type_"))
     {
         let type_part = table
             .split_once("_in_conformance_")
@@ -3150,7 +3644,7 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     if let Some(swift) = foundation_call(name) {
         return Some(swift);
     }
-    if name.starts_with("_extension_in_") {
+    if name.starts_with("_extension_in_") || name.starts_with("static_extension_in_") {
         if let Some(swift) = extension_call(name) {
             return Some(swift);
         }
@@ -3159,36 +3653,35 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
         && name.len() > 3
         && name.as_bytes()[2].is_ascii_alphanumeric()
     {
+        // A protocol witness table accessor or cache variable
+        // (`...Wl`, `...WL`, merged `...WlTm`/`...WLTm`): the runtime
+        // table reads the demangled record and names the table
+        // (`Type.witnessTable`). This precedes the generic name-layer
+        // path, which flattens generic type arguments.
+        let core = name.strip_suffix("Tm").unwrap_or(name);
+        if core.ends_with("Wl") || core.ends_with("WL") {
+            let raw = format!("_${}", &name[1..]);
+            if let Some(call) = super::swift_runtime::swift_call_name(&raw) {
+                let mut path = call.path.clone();
+                if !call.module.is_empty()
+                    && let Some(rest) = path.strip_prefix(&format!("{}.", call.module))
+                    && !rest.is_empty()
+                {
+                    path = rest.to_owned();
+                }
+                if !path.is_empty()
+                    && path.len() <= 120
+                    && !path.contains(['(', ')', ' ', '\t', '\n'])
+                {
+                    return Some(path);
+                }
+            }
+        }
         // A printed mangled standard-library or thunk symbol whose `_$s`
         // prefix became `_s`: recover it and read the demangled text
         // (value-witness helpers, then the member column).
         if let Some(swift) = reconstructed_swift(name) {
             return Some(swift);
-        }
-        // A protocol witness table accessor (`...Wl`, `...WL`): its type
-        // names the table (`Type.witnessTable`).
-        if name.ends_with("Wl") || name.ends_with("WL") {
-            let raw = format!("_${}", &name[1..]);
-            if let Some(call) = super::swift_runtime::swift_call_name(&raw) {
-                let ty = call.owner.clone().unwrap_or_else(|| {
-                    call.path
-                        .strip_suffix(".protocolWitnessTableAccessor")
-                        .or_else(|| call.path.strip_suffix(".witnessTable"))
-                        .unwrap_or(&call.path)
-                        .to_owned()
-                });
-                let short = ty
-                    .rsplit(['.', '<'])
-                    .next()
-                    .unwrap_or(&ty)
-                    .trim_end_matches('>')
-                    .trim_start_matches('_');
-                if !short.is_empty()
-                    && short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    return Some(format!("{short}.witnessTable"));
-                }
-            }
         }
     }
     if let Some(member) = stdlib_member(name) {
@@ -3282,12 +3775,32 @@ fn resolve_global(name: &str, facts: &Facts<'_>, depth: u8) -> Option<String> {
         .and_then(|literals| literals.data_symbol(address))
         .map(|(_, name)| name);
     if let Some(raw) = symbol {
+        // A metadata accessor's lazy cache variable has no Swift spelling of
+        // its own (the accessor call reads as `<Type>.self`, the cache
+        // operand as `<Type>.self`): the address is not a named constant.
+        if raw.starts_with("lazy_cache_variable_for_type_metadata_for_") {
+            return None;
+        }
         if let Some(spelled) = swift_storage_spelling(&raw, facts, depth) {
             return Some(spelled);
         }
     }
     if let Some(global_data) = facts.callees.data_swift_global(address) {
         return Some(swift_global_spelling(&global_data));
+    }
+    if let Some(selector) = facts.callees.objc_selector(address) {
+        let clean = !selector.is_empty()
+            && selector.len() <= 120
+            && selector
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
+            && !selector.starts_with(|c: char| c.is_ascii_digit());
+        if clean {
+            if selector.contains(':') {
+                return Some(format!("Selector(\"{selector}\")"));
+            }
+            return Some(format!("#selector({selector})"));
+        }
     }
     if let Some(data) = facts.callees.data_name(address)
         && data != name
@@ -3489,13 +4002,26 @@ fn foundation_call(name: &str) -> Option<String> {
 /// the receiver type and the member:
 /// `String.bridgeToObjectiveC`.
 fn extension_call(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("_extension_in_")?;
+    let rest = name
+        .strip_prefix("static_extension_in_")
+        .or_else(|| name.strip_prefix("_extension_in_"))?;
     let (left, right) = rest.split_once("__")?;
-    let receiver = left.rsplit('_').next()?;
+    // A Clang-imported class receiver is printed with its pseudo-module
+    // (`__C_OS_dispatch_queue`): its columns are the class name itself.
+    let receiver = if let Some(class) = left.strip_prefix("__C_") {
+        if class.is_empty() || !class.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        class
+    } else {
+        let receiver = left.rsplit('_').next()?;
+        if receiver.is_empty() || !receiver.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        receiver
+    };
     let member = right.split("___").next()?;
-    if receiver.is_empty()
-        || member.is_empty()
-        || !receiver.bytes().all(|b| b.is_ascii_alphanumeric())
+    if member.is_empty()
         || !member.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || !member.starts_with(|c: char| c.is_ascii_lowercase())
     {
@@ -3807,7 +4333,9 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
     {
         let selector_index = if name == "objc_msgSend_stret" { 2usize } else { 1usize };
         let receiver_index = if name == "objc_msgSend_stret" { 1usize } else { 0usize };
-        let selector = args.get(selector_index).and_then(|arg| string_literal(arg));
+        let selector = args
+            .get(selector_index)
+            .and_then(|arg| string_literal(arg).or_else(|| selector_global(arg, facts)));
         let candidates = match selector {
             Some(selector) => vec![selector],
             None => facts
@@ -3855,7 +4383,12 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
         .and_then(|(_, rest)| rest.split(" */").next().map(str::trim))
         .map(str::to_owned)
         .or_else(|| facts.class_vars.get(printed_receiver).cloned());
-    let call_args: Vec<&String> = args.iter().skip(first_arg).collect();
+    let call_args: Vec<&String> = args
+        .iter()
+        .skip(first_arg)
+        .filter(|arg| !facts.suppress_globals.contains(arg.trim()))
+        .filter(|arg| !is_folded_constant(arg))
+        .collect();
     // A send of the line's printed calls: the receiver facts of the call
     // matched by its selector and receiver text (several sends in one
     // function may share a selector with different receiver classes).
@@ -3954,6 +4487,25 @@ fn render_method_send(
     call_args: &[&String],
 ) -> String {
     let arity = selector.matches(':').count();
+    // A Non-property `setX:` method imports into Swift as `setX(_:)`:
+    // the base name is the whole selector stem, not the bridging `set`
+    // word, and the argument is unlabeled (`setActivationPolicy(0)`).
+    if arity == 1
+        && name == "set"
+        && let Some(stem) = selector.strip_suffix(':')
+        && let Some(rest) = stem.strip_prefix("set")
+        && rest.starts_with(|c: char| c.is_ascii_uppercase())
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let mut call = format!("{receiver}.{stem}(");
+        if let Some(arg) = call_args.first() {
+            call.push_str(arg);
+        } else {
+            call.push_str("/* arguments not recovered */");
+        }
+        call.push(')');
+        return call;
+    }
     // `setVerb:` methods (not properties) take their argument unlabeled in
     // Swift (`setActivationPolicy(_:)`); the mechanical bridging labels
     // would repeat the verb's noun.
@@ -3989,10 +4541,28 @@ fn render_method_send(
     call
 }
 
+/// Whether a printed argument is an integer constant the emitter folded
+/// out of an argument's original value (`0x100000000000001b`, or a
+/// two-word small-string literal `0x9788e520, 0xa400000000000000` — each
+/// word separately): such a word is not the Swift source value and is
+/// dropped from a Swift method call rather than printed as an argument.
+fn is_folded_constant(arg: &str) -> bool {
+    let arg = arg.trim();
+    if let Some(hex) = arg
+        .strip_prefix("0x")
+        .or_else(|| arg.strip_prefix("0X"))
+    {
+        return !hex.is_empty()
+            && hex.len() >= 9
+            && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 /// Swift member-call syntax from a selector alone, for a send whose class
-/// or SDK declaration is unknown. A zero-argument selector on a known
-/// receiver is its member (`v.layer`); a selector with arguments becomes
-/// the bridging method call (`recv.set(alphaValue: arg)`).
+/// or SDK declaration is unknown. A zero-argument selector is its member
+/// (`v.layer`); a selector with arguments becomes the bridging method call
+/// (`recv.set(alphaValue: arg)`).
 fn mechanical_send(
     receiver: &str,
     selector: &str,
@@ -4002,15 +4572,37 @@ fn mechanical_send(
     if receiver.is_empty() || selector.is_empty() {
         return None;
     }
+    // A fresh stack-slot receiver (`*(uint64_t*)(rsp - 0x68)` at the C
+    // emitter, or the already simplified `(rsp - 0x68).pointee`) is the
+    // slot read like any other expression: its member call is reached
+    // through the same plain-member branch.
+    let receiver = normalized_send_receiver(receiver);
     if !selector.contains(':') {
-        let simple = receiver.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '(')
-            || receiver == "self"
-            || receiver == "super";
-        return (call_args.is_empty() && (known_receiver || simple)).then(|| format!("{receiver}.{selector}"));
+        let _ = known_receiver;
+        return call_args
+            .is_empty()
+            .then(|| format!("{receiver}.{selector}"));
     }
     let name = swift_expr::swift_base_name(selector);
     let labels = swift_expr::swift_labels(selector);
-    Some(render_method_send(receiver, &name, &labels, selector, call_args))
+    Some(render_method_send(&receiver, &name, &labels, selector, call_args))
+}
+
+/// A message receiver as the member call spells it: a fresh stack-slot
+/// pointee receiver (`*(uint64_t*)(rsp - 0x68)`) is the slot read
+/// (`(rsp - 0x68).pointee`, the same spelling the rest of the expression
+/// pass produces). Any other receiver is kept as it is.
+fn normalized_send_receiver(receiver: &str) -> String {
+    let receiver = receiver.trim();
+    for prefix in ["*(uint64_t*)", "*(uint64_t *)"] {
+        if let Some(rest) = receiver.strip_prefix(prefix)
+            && rest.starts_with('(')
+            && matching_close(&rest[1..]) == Some(rest.len() - 1)
+        {
+            return format!("{rest}.pointee");
+        }
+    }
+    receiver.to_owned()
 }
 
 fn lower_first_letter(text: &str) -> String {
@@ -4179,6 +4771,7 @@ fn printed_message_selectors(text: &str) -> Vec<(String, String)> {
         if matches!(
             name,
             "objc_msgSend" | "objc_msgSend_stret" | "objc_msgSend_fpret" | "objc_msgSend_fp2ret"
+                | "objc_msgSendSuper" | "objc_msgSendSuper2"
         ) {
             let args = split_args(args_text);
             let index = if name == "objc_msgSend_stret" { 2 } else { 1 };
@@ -4204,6 +4797,18 @@ fn stub_selector_matches(fact: &str, printed: &str) -> bool {
     fact == printed
         || (printed.contains(':')
             && fact.replace(':', "_") == printed.trim_end_matches(':').trim_end_matches('_'))
+}
+
+/// The selector a printed `g_<hex>` selector-reference global names
+/// (`g_100052e60` → `frame`): asked of the image's selector table.
+fn selector_global(arg: &str, facts: &Facts<'_>) -> Option<String> {
+    let arg = arg.trim();
+    let rest = arg.strip_prefix('g')?.strip_prefix('_')?;
+    if rest.is_empty() || rest.len() > 16 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let address = u64::from_str_radix(rest, 16).ok()?;
+    facts.callees.objc_selector(address)
 }
 
 fn string_literal(text: &str) -> Option<String> {

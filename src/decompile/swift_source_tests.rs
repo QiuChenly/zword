@@ -132,6 +132,8 @@ fn fixture_entry() -> Entry {
         symbol,
         raw: String::new(),
         stdlib: false,
+        objc_thunk: false,
+        params_known: false,
     }
 }
 
@@ -155,6 +157,7 @@ fn facts<'a>(entry: &'a Entry) -> Facts<'a> {
         param_decls: Vec::new(),
         param_names: BTreeMap::new(),
         module_name: String::new(),
+        suppress_globals: BTreeSet::new(),
     }
 }
 
@@ -178,6 +181,7 @@ fn facts_with<'a>(entry: &'a Entry, callees: &'a dyn CalleeSource) -> Facts<'a> 
         param_decls: Vec::new(),
         param_names: BTreeMap::new(),
         module_name: String::new(),
+        suppress_globals: BTreeSet::new(),
     }
 }
 
@@ -274,19 +278,19 @@ fn standard_library_names_and_hidden_strings() {
     let cases = [
         (
             "Swift_String_hasPrefix_Swift_String_Swift_Bool(0x753a7265646c6f66, 0xec0000003a726573, v1, v2)",
-            "hasPrefix(\"folder:user:\", v1, v2)",
+            "String.hasPrefix(\"folder:user:\", v1, v2)",
         ),
         (
             "_sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4ng_n(v4, v1, v2)",
-            "dropFirst(v4, v1, v2)",
+            "Collection.dropFirst(v4, v1, v2)",
         ),
         (
             "_ss17_NativeDictionaryV8setValue_6forKey8isUniqueyq_n_xSbtFSS_SaySSGTg5(v11, v12)",
-            "setValue(v11, v12)",
+            "_NativeDictionary.setValue(v11, v12)",
         ),
         (
             "_sSa15replaceSubrange_4withySnySiG_qd__nt7ElementQyd__RszSlRd__lFSS_s15EmptyCollectionVySSGTg5Tf4ndn_n(v49, v48)",
-            "replaceSubrange(v49, v48)",
+            "Array.replaceSubrange(v49, with: v48)",
         ),
         (
             "Foundation_Data_write_to_Foundation_URL_options___C_NSDataWritingOptions_throws(v82, 1, v90)",
@@ -603,7 +607,7 @@ fn declarations_and_control_lines() {
     assert_eq!(rewrite("uint64_t v1 = rdi->field_0;"), "let v1 = rdi.field_0");
     assert_eq!(rewrite("uint16_t v5 = *(uint64_t*)(rsp - 0x42);"), "let v5 = (rsp - 0x42).pointee");
     assert_eq!(rewrite("uint8_t v3 = Swift_String_hasPrefix_Swift_String_Swift_Bool(0x753a7265646c6f66, 0xec0000003a726573, v1, v2) /* arguments inferred */;"),
-        "let v3 = hasPrefix(\"folder:user:\", v1, v2)");
+        "let v3 = String.hasPrefix(\"folder:user:\", v1, v2)");
     assert_eq!(rewrite("uint64_t v6 = __result_rdx();"), "let v6 = result_rdx");
     assert_eq!(rewrite("swift_bridgeObjectRetain(v2) /* arguments inferred */;"), "<dropped>");
     assert_eq!(rewrite("swift_beginAccess(v7, rsp - 0x170, 1, 0);"), "<dropped>");
@@ -645,16 +649,26 @@ fn objective_c_sends_with_sdk_labels() {
         render_send("objc_msgSend_run", "app", &facts).as_deref(),
         Some("app.run()")
     );
-    // An unknown receiver class keeps the printed call.
+    // A zero-argument selector on a plain receiver still spells the
+    // member; a call with no receiver text keeps the printed call.
     let unknown = facts_unknown(&entry);
-    assert_eq!(render_send("objc_msgSend", "app, \"run\"", &unknown), None);
+    assert_eq!(
+        render_send("objc_msgSend", "app, \"run\"", &unknown).as_deref(),
+        Some("app.run")
+    );
     assert_eq!(
         rewrite_messages("x = objc_msgSend(app, \"run\");", &facts),
         "x = app.run();"
     );
+    // Any non-empty receiver takes the member spelling, even an unknown
+    // one; a call with no receiver argument keeps the printed call.
     assert_eq!(
         rewrite_messages("objc_msgSend(v1, \"run\")", &unknown),
-        "objc_msgSend(v1, \"run\")"
+        "v1.run"
+    );
+    assert_eq!(
+        rewrite_messages("objc_msgSend()", &unknown),
+        "objc_msgSend()"
     );
 }
 
@@ -706,7 +720,7 @@ fn typed_parameters_and_results_from_the_symbol() {
 
 #[test]
 fn raw_symbol_entry_reads_the_application_module() {
-    let entry = Entry::from_raw("_$s10FixtureApp0B8DelegateC9showPanellyyF").expect("applicable");
+    let entry = Entry::from_raw("_$s10FixtureApp0B8DelegateC9showPanelyyF").expect("applicable");
     assert_eq!(entry.symbol.module, "FixtureApp");
     assert_eq!(entry.symbol.path, "AppDelegate.showPanel");
     assert!(entry.owner_path().is_some());
@@ -769,5 +783,333 @@ fn facts_unknown<'a>(entry: &'a Entry) -> Facts<'a> {
         param_decls: Vec::new(),
         param_names: BTreeMap::new(),
         module_name: String::new(),
+        suppress_globals: BTreeSet::new(),
     }
 }
+
+#[test]
+fn merged_metadata_accessor_and_lazy_cache_variable_calls() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // A merged type metadata accessor: the type's metatype, the fixed
+    // accessor arguments (context `0`, lazy cache variable, descriptor
+    // address) not shown.
+    assert_eq!(
+        rewrite_expression(
+            "merged_type_metadata_accessor_for___C_NSView(0, &lazy_cache_variable_for_type_metadata_for___C_NSView, &g_100010010)",
+            &facts
+        ),
+        "NSView.self"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "merged_type_metadata_accessor_for_FixtureApp_HotKeyManager(0, &lazy_cache_variable_for_type_metadata_for_FixtureApp_HotKeyManager, &g_100010010)",
+            &facts
+        ),
+        "HotKeyManager.self"
+    );
+    // The cache variable with the emitter's address comment and the cache
+    // variable's address literal with the symbol comment both name the
+    // accessor's type.
+    assert_eq!(
+        rewrite_expression(
+            "merged_type_metadata_accessor_for___C_NSView(0, &lazy_cache_variable_for_type_metadata_for___C_NSView /* 0x1000a000 */, &g_100010010)",
+            &facts
+        ),
+        "NSView.self"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "merged_type_metadata_accessor_for___C_NSView(0, 0x1000a000 /* &lazy_cache_variable_for_type_metadata_for___C_NSView */, 0x1000b000)",
+            &facts
+        ),
+        "NSView.self"
+    );
+    // The lazy cache variable on its own is the metatype too.
+    assert_eq!(
+        rewrite_expression("&lazy_cache_variable_for_type_metadata_for___C_NSLayoutConstraint", &facts),
+        "NSLayoutConstraint.self"
+    );
+    assert_eq!(
+        rewrite_expression("&lazy_cache_variable_for_type_metadata_for_FixtureApp_Panel", &facts),
+        "Panel.self"
+    );
+    // A merged accessor that takes a dynamic argument beyond its fixed
+    // identity keeps that argument.
+    assert_eq!(
+        rewrite_expression(
+            "merged_type_metadata_accessor_for_FixtureApp_HotKeyManager(0, 0x1000a000, 0x1000b000, v9)",
+            &facts
+        ),
+        "HotKeyManager.self(v9)"
+    );
+    // A non-type argument is not swallowed.
+    assert_eq!(
+        rewrite_expression(
+            "merged_type_metadata_accessor_for_FixtureApp_HotKeyManager(v9)",
+            &facts
+        ),
+        "HotKeyManager.self(v9)"
+    );
+}
+
+#[test]
+fn protocol_conformance_descriptor_spelling_from_columns() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // A non-call argument: the runtime table's `<Type>.<Protocol>.conformance`
+    // path; the `&` of a descriptor reference stays (as on a witness table
+    // reference).
+    assert_eq!(
+        rewrite_expression(
+            "protocol_conformance_descriptor_for_Dispatch_DispatchWorkItemFlags_Swift_SetAlgebra_in_Dispatch",
+            &facts
+        ),
+        "DispatchWorkItemFlags.SetAlgebra.conformance"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "&protocol_conformance_descriptor_for_FixtureApp_Entry_FixtureApp_Decodable_in_FixtureApp",
+            &facts
+        ),
+        "&Entry.Decodable.conformance"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "protocol_conformance_descriptor_for_FixtureApp_Item_Swift_Encodable_in_Swift",
+            &facts
+        ),
+        "Item.Encodable.conformance"
+    );
+    // The merged descriptor record decodes to the same conformance.
+    assert_eq!(
+        rewrite_expression(
+            "merged_protocol_conformance_descriptor_for_FixtureApp_Item_Swift_Encodable_in_Swift",
+            &facts
+        ),
+        "Item.Encodable.conformance"
+    );
+    // Nested type context: the last type column is the displayed type.
+    assert_eq!(
+        rewrite_expression(
+            "protocol_conformance_descriptor_for_FixtureApp_Outer_Inner_FixtureApp_Codable_in_FixtureApp",
+            &facts
+        ),
+        "Inner.Codable.conformance"
+    );
+    // Ambiguous columns keep the printed name instead of inventing a split.
+    for name in [
+        "protocol_conformance_descriptor_for_FixtureApp_Entry_in_FixtureApp",
+        "protocol_conformance_descriptor_for_FixtureApp_in_FixtureApp",
+        "protocol_conformance_descriptor_for_FixtureApp_Entry_Decodable",
+    ] {
+        assert_eq!(rewrite_expression(name, &facts), name, "{name}");
+    }
+}
+
+#[test]
+fn arc_retainer_wrappers_cover_nested_and_assigned_expressions() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // The wrapper covers the whole expression even with nested calls and
+    // commas inside: the wrapper is stripped and the inner call stays.
+    assert_eq!(
+        rewrite_expression(
+            "objc_retainAutoreleasedReturnValue(objc_msgSend(v1, \"labelColor\"))",
+            &facts
+        ),
+        "v1.labelColor"
+    );
+    assert_eq!(
+        rewrite_expression("objc_retainAutoreleasedReturnValue(foo(v1, v2))", &facts),
+        "foo(v1, v2)"
+    );
+    // The Mach-O spelling with a leading underscore.
+    assert_eq!(
+        rewrite_expression("_objc_retainAutoreleasedReturnValue(v9)", &facts),
+        "v9"
+    );
+    // A wrapper inside a larger expression does not cover it and stays.
+    assert_eq!(
+        rewrite_expression("objc_retain(v1) + v2", &facts),
+        "Swift.retain(v1) + v2"
+    );
+    // `lhs = wrapper(...)`: the wrapper covers the whole right-hand side.
+    assert_eq!(
+        rewrite_expression(
+            "v4 = objc_retainAutoreleasedReturnValue(objc_msgSend(v1, \"labelColor\"))",
+            &facts
+        ),
+        "v4 = v1.labelColor"
+    );
+    // A declaration's right-hand side is the whole expression.
+    let line = source_line(
+        "uint64_t v4 = objc_retainAutoreleasedReturnValue(objc_msgSend(v1, \"labelColor\"));",
+        &[],
+    );
+    let text = line.text.trim().to_owned();
+    let out = match rewrite_line_text(&line, &text, "", &facts) {
+        LineOutcome::Drop => "<dropped>".to_owned(),
+        LineOutcome::Keep(text) => text,
+    };
+    assert_eq!(out, "let v4 = v1.labelColor");
+}
+
+#[test]
+fn implicit_runtime_statements_are_dropped_only_as_whole_statements() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let rewrite = |text: &str| -> String {
+        let line = source_line(text, &[]);
+        let trimmed = text.trim();
+        match rewrite_line_text(&line, trimmed, "", &facts) {
+            LineOutcome::Drop => "<dropped>".to_owned(),
+            LineOutcome::Keep(text) => text,
+        }
+    };
+    for statement in [
+        "Swift.beginAccess(v7, rsp - 0x170, 1, 0);",
+        "Swift.endAccess(rsp - 0x170);",
+        "Swift.retain(v3);",
+        "Swift.release(v3);",
+        "Swift.bridgeObjectRetain(v2);",
+        "Swift.bridgeObjectRelease(v2);",
+    ] {
+        assert_eq!(rewrite(statement), "<dropped>", "{statement}");
+    }
+    // A used or assigned result is not a bare statement: it stays.
+    assert_eq!(rewrite("Swift.retain(v3) + v4;"), "Swift.retain(v3) + v4");
+    assert_eq!(rewrite("x = Swift.retain(v3);"), "x = Swift.retain(v3)");
+    // A declaration keeps the assigned call until result-assigned forms are
+    // handled.
+    assert_eq!(
+        rewrite("uint64_t v2 = swift_beginAccess(v7, rsp - 0x170, 1, 0);"),
+        "let v2 = Swift.beginAccess(v7, rsp - 0x170, 1, 0)"
+    );
+    assert_eq!(
+        rewrite("uint64_t v2 = swift_bridgeObjectRetain(v2);"),
+        "let v2 = Swift.bridgeObjectRetain(v2)"
+    );
+}
+
+#[test]
+fn self_field_in_cast_parenthesised_operand_keeps_balanced_parentheses() {
+    let entry = fixture_entry();
+    let mut facts = facts(&entry);
+    facts.self_spills = vec!["rsp - 0x68".to_owned()];
+    let settings = "direct_field_offset_for_FixtureApp_AppDelegate_settings_in__0123456789ABCDEF0123456789ABCDEF_FixtureApp_PanelSettings";
+    let line = source_line(
+        &format!(
+            "uint64_t *v4 = (uint64_t *)(*(uint64_t*)&{settings} /* 0x8010 */ + r13);"
+        ),
+        &[],
+    );
+    let text = line.text.trim().to_owned();
+    let out = match rewrite_line_text(&line, &text, "", &facts) {
+        LineOutcome::Drop => "<dropped>".to_owned(),
+        LineOutcome::Keep(text) => text,
+    };
+    // Balanced parentheses; a field read from `self` drops the pointer
+    // type annotation (`let v14 = self.modeControl`).
+    assert_eq!(out, "let v4 = self.settings");
+    assert_eq!(out.matches('(').count(), out.matches(')').count(), "{out}");
+    assert_eq!(rewrite_expression(&format!("*(uint64_t*)&{settings} + r13"), &facts), "self.settings");
+    // A cast parenthesised operand: balanced, and the cast is stripped.
+    assert_eq!(
+        rewrite_expression(&format!("(uint64_t *)(*(uint64_t*)&{settings} + r13)"), &facts),
+        "self.settings"
+    );
+    assert_eq!(
+        rewrite_expression(&format!("(uint64_t *)(*(uint64_t *)&{settings} + r13)"), &facts),
+        "self.settings"
+    );
+    // A load inside a call argument keeps the call's parentheses.
+    assert_eq!(
+        rewrite_expression(&format!("retain(*(uint64_t*)&{settings} + r13)"), &facts),
+        "retain(self.settings)"
+    );
+    // The public stored-property spelling (no discriminator) behaves the
+    // same way.
+    let public = "direct_field_offset_for_FixtureApp_AppDelegate_settings_FixtureApp_PanelSettings";
+    let line = source_line(
+        &format!("uint64_t *v4 = (uint64_t *)(*(uint64_t*)&{public} /* 0x8010 */ + r13);"),
+        &[],
+    );
+    let text = line.text.trim().to_owned();
+    let out = match rewrite_line_text(&line, &text, "", &facts) {
+        LineOutcome::Drop => "<dropped>".to_owned(),
+        LineOutcome::Keep(text) => text,
+    };
+    assert_eq!(out, "let v4 = self.settings");
+}
+
+#[test]
+fn zero_parameter_swift_entry_prints_empty_parentheses() {
+    // A parsed raw Swift symbol with no parameters states an empty
+    // parameter list: the C header's ABI register names are not Swift
+    // parameters.
+    let entry = Entry::from_raw("_$s10FixtureApp0B8DelegateC9showPanelyyF").expect("entry");
+    assert!(entry.params_known);
+    assert!(entry.symbol.parameters.is_empty());
+    let mut function = hir(ENTRY, 2);
+    let calls = CallTable::default();
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_showPanel(uint64_t rdi, uint64_t rsi) {",
+            &[("AppDelegate_showPanel", TokenKind::Function, 1)],
+        ),
+        source_line("    return 0;", &[("return", TokenKind::Keyword, 2)]),
+        source_line("}", &[]),
+    ];
+    // The raw symbol spelling reaches the parsed entry.
+    let names = Names {
+        entry: ENTRY,
+        name: "_$s10FixtureApp0B8DelegateC9showPanelyyF",
+    };
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &names, &mut out));
+    assert!(out.text().contains("func AppDelegate.showPanel() {"), "{}", out.text());
+    // Unknown arity (a readable identifier without a parsed mangling):
+    // the printed ABI registers stand in.
+    let readable = readable_entry("AppDelegate_showPanel").expect("readable entry");
+    assert!(!readable.params_known);
+    let mut function = hir(ENTRY, 2);
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_showPanel(uint64_t rdi, uint64_t rsi) {",
+            &[("AppDelegate_showPanel", TokenKind::Function, 1)],
+        ),
+        source_line("    return 0;", &[("return", TokenKind::Keyword, 2)]),
+        source_line("}", &[]),
+    ];
+    let names = Names {
+        entry: ENTRY,
+        name: "AppDelegate_showPanel",
+    };
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &names, &mut out));
+    assert!(out.text().contains("func AppDelegate.showPanel(rdi, rsi) {"), "{}", out.text());
+}
+
+#[test]
+fn zero_argument_sends_through_stack_slot_receivers() {
+    let entry = fixture_entry();
+    let facts = facts_unknown(&entry);
+    // The emitted C receiver reads a stack slot: the `objc_msgSend` call is
+    // rewritten as a member call on the slot read.
+    assert_eq!(
+        rewrite_expression("objc_msgSend(*(uint64_t*)(rsp - 0x68), \"labelColor\")", &facts),
+        "(rsp - 0x68).pointee.labelColor"
+    );
+    // The already simplified receiver spelling works the same way.
+    assert_eq!(
+        render_send("objc_msgSend", "(rsp - 0x68).pointee, \"labelColor\"", &facts).as_deref(),
+        Some("(rsp - 0x68).pointee.labelColor")
+    );
+    // A receiver with arguments still takes the bridging method form.
+    assert_eq!(
+        render_send("objc_msgSend", "*(uint64_t*)(rsp - 0x40), \"addRowWithViews:\", v3", &facts).as_deref(),
+        Some("(rsp - 0x40).pointee.add(rowWithViews: v3)")
+    );
+}
+

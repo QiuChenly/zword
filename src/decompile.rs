@@ -138,6 +138,7 @@ pub mod swift_runtime;
 #[cfg(test)]
 mod swift_runtime_tests;
 pub mod swift_source;
+pub mod swift_spills;
 pub mod origin;
 pub mod pac;
 pub mod pair_results;
