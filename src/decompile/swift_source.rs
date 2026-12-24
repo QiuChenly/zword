@@ -145,6 +145,7 @@ fn rewrite(
         line_sends: std::cell::RefCell::new(Vec::new()),
         param_decls,
         param_names,
+        module_name: entry.symbol.module.clone(),
     };
     let mut origins = std::mem::take(&mut function.origins);
     let result = rewrite_all(&working, header_index, &facts, &mut origins, function.insns.len() as u32);
@@ -580,6 +581,8 @@ struct Facts<'a> {
     /// Receiver facts of the message sends printed on the line being
     /// rewritten, in that line's order (set by `rewrite_all`).
     line_sends: std::cell::RefCell<Vec<super::objc_messages::SendFact>>,
+    /// The function's Swift module name (`LaunchOS`).
+    module_name: String,
     /// The Swift header's parameter declarations (labels and types where
     /// the symbol states them; ABI register names are not shown).
     param_decls: Vec<String>,
@@ -2640,6 +2643,15 @@ fn rewrite_names_and_fields(text: &str, facts: &Facts<'_>) -> String {
 /// text stays in place and keeps being processed).
 fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> {
     let args: Vec<String> = split_args(args_text);
+    if !facts.module_name.is_empty() && name == facts.module_name {
+        return Some(format!(
+            "Swift.instantiateConcreteTypeFromMangledName({})",
+            args.iter()
+                .map(|arg| rewrite_names_and_fields(arg, facts))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     // Objective-C runtime calls on a class: the class object is the Swift
     // metatype (`NSMenu.self`), allocation `Class()`, `+new`
     // `Class.init()`; a class reference global printed with its class name
@@ -2669,19 +2681,24 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
         }
         return Some(format!("{short}.self({})", rewritten.join(", ")));
     }
+    let rewritten: Vec<String> = args
+        .iter()
+        .map(|arg| rewrite_names_and_fields(arg, facts))
+        .collect();
     // Names the local tables already spell as a plain callee keep their
-    // arguments untouched for the rest of the line pass.
+    // arguments untouched for the rest of the line pass — unless the
+    // runtime table gives a witness-table/accessor spelling, which is the
+    // better name for a mangled runtime callee.
     if plain_spell(name, true, facts, 0).is_some() || readable_call(name, facts).is_some() {
+        if let Some(rendered) = runtime_call(name, &rewritten) {
+            return Some(rendered);
+        }
         // A descriptive call with labels is handled below before the
         // plain two-column spelling takes over.
         if !descriptive_candidate(name) {
             return None;
         }
     }
-    let rewritten: Vec<String> = args
-        .iter()
-        .map(|arg| rewrite_names_and_fields(arg, facts))
-        .collect();
     if let Some((path, labels)) = descriptive_call(name, &rewritten, facts) {
         return Some(render_labeled_call(&path, &labels, &rewritten));
     }
@@ -2720,6 +2737,13 @@ fn runtime_call(name: &str, args: &[String]) -> Option<String> {
         super::swift_runtime::SwiftCallKind::PropertyGetter
             | super::swift_runtime::SwiftCallKind::PropertyModify
     ) {
+        return Some(path);
+    }
+    if args.is_empty()
+        && (call.kind == super::swift_runtime::SwiftCallKind::WitnessTableAccessor
+            || path.ends_with(".protocolWitnessTableAccessor")
+            || path.ends_with(".witnessTable"))
+    {
         return Some(path);
     }
     Some(format!("{path}({})", args.join(", ")))
@@ -3090,9 +3114,15 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     {
         let type_part = table.split("_and_").next().unwrap_or(table);
         let short = type_part.rsplit('_').next().unwrap_or(type_part);
-        if !short.is_empty() && short.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if !short.is_empty()
+            && short.bytes().all(|b| b.is_ascii_alphanumeric())
+            && short != "Swift"
+            && short != "Foundation"
+            && !short.starts_with("_")
+        {
             return Some(format!("{short}.witnessTable"));
         }
+        return None;
     }
     if let Some(table) = name
         .strip_prefix("protocol_witness_table_for_")
@@ -3134,6 +3164,31 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
         // (value-witness helpers, then the member column).
         if let Some(swift) = reconstructed_swift(name) {
             return Some(swift);
+        }
+        // A protocol witness table accessor (`...Wl`, `...WL`): its type
+        // names the table (`Type.witnessTable`).
+        if name.ends_with("Wl") || name.ends_with("WL") {
+            let raw = format!("_${}", &name[1..]);
+            if let Some(call) = super::swift_runtime::swift_call_name(&raw) {
+                let ty = call.owner.clone().unwrap_or_else(|| {
+                    call.path
+                        .strip_suffix(".protocolWitnessTableAccessor")
+                        .or_else(|| call.path.strip_suffix(".witnessTable"))
+                        .unwrap_or(&call.path)
+                        .to_owned()
+                });
+                let short = ty
+                    .rsplit(['.', '<'])
+                    .next()
+                    .unwrap_or(&ty)
+                    .trim_end_matches('>')
+                    .trim_start_matches('_');
+                if !short.is_empty()
+                    && short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Some(format!("{short}.witnessTable"));
+                }
+            }
         }
     }
     if let Some(member) = stdlib_member(name) {
@@ -3495,6 +3550,7 @@ fn reconstructed_swift(name: &str) -> Option<String> {
 /// does not decode the outlined (`WO`) witness kind, so this reads the
 /// last type column directly.
 fn outlined_member(name: &str) -> Option<String> {
+    let name = name.strip_suffix("Tm").unwrap_or(name);
     let (suffix, operation) = [
         ("WOc", "copy"),
         ("WOh", "destroy"),
@@ -3510,7 +3566,7 @@ fn outlined_member(name: &str) -> Option<String> {
     // the type column; try each trim and look for a digit run whose value
     // is the length of the word after it ending at the trim point.
     let mut end = bytes.len();
-    for _ in 0..3 {
+    for _ in 0..=4 {
         if end == 0 {
             return None;
         }
@@ -3583,6 +3639,18 @@ fn readable_call(name: &str, facts: &Facts<'_>) -> Option<String> {
 /// The readable member of a standard-library or Foundation call printed
 /// from a generic mangled symbol.
 fn stdlib_member(name: &str) -> Option<String> {
+    // A value-witness outlined operation (`...WOc`, `...WOhTm`) is named
+    // by the outlined-member reader; the generic type-column fallback must
+    // not turn its type word (`LaunchOS`) into a call name.
+    let core = name.strip_suffix("Tm").unwrap_or(name);
+    if core.len() >= 3 && core.as_bytes()[core.len() - 3] == b'W' && core.as_bytes()[core.len() - 2] == b'O' {
+        return None;
+    }
+    // Lazy/direct protocol witness table accessors (`...Wl`, `...WL`) are
+    // named by the runtime table, not by the generic type columns.
+    if core.ends_with("Wl") || core.ends_with("WL") {
+        return None;
+    }
     let member = if let Some(rest) = name.strip_prefix("static_Swift_") {
         let (_, rest) = rest.split_once("__")?;
         rest.split("___").next()?
