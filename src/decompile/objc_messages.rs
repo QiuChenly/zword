@@ -1063,6 +1063,88 @@ impl<'a> ReceiverResolver<'a> {
 
 /// Every message send of a function whose selector is recovered, in call
 /// table order, and how many sends had none.
+/// One Objective-C message send of the function with the receiver facts
+/// of the extended rules (`ReceiverResolver`): the call instruction, the
+/// selector, the receiver class and whether the receiver is a class
+/// object, and whether it is a `super` send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendFact {
+    pub instruction: InsnIx,
+    pub class: Option<String>,
+    pub class_method: bool,
+    pub selector: String,
+    pub super_send: bool,
+}
+
+/// The receiver class facts of every message send the call table recovers,
+/// by call instruction, from the extended rules of the source layer.
+/// A call that is not a message send is absent; a send whose receiver
+/// class is unknown is present with `class: None`.
+pub fn send_facts(
+    function: &Function,
+    calls: &CallTable,
+    callees: &dyn CalleeSource,
+) -> Vec<SendFact> {
+    let owner = method_of(callees, function.entry);
+    let sites = call_sites(function);
+    let mut resolver = ReceiverResolver {
+        function,
+        calls,
+        callees,
+        owner,
+        call_sites: sites.clone(),
+        extended: true,
+        memo: HashMap::new(),
+        visiting: Vec::new(),
+    };
+    let mut out = Vec::new();
+    for call in &calls.calls {
+        let Some((entry, stub_selector)) = entry_of(call, callees) else {
+            continue;
+        };
+        let site = sites.get(&call.instruction).copied();
+        let stret = matches!(entry, Entry::SendStret | Entry::SuperStret);
+        let receiver = if entry.is_super() {
+            match &resolver.owner {
+                Some((class, class_method, _)) => Receiver::Super {
+                    class: class.clone(),
+                    class_method: *class_method,
+                },
+                None => Receiver::Unknown,
+            }
+        } else {
+            let receiver_arg = if stret {
+                argument(function, call, site, "x1", "rsi")
+            } else {
+                argument(function, call, site, "x0", "rdi")
+            };
+            receiver_arg.map_or(Receiver::Unknown, |value| resolver.receiver_of(value))
+        };
+        let selector = match (entry, stub_selector) {
+            (Entry::Stub(_), Some(selector)) => selector,
+            _ => {
+                let selector_arg = if stret {
+                    argument(function, call, site, "x2", "rdx")
+                } else {
+                    argument(function, call, site, "x1", "rsi")
+                };
+                match selector_arg.and_then(|value| selector_of(function, value, callees)) {
+                    Some((selector, _)) => selector,
+                    None => continue,
+                }
+            }
+        };
+        out.push(SendFact {
+            instruction: call.instruction,
+            class: receiver.class().map(str::to_owned),
+            class_method: receiver.is_class_object(),
+            selector,
+            super_send: entry.is_super(),
+        });
+    }
+    out
+}
+
 pub fn sends(
     function: &Function,
     calls: &CallTable,

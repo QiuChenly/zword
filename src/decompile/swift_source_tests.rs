@@ -147,6 +147,11 @@ fn facts<'a>(entry: &'a Entry) -> Facts<'a> {
         import_vars: BTreeMap::new(),
         reassigned: BTreeSet::new(),
         callees: &NO_CALLEES,
+        send_facts: Vec::new(),
+        class_vars: BTreeMap::new(),
+        instance_vars: BTreeMap::new(),
+        locals: BTreeMap::new(),
+        line_sends: std::cell::RefCell::new(Vec::new()),
     }
 }
 
@@ -162,6 +167,11 @@ fn facts_with<'a>(entry: &'a Entry, callees: &'a dyn CalleeSource) -> Facts<'a> 
         import_vars: BTreeMap::new(),
         reassigned: BTreeSet::new(),
         callees,
+        send_facts: Vec::new(),
+        class_vars: BTreeMap::new(),
+        instance_vars: BTreeMap::new(),
+        locals: BTreeMap::new(),
+        line_sends: std::cell::RefCell::new(Vec::new()),
     }
 }
 
@@ -433,7 +443,7 @@ fn descriptive_calls_labels_metadata_and_public_offsets() {
             "_extension_in_Foundation_Swift_String__bridgeToObjectiveC___C_NSString(\"transform.scale\")",
             &facts
         ),
-        "String.bridgeToObjectiveC(\"transform.scale\")"
+        "\"transform.scale\""
     );
     assert_eq!(
         rewrite_expression("Swift.initStaticObject(type_metadata_accessor_for_LaunchOS_HotKeyManager(0), &g_100054cd0)", &facts),
@@ -694,10 +704,15 @@ fn raw_symbol_entry_reads_the_application_module() {
     assert_eq!(entry.symbol.module, "FixtureApp");
     assert_eq!(entry.symbol.path, "AppDelegate.showPanel");
     assert!(entry.owner_path().is_some());
-    // The standard library and Foundation symbols are not application
-    // entries.
-    assert!(Entry::from_raw("_$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4ng_n").is_none());
-    assert!(Entry::from_raw("_$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF").is_none());
+    // Compiler-generated Swift code and framework Swift functions render as
+    // Swift too: a value witness or metadata accessor of an imported C type
+    // (`__C`) and a Foundation method.
+    let ma = Entry::from_raw("_$sSo10CGImageRefaMa").expect("metadata accessor");
+    assert_eq!(ma.symbol.path, "CGImageRef.typeMetadata");
+    assert!(Entry::from_raw("_$sSo6CGRectVwst").is_some());
+    assert!(Entry::from_raw("_$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF").is_some());
+    // A nominal type descriptor is data, not a function: refused.
+    assert!(Entry::from_raw("_$s10FixtureApp0B8DelegateCMn").is_none());
 }
 
 #[test]
@@ -740,5 +755,10 @@ fn facts_unknown<'a>(entry: &'a Entry) -> Facts<'a> {
         import_vars: BTreeMap::new(),
         reassigned: BTreeSet::new(),
         callees: &NO_CALLEES,
+        send_facts: Vec::new(),
+        class_vars: BTreeMap::new(),
+        instance_vars: BTreeMap::new(),
+        locals: BTreeMap::new(),
+        line_sends: std::cell::RefCell::new(Vec::new()),
     }
 }

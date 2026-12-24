@@ -1665,6 +1665,8 @@ fn label_signature(parameters: &[SwiftParameter]) -> String {
 /// ...`, `direct field offset for ...`, protocol witnesses, ...).
 fn parse_metadata_text(text: &str) -> Option<SwiftSymbol> {
     let text = text.strip_prefix("static ").map(str::trim).unwrap_or(text);
+    let text = text.strip_prefix("merged ").map(str::trim).unwrap_or(text);
+    let text = text.strip_prefix("merged ").map(str::trim).unwrap_or(text);
     if let Some(field) = text
         .strip_prefix("direct field offset for ")
         .or_else(|| text.strip_prefix("indirect field offset for "))
