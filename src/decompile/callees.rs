@@ -251,7 +251,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 // name of its own. The bit is not released: v1 to v5
                 // were never in a published build.
                 (itanium, "\0itanium-names/v6"),
-                (objc_source, "\0objc-source/v1"),
+                // v2: the Swift source renderer and the Objective-C source
+                // renderer decide more of a Swift function's text (Swift
+                // syntax, Swift names, message sends, initializers, string
+                // literals), so a result recorded under v1 is not served.
+                (objc_source, "\0objc-source/v2"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
