@@ -1948,6 +1948,13 @@ impl<'a> Machine<'a> {
                 let tail = self.wrapper(" and conformance ", conformance)?;
                 self.node(K::Wrapper, Some("\u{0}pair"), vec![head, tail])
             }
+            // `WC`: an enum case's constructor witness, the static function
+            // `(Enum.Type) -> Enum` that builds one case
+            // (`enum case for M.Enum.case(M.Enum.Type) -> M.Enum`).
+            b'C' => {
+                let entity = self.pop_if(is_entity).ok_or("enum case without entity")?;
+                self.wrapper("enum case for ", entity)
+            }
             _ => Err(format!("unknown witness symbol W{}", c as char)),
         }
     }
@@ -2591,6 +2598,33 @@ mod bound_tests {
             demangle("$sSayxGSes-SeRzlWP").text(),
             None,
             "conformance without module must stay partial"
+        );
+    }
+
+    /// `WC` is an enum case's constructor witness: the static function
+    /// `(Enum.Type) -> Enum` that builds one case. The synthetic symbol
+    /// was checked against the system Swift demangler.
+    #[test]
+    fn enum_case_witness_prints_its_signature() {
+        let expected = "enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated(FixtureApp.FixtureQoS.QoSClass.Type) -> FixtureApp.FixtureQoS.QoSClass";
+        for raw in [
+            "$s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC",
+            "_$s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC",
+        ] {
+            assert_eq!(demangle(raw).text(), Some(expected), "{raw}");
+        }
+        // The printed spelling (`$` became `_`) is not a mangling prefix;
+        // `swift_runtime` reconstructs `_$s` before demangling.
+        assert_eq!(
+            demangle("_s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC").state(),
+            "none"
+        );
+        // `WC` needs the entity function on the stack; a bare module does not
+        // supply one and stays partial.
+        assert!(
+            matches!(&demangle("$s4mainWC"), Demangled::Partial { reason, .. } if reason.contains("enum case without entity")),
+            "{:?}",
+            demangle("$s4mainWC")
         );
     }
 

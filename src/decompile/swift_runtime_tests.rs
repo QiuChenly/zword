@@ -1418,3 +1418,215 @@ fn mangled_metadata_records_without_a_type_prefix_stay_unclaimed() {
     assert!(!accessor.evidence.contains("metadata record suffix"));
 }
 
+#[test]
+fn printed_generic_witness_with_nested_app_types_reconstruct() {
+    // `FixtureApp_Outer_Inner` is one nested type (`FixtureApp.Outer.Inner`)
+    // inside a stdlib container.
+    let nested = call(
+        "lazy_protocol_witness_table_accessor_for_type_Swift_Array_FixtureApp_Outer_Inner_and_conformance_Swift_Array_FixtureApp_Outer_Inner_FixtureApp_Encodable_in_FixtureApp",
+    );
+    assert_eq!(nested.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(nested.receiver_kind, ReceiverKind::Static);
+    assert_eq!(nested.module, "Swift");
+    assert_eq!(
+        nested.owner.as_deref(),
+        Some("Array<FixtureApp.Outer.Inner>")
+    );
+    assert_eq!(nested.path, "Array<FixtureApp.Outer.Inner>.witnessTable");
+    assert!(
+        nested.evidence.contains("type `Array<FixtureApp.Outer.Inner>`"),
+        "{}",
+        nested.evidence
+    );
+    assert!(
+        nested.evidence.contains("conformance `FixtureApp.Encodable`"),
+        "{}",
+        nested.evidence
+    );
+
+    // A two-argument container splits two arguments from the same user
+    // module at the repeated module column.
+    let dictionary = call(
+        "protocol_witness_table_accessor_for_type_Swift_Dictionary_FixtureApp_Key_FixtureApp_Value_and_conformance_Swift_Dictionary_FixtureApp_Key_FixtureApp_Value_Swift_Hashable_in_Swift",
+    );
+    assert_eq!(dictionary.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(dictionary.module, "Swift");
+    assert_eq!(
+        dictionary.owner.as_deref(),
+        Some("Dictionary<FixtureApp.Key, FixtureApp.Value>")
+    );
+    assert_eq!(
+        dictionary.path,
+        "Dictionary<FixtureApp.Key, FixtureApp.Value>.witnessTable"
+    );
+    assert!(
+        dictionary
+            .evidence
+            .contains("conformance `Swift.Hashable`"),
+        "{}",
+        dictionary.evidence
+    );
+
+    // Strings hide the generic angle brackets, but the module column after
+    // `Key` still splits the two arguments.
+    let dictionary_sugar = call(
+        "lazy_protocol_witness_table_accessor_for_type_Swift_Dictionary_FixtureApp_Key_FixtureApp_Value_and_conformance_Swift_Dictionary_FixtureApp_Key_FixtureApp_Value_Swift_Hashable_in_Swift",
+    );
+    assert_eq!(dictionary_sugar.path, dictionary.path);
+
+    // Containers nested in one another keep their arguments.
+    for (type_part, expected) in [
+        (
+            "Swift_Array_Swift_Dictionary_FixtureApp_Key_FixtureApp_Value",
+            "Array<Dictionary<FixtureApp.Key, FixtureApp.Value>>",
+        ),
+        (
+            "Swift_Dictionary_FixtureApp_Key_Swift_Array_FixtureApp_Value",
+            "Dictionary<FixtureApp.Key, Array<FixtureApp.Value>>",
+        ),
+        (
+            "Swift_Dictionary_Swift_Array_FixtureApp_Key_FixtureApp_Value",
+            "Dictionary<Array<FixtureApp.Key>, FixtureApp.Value>",
+        ),
+        (
+            "Swift_Array_Swift_Array_FixtureApp_Outer_Inner",
+            "Array<Array<FixtureApp.Outer.Inner>>",
+        ),
+    ] {
+        let name = format!(
+            "lazy_protocol_witness_table_accessor_for_type_{type_part}_and_conformance_{type_part}_FixtureApp_Encodable_in_FixtureApp"
+        );
+        let decoded = call(&name);
+        assert_eq!(decoded.path, format!("{expected}.witnessTable"), "{type_part}");
+        assert_eq!(decoded.owner.as_deref(), Some(expected), "{type_part}");
+        assert_eq!(decoded.module, "Swift", "{type_part}");
+    }
+}
+
+#[test]
+fn printed_generic_witness_with_single_letter_parameters_reconstruct() {
+    // Single-letter generic parameters stay separate arguments next to
+    // concrete user types.
+    for (type_part, expected) in [
+        ("Swift_Array_A", "Array<A>"),
+        ("Swift_Dictionary_A_B", "Dictionary<A, B>"),
+        ("Swift_Dictionary_FixtureApp_Key_A", "Dictionary<FixtureApp.Key, A>"),
+        ("Swift_Dictionary_A_FixtureApp_Value", "Dictionary<A, FixtureApp.Value>"),
+        (
+            "Swift_Dictionary_FixtureApp_A_FixtureApp_B",
+            "Dictionary<FixtureApp.A, FixtureApp.B>",
+        ),
+    ] {
+        let name = format!(
+            "lazy_protocol_witness_table_accessor_for_type_{type_part}_and_conformance_{type_part}_FixtureApp_Encodable_in_FixtureApp"
+        );
+        let decoded = call(&name);
+        assert_eq!(decoded.path, format!("{expected}.witnessTable"), "{type_part}");
+        assert_eq!(decoded.owner.as_deref(), Some(expected), "{type_part}");
+    }
+}
+
+#[test]
+fn printed_witness_and_conformance_strip_private_contexts() {
+    let hash = "0123456789ABCDEF0123456789ABCDEF";
+    // `(CodingKeys in _HASH)` flattens to `CodingKeys_in__HASH`; inside a
+    // generic container the columns before the private context still
+    // rebuild the container's type argument.
+    let nested_private = call(&format!(
+        "lazy_protocol_witness_table_accessor_for_type_Swift_Array_FixtureApp_Outer_CodingKeys_in__{hash}_and_conformance_Swift_Array_FixtureApp_Outer_CodingKeys_in__{hash}_FixtureApp_Codable_in_FixtureApp"
+    ));
+    assert_eq!(nested_private.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(nested_private.module, "Swift");
+    assert_eq!(
+        nested_private.owner.as_deref(),
+        Some("Array<FixtureApp.Outer.CodingKeys>")
+    );
+    assert_eq!(
+        nested_private.path,
+        "Array<FixtureApp.Outer.CodingKeys>.witnessTable"
+    );
+    assert!(
+        nested_private.evidence.contains("conformance `FixtureApp.Codable`"),
+        "{}",
+        nested_private.evidence
+    );
+    // A private nested type followed by another argument in a two-argument
+    // container: the repeated module column after the skipped private
+    // context starts the second argument.
+    let pair_private = call(&format!(
+        "lazy_protocol_witness_table_accessor_for_type_Swift_Dictionary_FixtureApp_Outer_CodingKeys_in__{hash}_FixtureApp_Value_and_conformance_Swift_Dictionary_FixtureApp_Outer_CodingKeys_in__{hash}_FixtureApp_Value_FixtureApp_Encodable_in_FixtureApp"
+    ));
+    assert_eq!(
+        pair_private.owner.as_deref(),
+        Some("Dictionary<FixtureApp.Outer.CodingKeys, FixtureApp.Value>")
+    );
+    assert_eq!(
+        pair_private.path,
+        "Dictionary<FixtureApp.Outer.CodingKeys, FixtureApp.Value>.witnessTable"
+    );
+    assert!(
+        pair_private.evidence.contains("conformance `FixtureApp.Encodable`"),
+        "{}",
+        pair_private.evidence
+    );
+
+    // A non-generic private nested type names the same type path through
+    // the metadata display reader.
+    let private_type = call(&format!(
+        "lazy_protocol_witness_table_accessor_for_type_FixtureApp_Outer_CodingKeys_in__{hash}_and_conformance_FixtureApp_Outer_CodingKeys_in__{hash}_FixtureApp_Codable_in_FixtureApp"
+    ));
+    assert_eq!(private_type.module, "FixtureApp");
+    assert_eq!(private_type.owner.as_deref(), Some("FixtureApp.Outer.CodingKeys"));
+    assert_eq!(private_type.path, "FixtureApp.Outer.CodingKeys.witnessTable");
+    assert!(
+        private_type.evidence.contains("conformance `FixtureApp.Codable`"),
+        "{}",
+        private_type.evidence
+    );
+
+    // A private protocol in the conformance keeps its `CodingKeys` name
+    // without the `in__HASH` context.
+    let private_protocol = call(&format!(
+        "lazy_protocol_witness_table_accessor_for_type_FixtureApp_Outer_Inner_and_conformance_FixtureApp_Outer_Inner_FixtureApp_P_in__{hash}_in_FixtureApp"
+    ));
+    assert_eq!(private_protocol.path, "FixtureApp.Outer.Inner.witnessTable");
+    assert!(
+        private_protocol
+            .evidence
+            .contains("conformance `FixtureApp.P`"),
+        "{}",
+        private_protocol.evidence
+    );
+    // A private conformance descriptor drops the context columns too.
+    let descriptor = call(&format!(
+        "protocol_conformance_descriptor_for_FixtureApp_Outer_CodingKeys_in__{hash}_FixtureApp_Codable_in_FixtureApp"
+    ));
+    assert_eq!(descriptor.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(descriptor.module, "FixtureApp");
+    assert_eq!(
+        descriptor.owner.as_deref(),
+        Some("FixtureApp.Outer.CodingKeys")
+    );
+    assert_eq!(descriptor.path, "CodingKeys.Codable.conformance");
+    assert!(descriptor.evidence.contains("FixtureApp.Outer.CodingKeys"));
+}
+
+#[test]
+fn descriptive_stdlib_generic_owners_with_nested_app_types_reconstruct() {
+    let nested = call("Swift_Array_FixtureApp_Outer_Inner_count");
+    assert_eq!(
+        nested.owner.as_deref(),
+        Some("Array<FixtureApp.Outer.Inner>")
+    );
+    assert_eq!(nested.path, "Array<FixtureApp.Outer.Inner>.count");
+
+    let pair = call("Swift_Dictionary_FixtureApp_Key_FixtureApp_Value_count");
+    assert_eq!(
+        pair.owner.as_deref(),
+        Some("Dictionary<FixtureApp.Key, FixtureApp.Value>")
+    );
+    assert_eq!(
+        pair.path,
+        "Dictionary<FixtureApp.Key, FixtureApp.Value>.count"
+    );
+}

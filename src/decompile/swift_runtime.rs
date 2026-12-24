@@ -2068,7 +2068,22 @@ fn conformance_descriptor_call(merged: bool, name: &str, rest: &str) -> Option<S
         return None;
     }
     let module = columns[0];
-    let body = &columns[1..];
+    // A file-private context `(Name in HASH)` flattens to `Name_in__HASH`
+    // columns; they are not path components.
+    let mut cleaned: Vec<&str> = Vec::with_capacity(columns.len());
+    let mut at = 0usize;
+    while at < columns.len() {
+        if let Some(after) = private_context_end(columns, at) {
+            at = after;
+            continue;
+        }
+        cleaned.push(columns[at]);
+        at += 1;
+    }
+    if cleaned.len() < 4 {
+        return None;
+    }
+    let body = &cleaned[1..];
     if body.len() < 3 || body.iter().any(|part| !is_printed_type_segment(part)) {
         return None;
     }
@@ -2202,16 +2217,38 @@ fn stdlib_container_arity(name: &str) -> Option<usize> {
     })
 }
 
+/// Upper bound on speculative argument-split checks in one printed type
+/// expression, so long ambiguous column runs stay bounded work.
+const MAX_SPLIT_PROBES: usize = 256;
+
 /// Rebuild a flattened printed type expression from its columns
 /// (`Swift_Array_A` → `Array<A>`, `LaunchOS_LayoutEntry` →
 /// `LaunchOS.LayoutEntry`).
 fn reconstruct_std_type_columns(columns: &[&str]) -> Option<String> {
     let mut index = 0usize;
-    let text = reconstruct_std_type(columns, &mut index)?;
+    let mut probes = MAX_SPLIT_PROBES;
+    let text = reconstruct_std_type(columns, &mut index, 0, &mut probes)?;
     (index == columns.len()).then_some(text)
 }
 
-fn reconstruct_std_type(columns: &[&str], index: &mut usize) -> Option<String> {
+/// Parse one printed type from `columns` starting at `*index`.
+///
+/// `args_after` is how many further type arguments enclosing generic
+/// containers still expect after this type. It tells a capitalized column
+/// that starts the next argument from a nested component of the current
+/// type: `Swift_Dictionary_FixtureApp_Key_FixtureApp_Value` is
+/// `Dictionary<FixtureApp.Key, FixtureApp.Value>` (the second `FixtureApp`
+/// repeats the module column and starts the second argument), while
+/// `Swift_Array_FixtureApp_Outer_Inner` keeps the capitalized columns as
+/// one nested path (`Array<FixtureApp.Outer.Inner>`). A single-letter
+/// uppercase column (`A`, `T`) is a generic parameter and starts a new
+/// argument when the remaining columns can fill the pending arguments.
+fn reconstruct_std_type(
+    columns: &[&str],
+    index: &mut usize,
+    args_after: usize,
+    probes: &mut usize,
+) -> Option<String> {
     let column = *columns.get(*index)?;
     *index += 1;
     if let Some(class) = column.strip_prefix("__C_") {
@@ -2224,11 +2261,16 @@ fn reconstruct_std_type(columns: &[&str], index: &mut usize) -> Option<String> {
         let start = *index;
         let mut args: Vec<String> = Vec::with_capacity(arity);
         let mut probe = start;
-        for _ in 0..arity {
+        for arg_index in 0..arity {
             if probe >= columns.len() {
                 break;
             }
-            let Some(arg) = reconstruct_std_type(columns, &mut probe) else {
+            let Some(arg) = reconstruct_std_type(
+                columns,
+                &mut probe,
+                (arity - arg_index - 1) + args_after,
+                probes,
+            ) else {
                 break;
             };
             args.push(arg);
@@ -2247,11 +2289,16 @@ fn reconstruct_std_type(columns: &[&str], index: &mut usize) -> Option<String> {
             let start = *index;
             let mut args: Vec<String> = Vec::with_capacity(arity);
             let mut probe = start;
-            for _ in 0..arity {
+            for arg_index in 0..arity {
                 if probe >= columns.len() {
                     break;
                 }
-                let Some(arg) = reconstruct_std_type(columns, &mut probe) else {
+                let Some(arg) = reconstruct_std_type(
+                    columns,
+                    &mut probe,
+                    (arity - arg_index - 1) + args_after,
+                    probes,
+                ) else {
                     break;
                 };
                 args.push(arg);
@@ -2267,19 +2314,65 @@ fn reconstruct_std_type(columns: &[&str], index: &mut usize) -> Option<String> {
     if column.len() == 1 && column.starts_with(|c: char| c.is_ascii_uppercase()) {
         return Some(column.to_owned());
     }
+    let module_column = column;
     let mut parts = vec![column.to_owned()];
     while let Some(next) = columns.get(*index) {
-        if next.starts_with(|c: char| c.is_ascii_uppercase())
+        if let Some(after) = private_context_end(columns, *index) {
+            *index = after;
+            continue;
+        }
+        if !(next.starts_with(|c: char| c.is_ascii_uppercase())
             && !is_known_module_column(next)
-            && stdlib_container_arity(next).is_none()
+            && stdlib_container_arity(next).is_none())
         {
-            parts.push((*next).to_owned());
-            *index += 1;
-        } else {
             break;
         }
+        let starts_next_arg = args_after > 0
+            && (next.len() == 1 || *next == module_column)
+            && fills_pending_args(columns, *index, args_after, probes);
+        if starts_next_arg {
+            break;
+        }
+        parts.push((*next).to_owned());
+        *index += 1;
     }
     Some(parts.join("."))
+}
+
+/// Whether `pending` printed type arguments starting at `from` parse and
+/// consume every remaining column. A candidate argument split is only kept
+/// when the columns after it form exactly the arguments the enclosing
+/// containers still need.
+fn fills_pending_args(
+    columns: &[&str],
+    from: usize,
+    pending: usize,
+    probes: &mut usize,
+) -> bool {
+    if *probes == 0 {
+        return false;
+    }
+    *probes -= 1;
+    let mut probe = from;
+    for remaining in (1..=pending).rev() {
+        if reconstruct_std_type(columns, &mut probe, remaining - 1, probes).is_none() {
+            return false;
+        }
+    }
+    probe == columns.len()
+}
+
+/// The column index after a printed file-private context `(Name in HASH)`
+/// when `columns[index]` is its `in` column: flattened by `c_identifier`,
+/// `(CodingKeys in _HASH)` becomes the columns `CodingKeys`, `in`, `HASH`
+/// (`in__HASH`; one or two underscores) and the hash is at least 16 ASCII
+/// hex digits. `None` for any other column pair.
+fn private_context_end(columns: &[&str], index: usize) -> Option<usize> {
+    if columns.get(index) != Some(&"in") {
+        return None;
+    }
+    let hash = *columns.get(index + 1)?;
+    (hash.len() >= 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(index + 2)
 }
 
 /// Whether `part` is one of the system module columns a printed qualified
@@ -2383,6 +2476,13 @@ fn strip_known_module_prefix(part: &str) -> &str {
 
 /// The conformance protocol path of a printed witness table accessor
 /// (`Swift.Encodable` from `LaunchOS_LaunchLayout_Swift_Encodable_in_LaunchOS`).
+///
+/// The printed conformance is `<type columns>_<protocol>_in_<Module>`
+/// (`<type> : <protocol> in <Module>` through `c_identifier`). The repeated
+/// type columns are dropped when they match `type_part`, the trailing
+/// `_in_<Module>` separator is removed, and a file-private context
+/// `(Name in HASH)` (`Name_in__HASH` after flattening) is dropped from the
+/// protocol columns before the path is rebuilt.
 fn conformance_text(type_part: &str, conformance_part: &str) -> Option<String> {
     let rest = conformance_part
         .strip_prefix(type_part)
@@ -2392,7 +2492,21 @@ fn conformance_text(type_part: &str, conformance_part: &str) -> Option<String> {
         Some((protocol, _module)) => protocol,
         None => rest,
     };
-    printed_type_path(protocol)
+    let columns = split_top_level_underscores(protocol)?;
+    let mut cleaned: Vec<&str> = Vec::with_capacity(columns.len());
+    let mut index = 0usize;
+    while index < columns.len() {
+        if let Some(after) = private_context_end(&columns, index) {
+            index = after;
+            continue;
+        }
+        cleaned.push(columns[index]);
+        index += 1;
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    printed_type_path(&cleaned.join("_"))
 }
 
 /// One alphanumeric run of a printed descriptive identifier and the number

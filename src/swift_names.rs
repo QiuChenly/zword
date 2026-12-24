@@ -749,7 +749,9 @@ pub struct SwiftSymbol {
     pub parameters: Vec<SwiftParameter>,
     /// Return or declared type with `__C.` stripped.
     pub result: Option<String>,
-    /// Whether the demangled text began with `static`.
+    /// Whether the demangled text began with `static`, or the symbol is an
+    /// enum case constructor (`enum case for Module.Enum.case(...) -> ...`,
+    /// a `WC` witness), which is a static factory of its enum.
     pub is_static: bool,
     /// The printed signature tail: `(types) [async] [throws] -> result`
     /// for a function (the effect clause kept in the demangler's order, so
@@ -1006,15 +1008,215 @@ pub fn record_display_name(raw_symbol: &str) -> Option<String> {
     }
 }
 
+/// A closure or partial apply forwarder recovered from its printed
+/// identifier form: the demangled text passed through [`c_identifier`]
+/// (`partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_setupPanel_in__HASH`
+/// for a file-private method, or `closure_1_in_FixtureApp_topLevel` for a
+/// closure in a top-level function).
+///
+/// The printed form is lossy: the closure's parameter and result columns
+/// collapse to `_`, and the enclosing method's columns cannot be separated
+/// from its signature columns without a private discriminator. The
+/// recovered fields follow the documented heuristic of [`printed_closure`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftPrintedClosure {
+    /// The module column (`FixtureApp`).
+    pub module: String,
+    /// Owner type columns after the module (`["AppDelegate"]`,
+    /// `["Outer", "Inner"]`); empty for a top-level function.
+    pub context: Vec<String>,
+    /// The enclosing function or method name (`setupPanel`). When the
+    /// parent prints a private `(name in HASH)` context, every column
+    /// between the owner and `_in_` belongs to the mangled identifier and
+    /// is joined back with `_`; otherwise the first lower-case column after
+    /// the owner is taken as the name and the rest of the printed parent is
+    /// treated as signature columns (so an underscore in a non-private
+    /// method name is read as the start of those columns).
+    pub method: String,
+    /// The closure number: `1` for `closure #1`.
+    pub number: u32,
+    /// Whether the printed prefix was a partial apply forwarder
+    /// (`partial_apply_forwarder_for_closure_...` or the ObjC variant)
+    /// rather than a closure (`closure_...`).
+    pub forwarder: bool,
+    /// The readable qualified path without the module:
+    /// `AppDelegate.setupPanel.closure1` or
+    /// `AppDelegate.setupPanel.closure1.forwarder`.
+    pub path: String,
+    /// The readable C identifier the name layer prints for the closure or
+    /// forwarder: `AppDelegate_setupPanel_closure1` or
+    /// `AppDelegate_setupPanel_closure1_forwarder`.
+    pub c_name: String,
+}
+
+/// Parse a closure or partial apply forwarder from its printed identifier
+/// form (`partial_apply_forwarder_for_closure_1_in_...`,
+/// `partial_apply_ObjC_forwarder_for_closure_1_in_...`,
+/// `closure_1_in_...`, with an optional leading `_`).
+///
+/// The printed identifier is [`c_identifier`] of the demangled text
+/// (`partial apply forwarder for closure #1 () -> () in
+/// FixtureApp.AppDelegate.(setupPanel in _8F89...)() -> ()`), so every
+/// separator is `_`:
+///
+/// 1. The prefix names the closure number and whether it is a forwarder.
+/// 2. The closure signature columns between the number and `_in_` are
+///    dropped. The first `_in_` after the number separates the closure
+///    from its parent; if the signature itself contains a column named
+///    `in` the split is ambiguous and follows the first `_in_`.
+/// 3. The parent columns before a private `_in__<32 hex>` discriminator
+///    name the method: the first column is the module (which must start
+///    with an upper-case letter), following upper-case columns are the
+///    owner path, and the remaining columns are the method name joined
+///    with `_` (`FixtureApp_AppDelegate_setup_panel_in__HASH` gives
+///    `AppDelegate.setup_panel`).
+/// 4. Without a private discriminator, upper-case columns after the module
+///    are the owner path and the next column is the method name; later
+///    columns are the lossy signature and are dropped
+///    (`FixtureApp_AppDelegate_showPanel_Swift_Int` gives
+///    `AppDelegate.showPanel`).
+///
+/// Returns `None` for non-Swift text, malformed prefixes or numbers,
+/// missing parent or method columns, an overlong input or characters
+/// outside ASCII identifiers and `_`.
+pub fn printed_closure(display: &str) -> Option<SwiftPrintedClosure> {
+    let trimmed = display.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_BYTES {
+        return None;
+    }
+    // A leading `_` is accepted for the `_partial_apply_forwarder_...`
+    // spelling seen in printed callee columns.
+    let name = trimmed.strip_prefix('_').unwrap_or(trimmed);
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    let (forwarder, rest) =
+        if let Some(rest) = name.strip_prefix("partial_apply_forwarder_for_closure_") {
+            (true, rest)
+        } else if let Some(rest) = name
+            .strip_prefix("partial_apply_ObjC_forwarder_for_closure_")
+            .or_else(|| name.strip_prefix("partial_apply_objc_forwarder_for_closure_"))
+        {
+            (true, rest)
+        } else if let Some(rest) = name.strip_prefix("closure_") {
+            (false, rest)
+        } else {
+            return None;
+        };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 9 || rest.starts_with('0') {
+        return None;
+    }
+    let number = rest[..digits].parse::<u32>().ok()?;
+    let tail = rest[digits..].strip_prefix('_')?;
+    let parent = if let Some(parent) = tail.strip_prefix("in_") {
+        parent
+    } else {
+        let at = tail.find("_in_")?;
+        &tail[at + "_in_".len()..]
+    };
+    if parent.is_empty() {
+        return None;
+    }
+    let (columns, private): (Vec<&str>, bool) = match split_discriminator(parent) {
+        Some((before, _hash)) => (
+            before
+                .split('_')
+                .filter(|column| !column.is_empty())
+                .collect(),
+            true,
+        ),
+        None => (
+            parent
+                .split('_')
+                .filter(|column| !column.is_empty())
+                .collect(),
+            false,
+        ),
+    };
+    if columns.len() < 2 {
+        return None;
+    }
+    let is_type = |column: &str| {
+        column
+            .trim_start_matches('_')
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+    };
+    let module = columns[0];
+    if !is_type(module) {
+        return None;
+    }
+    let mut context = Vec::new();
+    let mut index = 1usize;
+    while index < columns.len() && is_type(columns[index]) {
+        context.push(columns[index].to_owned());
+        index += 1;
+    }
+    if index >= columns.len() {
+        return None;
+    }
+    let method = if private {
+        columns[index..].join("_")
+    } else {
+        columns[index].to_owned()
+    };
+    let valid = |component: &str| {
+        !component.is_empty()
+            && component.len() <= 200
+            && component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    if !valid(module) || !valid(&method) || !context.iter().all(|component| valid(component)) {
+        return None;
+    }
+    let closure = format!(
+        "closure{number}{}",
+        if forwarder { ".forwarder" } else { "" }
+    );
+    let mut parts = context.clone();
+    parts.push(method.clone());
+    parts.push(closure);
+    let path = parts.join(".");
+    let c_name = c_identifier(&path);
+    Some(SwiftPrintedClosure {
+        module: module.to_owned(),
+        context,
+        method,
+        number,
+        forwarder,
+        path,
+        c_name,
+    })
+}
+
+/// The readable C identifier of a printed closure or partial apply
+/// forwarder ([`printed_closure`]): `AppDelegate_setupPanel_closure1` for
+/// a closure, `AppDelegate_setupPanel_closure1_forwarder` for a forwarder.
+/// Returns `None` for text that is not a printed closure spelling.
+pub fn printed_closure_display(display: &str) -> Option<String> {
+    printed_closure(display).map(|closure| closure.c_name)
+}
+
 /// The readable identifier of a partial apply forwarder from its demangled
 /// display (`partial apply forwarder for closure #2 (...) in
 /// FixtureApp.AppDelegate.(setupPanel in _HASH)() -> ()` becomes
-/// `AppDelegate_setupPanel_closure2_forwarder`), or `None` when `display`
-/// is not a partial apply forwarder.
+/// `AppDelegate_setupPanel_closure2_forwarder`), its printed identifier
+/// (`partial_apply_forwarder_for_closure_2_in_...`, see [`printed_closure`])
+/// or its parsed display (`AppDelegate.setupPanel.closure2.forwarder()`),
+/// or `None` when `display` is not a partial apply forwarder.
 pub fn forwarder_display(display: &str) -> Option<String> {
     let text = strip_unmangled_suffix(display.trim());
     if text.is_empty() || text.len() > MAX_SYMBOL_BYTES {
         return None;
+    }
+    if let Some(closure) = printed_closure(text) {
+        return closure.forwarder.then_some(closure.c_name);
     }
     let symbol = parse_function_text(text)?;
     // The demangler's own text (`partial apply forwarder for closure #1 ...`)
@@ -1369,10 +1571,16 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
     let mut method_descriptor = false;
     let mut merged = false;
     let mut thunk = false;
+    let mut enum_case = false;
     let mut closure_prefix = None;
     loop {
         if let Some(rest) = text.strip_prefix("static ") {
             is_static = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("enum case for ") {
+            // `WC` witness: the static constructor function of one enum
+            // case, `enum case for M.Enum.case(M.Enum.Type) -> M.Enum`.
+            enum_case = true;
             text = rest.trim();
         } else if let Some(rest) = text
             .strip_prefix("@objc ")
@@ -1426,7 +1634,13 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
     // A no-argument function (`foo() -> ()`) can be confused with a
     // context parenthesized as `(name in _HASH)`; only a parameter list
     // opening after a complete qualified name is the signature.
-    let (qual, params, tail) = match split_signature(text) {
+    let signature = split_signature(text);
+    if enum_case && signature.is_none() {
+        // An enum case constructor always prints its `(Enum.Type) -> Enum`
+        // signature; a bare name after `enum case for` is not one.
+        return None;
+    }
+    let (qual, params, tail) = match signature {
         Some(parts) => parts,
         None => {
             // A no-argument entity without a parameter list
@@ -1482,7 +1696,7 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
         c_name: sanitized_name(&c_base),
         parameters,
         result,
-        is_static,
+        is_static: is_static || enum_case,
         signature: raw_signature,
     })
 }
@@ -4019,7 +4233,10 @@ mod tests {
         assert_eq!(scan.c_name, "FixtureScanner_scanApps");
         assert_eq!(scan.parameters.len(), 1);
         assert_eq!(scan.parameters[0].label.as_deref(), Some("completion"));
-        assert_eq!(scan.parameters[0].ty, "(Swift.Array<FixtureApp.AppItem>) -> ()");
+        assert_eq!(
+            scan.parameters[0].ty,
+            "(Swift.Array<FixtureApp.AppItem>) -> ()"
+        );
         assert_eq!(scan.result.as_deref(), Some("()"));
         assert_eq!(
             scan.signature,
@@ -4043,7 +4260,10 @@ mod tests {
             opt_nested.parameters[0].label.as_deref(),
             Some("completion")
         );
-        assert_eq!(opt_nested.parameters[0].ty, "Swift.Optional<(Swift.Int) -> ()>");
+        assert_eq!(
+            opt_nested.parameters[0].ty,
+            "Swift.Optional<(Swift.Int) -> ()>"
+        );
         assert!(!opt_nested.is_throwing());
         let nested = function_of("_$s10FixtureApp0A7ScannerC6nested7handleryySS_SbSiXEtXE_tF");
         assert_eq!(nested.parameters.len(), 1);
@@ -4215,10 +4435,12 @@ mod tests {
         }
         // A balanced parenthesised type without an arrow is a type, not a
         // malformed signature: the parser keeps it as one parameter.
-        assert!(parse_function_name(
-            "FixtureApp.FixtureScanner.scanApps(completion: ([FixtureApp.AppItem])) -> ()"
-        )
-        .is_some());
+        assert!(
+            parse_function_name(
+                "FixtureApp.FixtureScanner.scanApps(completion: ([FixtureApp.AppItem])) -> ()"
+            )
+            .is_some()
+        );
         // A labelled closure type has a colon outside the brackets; the
         // label splitter keeps it inside the type, never as a label.
         let labelled = parse_function_name(
@@ -4236,6 +4458,191 @@ mod tests {
         for bad_raw in ["", "_objc_msgSend", "$s10FixtureApp0A7ScannerC8scanApps"] {
             assert!(function(bad_raw).is_none(), "{bad_raw}");
         }
+    }
+
+    #[test]
+    fn enum_case_constructors_and_printed_closures_parse() {
+        // `WC` witness: an enum case constructor. The synthetic symbol was
+        // checked with the system Swift demangler:
+        // `enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated(...)`.
+        let raw = "_$s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC";
+        assert_eq!(
+            crate::demangle_swift::demangle(raw).text(),
+            Some(
+                "enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated(FixtureApp.FixtureQoS.QoSClass.Type) -> FixtureApp.FixtureQoS.QoSClass"
+            )
+        );
+        let case = symbol_of(raw);
+        assert_eq!(case.kind, SwiftNameKind::Function);
+        assert_eq!(case.module, "FixtureApp");
+        assert_eq!(case.context, ["FixtureQoS", "QoSClass"]);
+        assert_eq!(case.name, "userInitiated");
+        assert_eq!(case.path, "FixtureQoS.QoSClass.userInitiated");
+        assert_eq!(case.display, "FixtureQoS.QoSClass.userInitiated(_:)");
+        assert_eq!(case.c_name, "FixtureQoS_QoSClass_userInitiated");
+        assert!(case.is_static);
+        assert_eq!(case.parameters.len(), 1);
+        assert_eq!(case.parameters[0].label, None);
+        assert_eq!(case.parameters[0].ty, "FixtureApp.FixtureQoS.QoSClass.Type");
+        assert_eq!(
+            case.result.as_deref(),
+            Some("FixtureApp.FixtureQoS.QoSClass")
+        );
+        assert_eq!(
+            case.signature,
+            "(FixtureApp.FixtureQoS.QoSClass.Type) -> FixtureApp.FixtureQoS.QoSClass"
+        );
+        assert_eq!(
+            function_display_name(raw).as_deref(),
+            Some("FixtureQoS_QoSClass_userInitiated")
+        );
+        // The same demangled text parses through the printed callable path.
+        let printed = parse_function_name(
+            "enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated(FixtureApp.FixtureQoS.QoSClass.Type) -> FixtureApp.FixtureQoS.QoSClass",
+        )
+        .expect("printed enum case");
+        assert_eq!(printed.path, "FixtureQoS.QoSClass.userInitiated");
+        assert!(printed.is_static);
+        // The printed `_s...` spelling (c_identifier of `$s...`) is not a
+        // mangling prefix; callers reconstruct `_$s` before demangling.
+        let printed_mangling = "_s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC";
+        assert!(!is_swift_symbol(printed_mangling));
+        assert!(crate::demangle_swift::demangle(printed_mangling).text().is_none());
+        // Malformed enum case text stays rejected.
+        assert!(parse_function_name("enum case for ").is_none());
+        assert!(parse_function_name("enum case for FixtureApp.FixtureQoS").is_none());
+        assert!(
+            parse_function_name("enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated")
+                .is_none()
+        );
+        assert!(
+            matches!(
+                &crate::demangle_swift::demangle("$s4mainWC"),
+                crate::demangle_swift::Demangled::Partial { .. }
+            ),
+            "WC without an entity before it must stay partial"
+        );
+
+        // Printed closure / forwarder identifiers (`c_identifier` of the
+        // demangled closure text).
+        let hash = "8F894069762BC6FBD1D30195D5A57553";
+        let forwarder_printed = format!(
+            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_setupPanel_in__{hash}"
+        );
+        let printed = printed_closure(&forwarder_printed).expect("printed forwarder");
+        assert_eq!(printed.module, "FixtureApp");
+        assert_eq!(printed.context, ["AppDelegate"]);
+        assert_eq!(printed.method, "setupPanel");
+        assert_eq!(printed.number, 1);
+        assert!(printed.forwarder);
+        assert_eq!(printed.path, "AppDelegate.setupPanel.closure1.forwarder");
+        assert_eq!(printed.c_name, "AppDelegate_setupPanel_closure1_forwarder");
+        assert_eq!(
+            printed_closure_display(&forwarder_printed).as_deref(),
+            Some("AppDelegate_setupPanel_closure1_forwarder")
+        );
+        assert_eq!(
+            forwarder_display(&forwarder_printed).as_deref(),
+            Some("AppDelegate_setupPanel_closure1_forwarder")
+        );
+        // Optional leading `_` and signature columns before `_in_`.
+        let with_signature = format!(
+            "_partial_apply_forwarder_for_closure_2_Swift_Int_Swift_Int_in_FixtureApp_AppDelegate_setupPanel_in__{hash}"
+        );
+        let printed = printed_closure(&with_signature).expect("underscore forwarder");
+        assert_eq!(printed.number, 2);
+        assert_eq!(printed.method, "setupPanel");
+        assert_eq!(printed.c_name, "AppDelegate_setupPanel_closure2_forwarder");
+        // ObjC partial apply forwarder without a private discriminator.
+        let objc = "partial_apply_ObjC_forwarder_for_closure_1_in_FixtureApp_AppDelegate_showPanel";
+        let printed = printed_closure(objc).expect("objc forwarder");
+        assert!(printed.forwarder);
+        assert_eq!(printed.context, ["AppDelegate"]);
+        assert_eq!(printed.method, "showPanel");
+        assert_eq!(printed.c_name, "AppDelegate_showPanel_closure1_forwarder");
+        assert_eq!(
+            forwarder_display(objc).as_deref(),
+            Some("AppDelegate_showPanel_closure1_forwarder")
+        );
+        // A non-private parent drops the lossy signature columns after the
+        // first method column.
+        let with_tail =
+            "partial_apply_forwarder_for_closure_2_in_FixtureApp_AppDelegate_showPanel_Swift_Int";
+        let printed = printed_closure(with_tail).expect("non-private forwarder");
+        assert_eq!(printed.context, ["AppDelegate"]);
+        assert_eq!(printed.method, "showPanel");
+        assert_eq!(printed.number, 2);
+        assert_eq!(printed.c_name, "AppDelegate_showPanel_closure2_forwarder");
+        // A closure itself (no forwarder prefix).
+        let closure = format!("closure_1_in_FixtureApp_AppDelegate_setupPanel_in__{hash}");
+        let printed = printed_closure(&closure).expect("printed closure");
+        assert!(!printed.forwarder);
+        assert_eq!(printed.path, "AppDelegate.setupPanel.closure1");
+        assert_eq!(printed.c_name, "AppDelegate_setupPanel_closure1");
+        assert_eq!(
+            printed_closure_display(&closure).as_deref(),
+            Some("AppDelegate_setupPanel_closure1")
+        );
+        assert!(forwarder_display(&closure).is_none());
+        // Top-level and nested-owner closures.
+        let top = printed_closure("closure_1_in_FixtureApp_topLevel").expect("top-level closure");
+        assert_eq!(top.module, "FixtureApp");
+        assert!(top.context.is_empty());
+        assert_eq!(top.method, "topLevel");
+        assert_eq!(top.c_name, "topLevel_closure1");
+        let nested = printed_closure("closure_1_in_FixtureApp_Outer_Inner_value")
+            .expect("nested-owner closure");
+        assert_eq!(nested.context, ["Outer", "Inner"]);
+        assert_eq!(nested.method, "value");
+        assert_eq!(nested.c_name, "Outer_Inner_value_closure1");
+        // In a private parent, every column between the owner and `_in_`
+        // belongs to the identifier, so an underscore in the method name is
+        // recovered.
+        let underscored = format!(
+            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_setup_panel_in__{hash}"
+        );
+        let printed = printed_closure(&underscored).expect("underscored method");
+        assert_eq!(printed.method, "setup_panel");
+        assert_eq!(printed.c_name, "AppDelegate_setup_panel_closure1_forwarder");
+        // Negative and malformed inputs stay rejected.
+        for bad in [
+            "",
+            "partial_apply_forwarder_for_closure_",
+            "partial_apply_forwarder_for_closure_x_in_FixtureApp_AppDelegate_showPanel",
+            "partial_apply_forwarder_for_closure_0_in_FixtureApp_AppDelegate_showPanel",
+            "partial_apply_forwarder_for_closure_99999999999_in_FixtureApp_AppDelegate_showPanel",
+            "partial_apply_forwarder_for_closure_1_FixtureApp_AppDelegate_showPanel",
+            "partial_apply_forwarder_for_closure_1_in_lowercase_showPanel",
+            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate",
+            "partial_apply_forwarder_for_closure_1_in_FixtureApp",
+            "partial_apply_forwarder_for_closure_1_in_FixtureApp__",
+            "closure_x_in_FixtureApp_topLevel",
+            "AppDelegate_setupPanel_closure1_forwarder",
+            "_objc_msgSend",
+            "FixtureApp_AppDelegate_showPanel",
+            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_show\nPanel",
+        ] {
+            assert!(printed_closure(bad).is_none(), "{bad:?}");
+            assert!(printed_closure_display(bad).is_none(), "{bad:?}");
+            assert!(forwarder_display(bad).is_none(), "{bad:?}");
+        }
+        let overlong = format!(
+            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_{}",
+            "a".repeat(MAX_DISPLAY_BYTES)
+        );
+        assert!(printed_closure(&overlong).is_none());
+        // Existing demangled and parsed forwarder forms still parse.
+        assert_eq!(
+            forwarder_display(
+                "partial apply forwarder for closure #1 () -> () in FixtureApp.AppDelegate.(setupPanel in _HASH)() -> ()"
+            )
+            .as_deref(),
+            Some("AppDelegate_setupPanel_closure1_forwarder")
+        );
+        assert_eq!(
+            forwarder_display("AppDelegate.setupPanel.closure1.forwarder()").as_deref(),
+            Some("AppDelegate_setupPanel_closure1_forwarder")
+        );
     }
 
     #[test]
@@ -4339,7 +4746,9 @@ mod tests {
         );
         // Generic arguments in a demangled private context stay attached.
         assert_eq!(
-            demangled_type_text(&format!("FixtureApp.FixtureLayout.(Box in {hash})<Swift.Int>")),
+            demangled_type_text(&format!(
+                "FixtureApp.FixtureLayout.(Box in {hash})<Swift.Int>"
+            )),
             Some("FixtureApp.FixtureLayout.Box<Swift.Int>".to_owned())
         );
         // Non-private parentheses are kept as written.
@@ -4348,7 +4757,10 @@ mod tests {
             Some("FixtureApp.Holder<(Swift.Int) -> Swift.Int>".to_owned())
         );
         // A private context without a name is malformed.
-        assert_eq!(demangled_type_text(&format!("FixtureApp.( in {hash})")), None);
+        assert_eq!(
+            demangled_type_text(&format!("FixtureApp.( in {hash})")),
+            None
+        );
         // An all-hash path is not a type.
         assert!(
             metadata_accessor_display(
