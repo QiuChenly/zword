@@ -63,8 +63,8 @@ function declarationLinks(data: Content) {
 }
 
 type Go = (target: string | Item, origin: HTMLButtonElement) => void
-const Line = memo(function Line({ value, query, go, searchField, fields, symbols, addresses, scalar, functionAsm }: {
-  value: string; query: string; go: Go; searchField: (name: string) => void; fields: Set<string>; symbols: Map<string, Item | null>; addresses?: Map<string, Item | null>; scalar: boolean; functionAsm: boolean
+const Line = memo(function Line({ value, query, go, searchField, fields, symbols, addresses, scalar, functionAsm, paramTypes }: {
+  value: string; query: string; go: Go; searchField: (name: string) => void; fields: Set<string>; symbols: Map<string, Item | null>; addresses?: Map<string, Item | null>; scalar: boolean; functionAsm: boolean; paramTypes?: Map<string, string>
 }) {
   // The address column selects a row. Only operands can navigate away.
   const prefix = functionAsm && /^(0x[\da-f]+ +)((?:[\da-f]{2} )+ +)/i.exec(value)
@@ -110,6 +110,12 @@ const Line = memo(function Line({ value, query, go, searchField, fields, symbols
     if (target !== undefined || (className === 'fn' && /^[@a-zA-Z_$]/.test(s))) {
       return jumpLink(s, i, target ?? s, target?.address)
     }
+    const parameter = paramTypes?.get(s)
+    if (parameter) {
+      // A parameter name shows its declared type's offline docs on hover
+      // and names the parameter and type in the native tooltip.
+      return <span key={i} className={className || 'type'} data-word={parameter} title={`参数 ${s}: ${parameter}`}>{label}</span>
+    }
     const word = /^[@a-zA-Z_$]/.test(s) && className !== 'reg' ? s : undefined
     return className || word ? <span className={className} key={i} data-word={word}>{label}</span> : <Fragment key={i}>{label}</Fragment>
   })}</>
@@ -133,6 +139,28 @@ export function Listing({ data, text, declaration, label, go, find, notify, onFi
   const addresses = useMemo(() => declaration ? declarationLinks(data) : undefined, [declaration, data])
   const scalar = text === data.source && ['integer_ir', 'integer_cfg', 'swift_integer_cfg', 'swift_constant_store_ir'].includes(data.sourceBasis ?? '')
   const fields = useMemo(() => new Set(data.fields?.map(item => item.name)), [data])
+  const paramTypes = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const row of rows) {
+      const line = row.trim()
+      if (!line.startsWith('func ')) continue
+      const open = line.indexOf('(')
+      if (open < 0) continue
+      let depth = 0
+      let close = -1
+      for (let i = open; i < line.length; i++) {
+        if (line[i] === '(') depth++
+        else if (line[i] === ')' && --depth === 0) { close = i; break }
+      }
+      if (close < 0) continue
+      for (const part of line.slice(open + 1, close).split(',')) {
+        const match = /^(?:_\s+)?([A-Za-z_]\w*)\s*:\s*([A-Za-z_][\w.<>?]*)/.exec(part.trim())
+        if (match) map.set(match[1], match[2])
+      }
+      break
+    }
+    return map
+  }, [rows])
   const symbols = useMemo(() => {
     const byName = new Map<string, Item | null>()
     const keys = (name: string) => {
@@ -273,7 +301,7 @@ export function Listing({ data, text, declaration, label, go, find, notify, onFi
           if (alignment) alignment.choose(i)
           else setCursor(i)
         }}>
-          {pc && onBreak ? <button type="button" className="line-no asm-break" aria-label={`断点 ${pc}`} aria-pressed={pc === breakpoint} title={`${pc === breakpoint ? '取消' : '设置'}断点 ${pc}`} onClick={() => onBreak(pc === breakpoint ? undefined : pc)}>{i + 1}</button> : <span className="line-no" title={hint} aria-hidden="true">{i + 1}</span>}<code>{data.language === 'observed' ? row : <Line value={row} scalar={scalar} query={lower} go={jump} fields={fields} symbols={symbols} addresses={addresses} searchField={onField} functionAsm={functionAsm}/>}</code>
+          {pc && onBreak ? <button type="button" className="line-no asm-break" aria-label={`断点 ${pc}`} aria-pressed={pc === breakpoint} title={`${pc === breakpoint ? '取消' : '设置'}断点 ${pc}`} onClick={() => onBreak(pc === breakpoint ? undefined : pc)}>{i + 1}</button> : <span className="line-no" title={hint} aria-hidden="true">{i + 1}</span>}<code>{data.language === 'observed' ? row : <Line value={row} scalar={scalar} query={lower} go={jump} fields={fields} symbols={symbols} addresses={addresses} searchField={onField} functionAsm={functionAsm} paramTypes={paramTypes}/>}</code>
         </div>
       })}</div>
       {!virtual && visible < rows.length && <button className="subtle more-lines" onClick={increase}>继续显示 {Math.min(chunk, rows.length - visible)} 行</button>}

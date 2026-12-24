@@ -20,7 +20,8 @@ function hoveredName(el: HTMLElement) {
   range.selectNodeContents(code)
   range.setEndBefore(el)
   const before = range.toString()
-  const after = (code.textContent ?? '').slice(before.length + name.length)
+  const shown = el.textContent ?? name
+  const after = (code.textContent ?? '').slice(before.length + shown.length)
   const qualifier = before.slice(-130).match(/[\w.:]*(?:::|\.) *$/)?.[0].trimEnd() ?? ''
   const args = after.match(/^ *<[^<>\n]{1,128}>/)?.[0] ?? ''
   if ((!args && /^ *</.test(after)) || /^(?:\.|::)/.test(after)) return ''
