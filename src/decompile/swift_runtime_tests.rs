@@ -1048,3 +1048,126 @@ fn printed_members_without_a_verified_label_row_do_not_invent_labels() {
     assert!(unknown.labels.is_empty());
     assert!(unknown.evidence.contains("not recoverable"));
 }
+
+#[test]
+fn printed_protocol_conformance_descriptor_decodes_to_static_conformance() {
+    let descriptor = call(
+        "protocol_conformance_descriptor_for_FixtureApp_Entry_FixtureApp_Decodable_in_FixtureApp",
+    );
+    assert_eq!(descriptor.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(descriptor.receiver_kind, ReceiverKind::Static);
+    assert!(descriptor.is_static);
+    assert_eq!(descriptor.module, "FixtureApp");
+    assert_eq!(descriptor.owner.as_deref(), Some("FixtureApp.Entry"));
+    assert_eq!(descriptor.member, "conformance");
+    assert_eq!(descriptor.path, "Entry.Decodable.conformance");
+    assert_eq!(descriptor.call_display, "Entry.Decodable.conformance");
+    assert!(descriptor.evidence.contains("protocol conformance descriptor"));
+    assert!(descriptor.evidence.contains("FixtureApp.Decodable"));
+
+    let swift_protocol = call(
+        "protocol_conformance_descriptor_for_FixtureApp_Item_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(swift_protocol.path, "Item.Encodable.conformance");
+    assert_eq!(swift_protocol.module, "FixtureApp");
+    assert!(swift_protocol.evidence.contains("protocol `Encodable` in `Swift`"));
+
+    // The merged form keeps the record and notes the thunk in its evidence.
+    let merged = call(
+        "merged_protocol_conformance_descriptor_for_FixtureApp_Item_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(merged.path, swift_protocol.path);
+    assert_eq!(merged.kind, SwiftCallKind::WitnessTableAccessor);
+    assert!(merged.evidence.contains("merged protocol conformance descriptor"));
+    // No raw long identifier is printed as the path.
+    assert!(!merged.path.contains("protocol_conformance_descriptor"));
+}
+
+#[test]
+fn printed_witness_cache_and_merged_table_spellings_decode() {
+    let cache = call(
+        "lazy_protocol_witness_table_cache_variable_for_type_FixtureApp_Entry_and_conformance_FixtureApp_Entry_Swift_Decodable_in_FixtureApp",
+    );
+    assert_eq!(cache.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(cache.receiver_kind, ReceiverKind::Static);
+    assert_eq!(cache.owner.as_deref(), Some("FixtureApp.Entry"));
+    assert_eq!(cache.path, "FixtureApp.Entry.witnessTable");
+    assert_eq!(cache.member, "witnessTable");
+    assert!(cache.evidence.contains("lazy protocol witness table accessor"));
+
+    let merged_cache = call(
+        "merged_lazy_protocol_witness_table_cache_variable_for_type_FixtureApp_Entry_and_conformance_FixtureApp_Entry_Swift_Decodable_in_FixtureApp",
+    );
+    assert_eq!(merged_cache.path, "FixtureApp.Entry.witnessTable");
+    assert_eq!(merged_cache.kind, SwiftCallKind::WitnessTableAccessor);
+
+    let merged_accessor = call(
+        "merged_lazy_protocol_witness_table_accessor_for_type_FixtureApp_Entry_and_conformance_FixtureApp_Entry_Swift_Decodable_in_FixtureApp",
+    );
+    assert_eq!(merged_accessor.path, "FixtureApp.Entry.witnessTable");
+    assert_eq!(merged_accessor.kind, SwiftCallKind::WitnessTableAccessor);
+    assert!(merged_accessor.evidence.contains("merged lazy"));
+
+    let direct = call(
+        "protocol_witness_table_accessor_for_type_FixtureApp_Entry_and_conformance_FixtureApp_Entry_Swift_Decodable_in_FixtureApp",
+    );
+    assert_eq!(direct.path, "FixtureApp.Entry.witnessTable");
+
+    let table = call("protocol_witness_table_for_FixtureApp_Entry_in_FixtureApp");
+    assert_eq!(table.path, "FixtureApp.Entry.witnessTable");
+    assert_eq!(table.kind, SwiftCallKind::WitnessTableAccessor);
+}
+
+#[test]
+fn printed_witness_names_without_a_type_stay_unclaimed() {
+    for name in [
+        "protocol_conformance_descriptor_for_",
+        "protocol_conformance_descriptor_for_FixtureApp_Entry_in_FixtureApp",
+        "protocol_conformance_descriptor_for_FixtureApp_in_FixtureApp",
+        "protocol_conformance_descriptor_for_FixtureApp_Entry_Decodable",
+        "lazy_protocol_witness_table_cache_variable_for_type_",
+        "merged_lazy_protocol_witness_table_cache_variable_for_type_FixtureApp_Entry",
+    ] {
+        assert!(swift_call_name(name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn demangled_generic_witness_text_decodes_without_raw_mangling() {
+    // Demangled text as produced for generic conformances (bracketed type
+    // spelling), decoded through the demangled-text parser.
+    let generic = "merged lazy protocol witness table accessor for type [FixtureApp.Entry] and conformance [FixtureApp.Entry] : Swift.Encodable in Swift";
+    let decoded = super::swift_runtime::witness_text_call(generic, generic, generic)
+        .expect("generic witness accessor text");
+    assert_eq!(decoded.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(decoded.receiver_kind, ReceiverKind::Static);
+    assert_eq!(decoded.module, "FixtureApp");
+    assert_eq!(decoded.owner.as_deref(), Some("[FixtureApp.Entry]"));
+    assert_eq!(decoded.path, "[FixtureApp.Entry].witnessTable");
+    assert!(decoded.evidence.contains("merged witness table accessor"));
+    assert!(decoded.path.len() < generic.len());
+
+    let cache = "lazy protocol witness table cache variable for type FixtureApp.Set and conformance FixtureApp.Set : Swift.Hashable in Swift";
+    let decoded = super::swift_runtime::witness_text_call(cache, cache, cache).expect("cache variable text");
+    assert_eq!(decoded.path, "FixtureApp.Set.witnessTable");
+    assert_eq!(decoded.member, "witnessTable");
+    assert!(decoded.evidence.contains("table cache variable"));
+
+    let plain = "lazy protocol witness table accessor for type Swift.Set<Swift.String> and conformance Swift.Set<Swift.String> : Swift.Hashable in Swift";
+    let decoded = super::swift_runtime::witness_text_call(plain, plain, plain).expect("nested angle text");
+    assert_eq!(decoded.path, "Set<String>.witnessTable");
+    assert_eq!(decoded.module, "Swift");
+
+    // The printed columns of the same demangled record decode to the same
+    // shape for a non-generic type.
+    let printed = call(
+        "protocol_conformance_descriptor_for_Swift_Array_Swift_Hashable_in_Swift",
+    );
+    assert_eq!(printed.path, "Array.Hashable.conformance");
+    assert_eq!(printed.module, "Swift");
+
+    // Unrelated text is left to the general parser.
+    assert!(super::swift_runtime::witness_text_call("FixtureApp.Item.init()", "raw", "raw").is_none());
+    assert!(super::swift_runtime::witness_text_call("lazy protocol witness table accessor for type", "raw", "raw").is_none());
+}
+

@@ -191,17 +191,212 @@ pub fn metadata_accessor(raw_symbol: &str) -> Option<SwiftMetadata> {
     metadata_from_type_path(path)
 }
 
+/// Printed display prefixes, after any leading `_` run, that name the
+/// metadata of a type: a type metadata accessor, its `merged` (lazy
+/// accessor) variant and the lazy cache variable that holds it. The
+/// demangler prints these as `type metadata accessor for X`, `merged type
+/// metadata accessor for X`, `lazy cache variable for type metadata for X`
+/// and (from older toolchains) `lazy cache variable for type metadata
+/// accessor for X`, with an optional leading `merged `. The value is the
+/// recorded metadata relationship (tag) of the prefix. The accessor kind is
+/// spelled out per entry below rather than derived from the text, so the
+/// `metadata_accessor_for_` inside a cache variable's name never makes it
+/// an accessor.
+const TYPE_METADATA_DISPLAY_PREFIXES: &[(&str, &str)] = &[
+    (METADATA_DISPLAY_PREFIX, "typeMetadata"),
+    ("merged_type_metadata_accessor_for_", "typeMetadata"),
+    (
+        "merged_lazy_cache_variable_for_type_metadata_for_",
+        "lazyTypeMetadata",
+    ),
+    (
+        "lazy_cache_variable_for_type_metadata_for_",
+        "lazyTypeMetadata",
+    ),
+    (
+        "merged_lazy_cache_variable_for_type_metadata_accessor_for_",
+        "lazyTypeMetadata",
+    ),
+    (
+        "lazy_cache_variable_for_type_metadata_accessor_for_",
+        "lazyTypeMetadata",
+    ),
+];
+
+/// What a printed metadata display name says about a type, as far as the
+/// printed spelling determines it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftTypeMetadataDisplay {
+    /// The nominal type the metadata describes (`FixtureApp.SomeType`,
+    /// `NSView`), recovered by the [`metadata_accessor_display`] heuristic.
+    pub metadata: SwiftMetadata,
+    /// Whether the display is a metadata accessor function
+    /// (`type_metadata_accessor_for_`, `merged_type_metadata_accessor_for_`)
+    /// rather than a metadata cache or other record. Accessors can be called
+    /// with a context argument; other records are data.
+    pub accessor: bool,
+    /// The recorded metadata relationship this display names:
+    /// `typeMetadata` for an accessor or merged accessor, `lazyTypeMetadata`
+    /// for a lazy cache variable. It is not a verified identity: the printed
+    /// spelling says which record kind printed the name, and a `merged`
+    /// accessor and a lazy cache variable may print the same type.
+    pub tag: &'static str,
+}
+
+/// Parse the printed display name of a type's metadata: a type metadata
+/// accessor, its `merged` variant, or a lazy cache variable for the type
+/// metadata.
+///
+/// Accepted display prefixes (after a leading run of `_`):
+/// * `type_metadata_accessor_for_X` (`typeMetadata`, accessor);
+/// * `merged_type_metadata_accessor_for_X` — the demangled text `merged
+///   type metadata accessor for X` (`typeMetadata`, accessor);
+/// * `merged_lazy_cache_variable_for_type_metadata_for_X`,
+///   `lazy_cache_variable_for_type_metadata_for_X`,
+///   `merged_lazy_cache_variable_for_type_metadata_accessor_for_X` and
+///   `lazy_cache_variable_for_type_metadata_accessor_for_X`
+///   (`lazyTypeMetadata`, data, not an accessor); the demangled text is
+///   `[merged ]lazy cache variable for type metadata for X`;
+/// * the demangled, space-separated text `type metadata accessor for X`,
+///   `merged type metadata accessor for X` and `lazy cache variable for type
+///   metadata for X` (`accessor` / `tag` as above).
+///
+/// The type `X` is parsed with [`metadata_accessor_display`]'s documented
+/// heuristic: `__C_NSView` and `NSView` give `NSView`, `FixtureApp_SomeType`
+/// gives `FixtureApp.SomeType`. Malformed suffixes (empty, overlong,
+/// unbalanced brackets, whitespace in the printed form) return `None`.
+pub fn type_metadata_display(display_name: &str) -> Option<SwiftTypeMetadataDisplay> {
+    if display_name.is_empty() || display_name.len() > MAX_DISPLAY_BYTES {
+        return None;
+    }
+    let trimmed = display_name.trim();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    while bytes.get(start) == Some(&b'_') {
+        start += 1;
+    }
+    let name = &trimmed[start..];
+    for (prefix, accessor, tag) in [
+        (METADATA_DEMANGLED_PREFIX, true, "typeMetadata"),
+        ("merged type metadata accessor for ", true, "typeMetadata"),
+        (
+            "lazy cache variable for type metadata for ",
+            false,
+            "lazyTypeMetadata",
+        ),
+    ] {
+        if let Some(path) = name.strip_prefix(prefix) {
+            return Some(SwiftTypeMetadataDisplay {
+                metadata: metadata_from_type_path(path)?,
+                accessor,
+                tag,
+            });
+        }
+    }
+    for (prefix, tag) in TYPE_METADATA_DISPLAY_PREFIXES {
+        if let Some(suffix) = name.strip_prefix(prefix) {
+            return Some(SwiftTypeMetadataDisplay {
+                metadata: metadata_from_printed_suffix(suffix)?,
+                accessor: matches!(
+                    *prefix,
+                    "type_metadata_accessor_for_" | "merged_type_metadata_accessor_for_"
+                ),
+                tag,
+            });
+        }
+    }
+    None
+}
+
+/// Recover a type from the identifier-safe suffix of a printed metadata
+/// display (`merged_type_metadata_accessor_for_NSView`,
+/// `lazy_cache_variable_for_type_metadata_for_FixtureApp_SomeType`): every
+/// non-identifier run became one `_` through [`c_identifier`].
+///
+/// 1. The suffix must be non-empty and within the text bounds.
+/// 2. A suffix starting with `__C_` (or at least two leading `_` before a
+///    Clang-imported class name, as `c_identifier` of `__C.NSView` keeps the
+///    double underscore and turns `.` into `_`) names an Objective-C class:
+///    the marker is dropped and the rest is kept as one class name.
+/// 3. Otherwise the suffix is split at `_` outside `<...>`, `(...)` and
+///    `[...]`. Empty runs are dropped (lossy output of the sanitizer); two or
+///    more components are joined with `.` (`FixtureApp_SomeType` becomes
+///    `FixtureApp.SomeType`); a single component is the type path itself.
+///    A file-private context prints as `(Name in HASH)` and becomes the
+///    components `Name`, `in`, `HASH` (the separators collapse to one or
+///    two `_`): an `in` component followed by a 16+ hex-digit hash is
+///    dropped together with the hash, so
+///    `LaunchOS_LaunchLayout_CodingKeys_in__HASH` keeps
+///    `LaunchOS.LaunchLayout.CodingKeys` (`in` is never a path component).
+/// 4. Unbalanced brackets, whitespace or characters that cannot appear in a
+///    Swift identifier path make the parse fail (`None`).
+fn metadata_from_printed_suffix(suffix: &str) -> Option<SwiftMetadata> {
+    if suffix.is_empty() || suffix.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    if let Some(class) = suffix.strip_prefix("__C_") {
+        return metadata_from_type_path(class);
+    }
+    let parts: Vec<&str> = split_top_level(suffix, &['_'], true)?
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    let parts = drop_private_discriminator_parts(parts);
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() == 1 {
+        return metadata_from_type_path(parts[0]);
+    }
+    let joined = parts.join(".");
+    metadata_from_type_path(&joined)
+}
+
+/// Whether `text` is a file-private discriminator hash as the demangler
+/// prints it inside `(Name in HASH)`: at least 16 ASCII hex digits, such as
+/// `95627A31878B922D2620B3600AE7BB34`.
+fn is_private_discriminator_hash(text: &str) -> bool {
+    text.len() >= 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Drop the printed spelling of a file-private context `(Name in HASH)`
+/// from `_`-separated path components: `in` followed by a 16+ hex-digit
+/// hash is not part of the type path. `Name` stays a component; columns
+/// that print the separators as `_in__HASH` reach here with the empty run
+/// already removed.
+fn drop_private_discriminator_parts<'a>(parts: Vec<&'a str>) -> Vec<&'a str> {
+    let mut kept = Vec::with_capacity(parts.len());
+    let mut index = 0usize;
+    while index < parts.len() {
+        if parts[index] == "in"
+            && parts
+                .get(index + 1)
+                .is_some_and(|hash| is_private_discriminator_hash(hash))
+        {
+            index += 2;
+            continue;
+        }
+        kept.push(parts[index]);
+        index += 1;
+    }
+    kept
+}
+
 /// Parse a type metadata accessor from a printed display name such as
-/// `type_metadata_accessor_for_FixtureApp_AppDelegate` or
-/// `type_metadata_accessor_for_AppDelegate`.
+/// `type_metadata_accessor_for_FixtureApp_AppDelegate`,
+/// `type_metadata_accessor_for_AppDelegate` or the merged accessor
+/// `merged_type_metadata_accessor_for_FixtureApp_AppDelegate`.
 ///
 /// The printed form was produced by running `c_identifier` over the
 /// demangled text, which cannot be reversed exactly. The heuristic, in
 /// order:
 ///
-/// 1. A leading run of `_` before the prefix is ignored; both the
-///    underscore prefix [`METADATA_DISPLAY_PREFIX`] and the demangled
-///    `type metadata accessor for ...` prefix are accepted.
+/// 1. A leading run of `_` before the prefix is ignored; the underscore
+///    prefixes [`METADATA_DISPLAY_PREFIX`] and
+///    `merged_type_metadata_accessor_for_` as well as the demangled
+///    `type metadata accessor for ...` and `merged type metadata accessor
+///    for ...` prefixes are accepted. A lazy cache variable for the type
+///    metadata is not an accessor and is read with [`type_metadata_display`].
 /// 2. A suffix starting with `__C_` names a Clang-imported Objective-C
 ///    class; the marker is dropped and the rest is kept as one class name
 ///    (underscores in class names are not separators).
@@ -209,7 +404,10 @@ pub fn metadata_accessor(raw_symbol: &str) -> Option<SwiftMetadata> {
 ///    `[...]`. With two or more components the first is taken to be the
 ///    module and the components are joined with `.` (`FixtureApp_AppDelegate`
 ///    becomes `FixtureApp.AppDelegate`); a single component is the type path
-///    itself (`AppDelegate`). `short_name` is the last `.`-component.
+///    itself (`AppDelegate`). `short_name` is the last `.`-component. A
+///    file-private context `(Name in HASH)` prints as `Name`, `in`, `HASH`
+///    after sanitizing: the `in` and 16+ hex-digit hash components are
+///    dropped (`..._CodingKeys_in__HASH` keeps `CodingKeys`).
 /// 4. Unbalanced brackets, top-level whitespace or characters that cannot
 ///    appear in a Swift identifier path make the parse fail (`None`).
 ///
@@ -222,31 +420,33 @@ pub fn metadata_accessor_display(display_name: &str) -> Option<SwiftMetadata> {
     if display_name.is_empty() || display_name.len() > MAX_DISPLAY_BYTES {
         return None;
     }
-    let name = display_name.trim().trim_start_matches('_');
-    if let Some(path) = name.strip_prefix(METADATA_DEMANGLED_PREFIX) {
-        return metadata_from_type_path(path);
+    let trimmed = display_name.trim();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    while bytes.get(start) == Some(&b'_') {
+        start += 1;
     }
-    let suffix = name.strip_prefix(METADATA_DISPLAY_PREFIX)?;
-    if suffix.is_empty() || suffix.len() > MAX_TEXT_BYTES {
-        return None;
+    let name = &trimmed[start..];
+    for prefix in [
+        METADATA_DEMANGLED_PREFIX,
+        "merged type metadata accessor for ",
+    ] {
+        if let Some(path) = name.strip_prefix(prefix) {
+            return metadata_from_type_path(path);
+        }
     }
-    if let Some(class) = suffix.strip_prefix("__C_") {
-        return metadata_from_type_path(class);
+    // Only the accessor prefixes, never the `metadata_accessor_for_` prefix
+    // used by the lazy cache variable, name a metadata accessor.
+    for (prefix, _) in TYPE_METADATA_DISPLAY_PREFIXES {
+        if matches!(
+            *prefix,
+            "type_metadata_accessor_for_" | "merged_type_metadata_accessor_for_"
+        ) && let Some(suffix) = name.strip_prefix(prefix)
+        {
+            return metadata_from_printed_suffix(suffix);
+        }
     }
-    // Split at `_` outside brackets. Empty runs are lossy output of the
-    // display sanitizer (for example `FixtureApp__Private`), not components.
-    let parts: Vec<&str> = split_top_level(suffix, &['_'], true)?
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return None;
-    }
-    if parts.len() == 1 {
-        return metadata_from_type_path(parts[0]);
-    }
-    let joined = parts.join(".");
-    metadata_from_type_path(&joined)
+    None
 }
 
 /// The canonical printed display name for `meta`: the underscore prefix
@@ -257,21 +457,63 @@ pub fn metadata_accessor_display_name(meta: &SwiftMetadata) -> String {
 }
 
 /// Parse and validate a qualified type path from demangled or display
-/// form, removing the `__C.` module prefix.
+/// form, removing the `__C.` module prefix and the demangler's
+/// parenthesized file-private context (`(Name in HASH)` becomes `Name`).
 fn metadata_from_type_path(path: &str) -> Option<SwiftMetadata> {
     let path = strip_objc_module(path.trim());
     if path.is_empty() || path.len() > MAX_TEXT_BYTES {
         return None;
     }
     let parts = split_top_level(&path, &['.'], false)?;
-    let short_name = (*parts.last()?).to_owned();
-    if short_name.is_empty() || short_name.len() > MAX_TEXT_BYTES {
+    let mut cleaned = Vec::with_capacity(parts.len());
+    for part in parts {
+        cleaned.push(without_private_context(part)?);
+    }
+    let short_name = cleaned.last()?.clone();
+    let path = cleaned.join(".");
+    if path.is_empty()
+        || path.len() > MAX_TEXT_BYTES
+        || short_name.is_empty()
+        || short_name.len() > MAX_TEXT_BYTES
+    {
         return None;
     }
     Some(SwiftMetadata {
         type_path: path,
         short_name,
     })
+}
+
+/// Remove a demangled file-private context `(Name in HASH)` from one path
+/// component, keeping `Name` and any generic arguments written after the
+/// parenthesis. Parentheses that are not a `(Name in HASH)` context (a
+/// tuple or function type) are kept as written. A context whose name is
+/// empty or malformed gives `None`.
+fn without_private_context(component: &str) -> Option<String> {
+    if !component.starts_with('(') {
+        return Some(component.to_owned());
+    }
+    let close = matching_close(component, 0)?;
+    let inner = &component[1..close];
+    let Some((name, hash)) = inner.rsplit_once(" in ") else {
+        return Some(component.to_owned());
+    };
+    let name = name.trim();
+    let hash = hash.trim();
+    if !is_private_discriminator_hash(hash) {
+        return Some(component.to_owned());
+    }
+    let tail = &component[close + 1..];
+    let cleaned = if tail.is_empty() {
+        name.to_owned()
+    } else {
+        // Generic arguments follow the context: `(Box in HASH)<T>`.
+        format!("{name}{tail}")
+    };
+    if name.is_empty() || cleaned.len() > MAX_TEXT_BYTES || cleaned.contains(char::is_control) {
+        return None;
+    }
+    Some(cleaned)
 }
 
 /// Remove the demangler's `__C.` Objective-C module prefix wherever it
@@ -1667,6 +1909,10 @@ fn parse_metadata_text(text: &str) -> Option<SwiftSymbol> {
     let text = text.strip_prefix("static ").map(str::trim).unwrap_or(text);
     let text = text.strip_prefix("merged ").map(str::trim).unwrap_or(text);
     let text = text.strip_prefix("merged ").map(str::trim).unwrap_or(text);
+    if let Some(rest) = text.strip_prefix("lazy cache variable for type metadata accessor for ") {
+        let type_text = split_top_level_sep(rest, " : ").map_or(rest, |(head, _)| head);
+        return metadata_symbol(type_text, "lazyTypeMetadata", SwiftNameKind::TypeDescriptor);
+    }
     if let Some(field) = text
         .strip_prefix("direct field offset for ")
         .or_else(|| text.strip_prefix("indirect field offset for "))
@@ -3628,6 +3874,285 @@ mod tests {
     }
 
     #[test]
+    fn printed_type_paths_drop_file_private_context() {
+        let meta = |path: &str, short: &str| SwiftMetadata {
+            type_path: path.to_owned(),
+            short_name: short.to_owned(),
+        };
+        // A file-private nested type prints `(CodingKeys in HASH)` in
+        // demangled text; after `c_identifier` the hash is an `in` component
+        // followed by a 16+ hex-digit hash (one or two `_` apart).
+        let hash = "95627A31878B922D2620B3600AE7BB34";
+        for display in [
+            format!("type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"),
+            format!("type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in_{hash}"),
+            format!(
+                "merged_type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"
+            ),
+            format!(
+                "lazy_cache_variable_for_type_metadata_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"
+            ),
+            format!("type metadata accessor for LaunchOS.LaunchLayout.(CodingKeys in {hash})"),
+            format!(
+                "merged type metadata accessor for LaunchOS.LaunchLayout.(CodingKeys in {hash})"
+            ),
+        ] {
+            let meta_parsed = type_metadata_display(&display).expect(&display);
+            assert_eq!(
+                meta_parsed.metadata,
+                meta("LaunchOS.LaunchLayout.CodingKeys", "CodingKeys"),
+                "{display}"
+            );
+        }
+        for display in [
+            format!("type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"),
+            format!(
+                "merged_type_metadata_accessor_for_LaunchOS_LaunchLayout_CodingKeys_in__{hash}"
+            ),
+            format!("type metadata accessor for LaunchOS.LaunchLayout.(CodingKeys in {hash})"),
+        ] {
+            assert_eq!(
+                metadata_accessor_display(&display),
+                Some(meta("LaunchOS.LaunchLayout.CodingKeys", "CodingKeys")),
+                "{display}"
+            );
+        }
+        // The demangled raw-symbol parser (`metadata_accessor`) drops the
+        // parenthesized context too.
+        assert_eq!(
+            metadata_from_type_path(&format!("LaunchOS.LaunchLayout.(CodingKeys in {hash})")),
+            Some(meta("LaunchOS.LaunchLayout.CodingKeys", "CodingKeys"))
+        );
+        // A context at the end of a private top-level type keeps the module.
+        assert_eq!(
+            metadata_accessor_display(&format!(
+                "type_metadata_accessor_for_LaunchOS_(LaunchLayout in {hash})"
+            )),
+            Some(meta("LaunchOS.LaunchLayout", "LaunchLayout"))
+        );
+        // Lower-case hex and a hash at the 16-digit bound are still hashes.
+        assert_eq!(
+            metadata_accessor_display(&format!(
+                "type_metadata_accessor_for_FixtureApp_Outer_Inner_in_{}",
+                "0123456789abcdef"
+            )),
+            Some(meta("FixtureApp.Outer.Inner", "Inner"))
+        );
+        // `_in__<32 hex>` private-context column: the type run parsed for a
+        // witness-table column (`..._for_type_<type>_and_conformance_...`)
+        // drops `in` and the hash at the end.
+        assert_eq!(
+            metadata_accessor_display(
+                "type_metadata_accessor_for_FixtureApp_Outer_Inner_in__0123456789ABCDEF0123456789ABCDEF"
+            ),
+            Some(meta("FixtureApp.Outer.Inner", "Inner"))
+        );
+        assert_eq!(
+            type_metadata_display(
+                "lazy_cache_variable_for_type_metadata_for_FixtureApp_Outer_Inner_in__0123456789ABCDEF0123456789ABCDEF"
+            )
+            .map(|parsed| parsed.metadata),
+            Some(meta("FixtureApp.Outer.Inner", "Inner"))
+        );
+        // A real component named `in` after a short hex-looking name is kept:
+        // the discriminator hash must have at least 16 hex digits.
+        assert_eq!(
+            metadata_accessor_display("type_metadata_accessor_for_FixtureApp_in_ABCDEF"),
+            Some(meta("FixtureApp.in.ABCDEF", "ABCDEF"))
+        );
+        // `in` followed by a non-hex name is a real component too.
+        assert_eq!(
+            metadata_accessor_display(&format!(
+                "type_metadata_accessor_for_FixtureApp_in_Other_{hash}"
+            )),
+            Some(meta(&format!("FixtureApp.in.Other.{hash}"), hash))
+        );
+        // Generic arguments in a demangled private context stay attached.
+        assert_eq!(
+            metadata_from_type_path(&format!("LaunchOS.LaunchLayout.(Box in {hash})<Swift.Int>")),
+            Some(meta(
+                "LaunchOS.LaunchLayout.Box<Swift.Int>",
+                "Box<Swift.Int>"
+            ))
+        );
+        // Non-private parentheses are kept as written.
+        assert_eq!(
+            metadata_from_type_path("FixtureApp.Holder<(Swift.Int) -> Swift.Int>"),
+            Some(meta(
+                "FixtureApp.Holder<(Swift.Int) -> Swift.Int>",
+                "Holder<(Swift.Int) -> Swift.Int>"
+            ))
+        );
+        // A private context without a name is malformed.
+        assert_eq!(
+            metadata_from_type_path(&format!("LaunchOS.( in {hash})")),
+            None
+        );
+        // An all-hash path is not a type.
+        assert!(
+            metadata_accessor_display(
+                "type_metadata_accessor_for__in__95627A31878B922D2620B3600AE7BB34"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn printed_merged_accessors_and_lazy_type_metadata_parse() {
+        let meta = |path: &str, short: &str| SwiftMetadata {
+            type_path: path.to_owned(),
+            short_name: short.to_owned(),
+        };
+        // Merged type metadata accessors (demangled `merged type metadata
+        // accessor for X`) parse as accessors in both printed and demangled
+        // form, including the Clang-imported `__C.` marker.
+        for display in [
+            "merged_type_metadata_accessor_for___C_NSView",
+            "merged_type_metadata_accessor_for_NSView",
+            "_merged_type_metadata_accessor_for_NSView",
+            "merged type metadata accessor for __C.NSView",
+            "merged type metadata accessor for NSView",
+        ] {
+            assert_eq!(
+                metadata_accessor_display(display),
+                Some(meta("NSView", "NSView")),
+                "{display}"
+            );
+            let parsed = type_metadata_display(display).expect(display);
+            assert_eq!(parsed.metadata.type_path, "NSView", "{display}");
+            assert!(parsed.accessor, "{display}");
+            assert_eq!(parsed.tag, "typeMetadata", "{display}");
+        }
+        assert_eq!(
+            metadata_accessor_display("merged_type_metadata_accessor_for_FixtureApp_SomeType"),
+            Some(meta("FixtureApp.SomeType", "SomeType"))
+        );
+        let merged = type_metadata_display("merged_type_metadata_accessor_for_FixtureApp_SomeType")
+            .expect("merged module type");
+        assert_eq!(merged.metadata, meta("FixtureApp.SomeType", "SomeType"));
+        assert!(merged.accessor);
+
+        // A lazy cache variable is type metadata, not an accessor: the
+        // accessor-only parsers reject it, the metadata display parser reads it.
+        for display in [
+            "lazy_cache_variable_for_type_metadata_for___C_NSView",
+            "lazy_cache_variable_for_type_metadata_for_FixtureApp_SomeType",
+            "lazy_cache_variable_for_type_metadata_accessor_for_FixtureApp_SomeType",
+            "merged_lazy_cache_variable_for_type_metadata_for_FixtureApp_SomeType",
+            "lazy cache variable for type metadata for __C.NSView",
+            "lazy cache variable for type metadata for FixtureApp.SomeType",
+        ] {
+            assert!(metadata_accessor_display(display).is_none(), "{display}");
+            let parsed = type_metadata_display(display).expect(display);
+            let expected = if display.contains("NSView") {
+                meta("NSView", "NSView")
+            } else {
+                meta("FixtureApp.SomeType", "SomeType")
+            };
+            assert_eq!(parsed.metadata, expected, "{display}");
+            assert!(!parsed.accessor, "{display}");
+            assert_eq!(parsed.tag, "lazyTypeMetadata", "{display}");
+        }
+
+        // The plain accessor keeps its kind through the new helper too.
+        let plain = type_metadata_display("type_metadata_accessor_for_FixtureApp_SomeType")
+            .expect("plain accessor");
+        assert!(plain.accessor);
+        assert_eq!(plain.tag, "typeMetadata");
+        assert_eq!(plain.metadata, meta("FixtureApp.SomeType", "SomeType"));
+
+        // The demangled texts the decompiler prints for these records are
+        // metadata symbols, not callables, with their own recorded tags.
+        for (text, tag, display) in [
+            (
+                "merged type metadata accessor for FixtureApp.SomeType",
+                "SomeType.typeMetadata",
+                "FixtureApp.SomeType.typeMetadata",
+            ),
+            (
+                "merged type metadata accessor for __C.NSView",
+                "NSView.typeMetadata",
+                "NSView.typeMetadata",
+            ),
+            (
+                "lazy cache variable for type metadata for FixtureApp.SomeType",
+                "SomeType.lazyTypeMetadata",
+                "FixtureApp.SomeType.lazyTypeMetadata",
+            ),
+        ] {
+            let parsed = parse_symbol_text(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(parsed.path, tag, "{text}");
+            assert_eq!(parsed.display, display, "{text}");
+            assert!(function_display_name(text).is_none(), "{text}");
+        }
+
+        // Negative and malformed inputs stay rejected.
+        for bad in [
+            "",
+            "FixtureApp.SomeType",
+            "_objc_msgSend",
+            "-[NSView drawRect:]",
+            "merged_type_metadata_accessor_for_",
+            "merged_type_metadata_accessor_for_NSView Extra",
+            "merged_type_metadata_accessor_for_FixtureApp_SomeType<",
+            "merged_type_metadata_accessor_for_FixtureApp_SomeType>",
+            "lazy_cache_variable_for_type_metadata_for_",
+            "lazy_cache_variable_for_type_metadata_for_   ",
+            "lazy cache variable for type metadata for ",
+            "merged type metadata accessor for ",
+            "merged_type_metadata_accessor_for_unterminated\u{7}",
+        ] {
+            assert!(type_metadata_display(bad).is_none(), "{bad:?}");
+            assert!(metadata_accessor_display(bad).is_none(), "{bad:?}");
+            assert!(
+                parse_symbol_text(bad)
+                    .is_none_or(|symbol| symbol.kind != SwiftNameKind::TypeDescriptor),
+                "{bad:?}"
+            );
+        }
+        // Trailing whitespace of a printed column is trimmed before parsing;
+        // an embedded control byte is rejected.
+        assert_eq!(
+            type_metadata_display("merged_lazy_cache_variable_for_type_metadata_for_NSView\n")
+                .map(|parsed| parsed.metadata.type_path),
+            Some("NSView".to_owned())
+        );
+        for trimmed_only in [
+            "merged_type_metadata_accessor_for_   ",
+            "lazy_cache_variable_for_type_metadata_for_",
+            "merged type metadata accessor for ",
+            "merged_lazy_cache_variable_for_type_metadata_for_   ",
+        ] {
+            assert!(
+                type_metadata_display(trimmed_only).is_none(),
+                "{trimmed_only:?}"
+            );
+        }
+        let overlong = format!(
+            "merged_type_metadata_accessor_for_FixtureApp_{}",
+            "A".repeat(MAX_DISPLAY_BYTES)
+        );
+        assert!(type_metadata_display(&overlong).is_none());
+        assert!(metadata_accessor_display(&overlong).is_none());
+        for bad_kind in [
+            "nominal_type_descriptor_for_FixtureApp_SomeType",
+            "protocol_descriptor_for_FixtureApp",
+        ] {
+            assert!(type_metadata_display(bad_kind).is_none(), "{bad_kind}");
+        }
+        // A plain accessor still rejects malformed suffixes.
+        assert!(metadata_accessor_display("type_metadata_accessor_for_").is_none());
+        assert!(
+            metadata_accessor_display("type_metadata_accessor_for_FixtureApp_SomeType>").is_none()
+        );
+        // A `lazy cache variable for type metadata for X` text is not an accessor.
+        assert!(
+            metadata_accessor("lazy cache variable for type metadata for FixtureApp.SomeType")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn arbitrary_and_truncated_inputs_never_panic() {
         let alphabet: Vec<char> = "abcXYZ0123_.<>(),:;[]{} \t\n\0/$sS+-~'\"\\\u{e9}\u{1f389}"
             .chars()
@@ -3648,10 +4173,19 @@ mod tests {
             let _ = global(&input);
             let _ = metadata_accessor(&input);
             let _ = metadata_accessor_display(&input);
+            let _ = type_metadata_display(&input);
             if round % 3 == 0 {
                 let _ = global(&format!("_$s{input}"));
                 let _ = metadata_accessor(&format!("_$s{input}"));
                 let _ = metadata_accessor_display(&format!("type_metadata_accessor_for_{input}"));
+                for prefix in [
+                    "merged_type_metadata_accessor_for_",
+                    "lazy_cache_variable_for_type_metadata_for_",
+                    "merged_lazy_cache_variable_for_type_metadata_for_",
+                ] {
+                    let _ = type_metadata_display(&format!("{prefix}{input}"));
+                    let _ = metadata_accessor_display(&format!("{prefix}{input}"));
+                }
             }
         }
     }

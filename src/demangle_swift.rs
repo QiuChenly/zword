@@ -1816,11 +1816,27 @@ impl<'a> Machine<'a> {
         self.node(kind, None, children)
     }
 
+    /// A conformance, optionally generic. A generic conformance is built as
+    /// `type protocol <signature> module` (e.g. `SayxGSesSeRzl`), so a
+    /// generic signature sits between the module and the protocol. A
+    /// signature under requirements is pushed before the protocol, so the
+    /// signature can also sit right under the module. At most one of the two
+    /// is taken; the signature is printed before the type, as the reference
+    /// demangler does (`<A where A: Swift.Decodable> [A] : Swift.Decodable in
+    /// Swift`).
     fn pop_conformance(&mut self) -> R<N> {
+        let mut signature = self.pop_kind(K::GenericSignature);
         let module = self.pop_module().ok_or("conformance without module")?;
         let protocol = self.pop_protocol()?;
+        if signature.is_none() {
+            signature = self.pop_kind(K::GenericSignature);
+        }
         let ty = self.pop_kind(K::Type).ok_or("conformance without type")?;
-        self.node(K::Conformance, None, vec![ty, protocol, module])
+        let children = match signature {
+            Some(signature) => vec![signature, ty, protocol, module],
+            None => vec![ty, protocol, module],
+        };
+        self.node(K::Conformance, None, children)
     }
 
     fn wrapper(&mut self, text: &str, child: N) -> R<N> {
@@ -2247,11 +2263,21 @@ impl Printer {
                 self.node(&node.children[0], d)?;
             }
             K::Conformance => {
-                self.node(&node.children[0], d)?;
+                // Four children: generic signature, type, protocol, module.
+                let (signature, rest) = if node.children.len() == 4 {
+                    (Some(&node.children[0]), &node.children[1..])
+                } else {
+                    (None, &node.children[..])
+                };
+                if let Some(signature) = signature {
+                    self.generic_signature(signature, d)?;
+                    self.text(" ");
+                }
+                self.node(&rest[0], d)?;
                 self.text(" : ");
-                self.node(&node.children[1], d)?;
+                self.node(&rest[1], d)?;
                 self.text(" in ");
-                self.node(&node.children[2], d)?;
+                self.node(&rest[2], d)?;
             }
             K::Wrapper => {
                 if node.text.as_deref() == Some("\u{0}pair") {
@@ -2468,5 +2494,116 @@ mod bound_tests {
             outcome.0
         );
         assert!(matches!(outcome.1, Demangled::Full(_)), "{:?}", outcome.1);
+    }
+
+    /// Two independent samples, `$sShyxGSesSeRzrlWl` and
+    /// `$sS2hyxGSesSeRzrlWlTm` should print the same form.
+    #[test]
+    fn generic_conformance_lazy_witness_accessors_print_their_signature() {
+        assert_eq!(
+            demangle("$sS2hyxGSesSeRzrlWlTm").text(),
+            Some(
+                "merged lazy protocol witness table accessor for type Swift.Set and conformance \
+                 < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sShyxGSesSeRzrlWaTm").text(),
+            Some(
+                "merged protocol witness table accessor for \
+                 < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+    }
+
+    /// A bound-generic conformed type (`ShySSG` = `Swift.Set<Swift.String>`)
+    /// stands below the generic conformance type (`ShyxG` = `Swift.Set<A>`).
+    /// The reference demangler requires that first type for lazy accessors,
+    /// so the bare `ShyxGSesSeRzrlWlTm` stays partial here too.
+    #[test]
+    fn generic_conformance_lazy_accessor_with_bound_generic_type() {
+        let by_handle = "lazy protocol witness table accessor for type Swift.Set<Swift.String> and conformance < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift";
+        assert_eq!(demangle("$sShySSGShyxGSesSeRzrlWl").text(), Some(by_handle));
+        assert_eq!(
+            demangle("_$sShySSGShyxGSesSeRzrlWlTm").text(),
+            Some(
+                "merged lazy protocol witness table accessor for type Swift.Set<Swift.String> and conformance < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sShySSGShyxGSesSeRzrlWL").text(),
+            Some(
+                "lazy protocol witness table cache variable for type Swift.Set<Swift.String> and conformance < where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert_eq!(
+            demangle("$sShySSGShyxGSesSeRzlWlTm").text(),
+            Some(
+                "merged lazy protocol witness table accessor for type Swift.Set<Swift.String> and conformance <A where A: Swift.Decodable> Swift.Set<A> : Swift.Decodable in Swift"
+            )
+        );
+        assert!(
+            matches!(
+                &demangle("$sShyxGSesSeRzrlWlTm"),
+                Demangled::Partial { reason, .. } if reason.contains("lazy witness table without type")
+            ),
+            "a lazy accessor without the conformed type must stay partial"
+        );
+    }
+
+    #[test]
+    fn generic_conformance_witness_symbols_print_their_signature() {
+        let expected = "<A where A: Swift.Decodable> Swift.Array<A> : Swift.Decodable in Swift";
+        for (mangled, prefix) in [
+            ("$sSayxGSesSeRzlWP", "protocol witness table for "),
+            ("$sSayxGSesSeRzlWa", "protocol witness table accessor for "),
+            ("$sSayxGSesSeRzlWG", "generic protocol witness table for "),
+            (
+                "$sSayxGSesSeRzlWI",
+                "instantiation function for generic protocol witness table for ",
+            ),
+        ] {
+            assert_eq!(
+                demangle(mangled).text(),
+                Some(&format!("{prefix}{expected}")[..]),
+                "{mangled}"
+            );
+        }
+        assert_eq!(
+            demangle("$sSayxGSes-SeRzlWP").text(),
+            None,
+            "conformance without module must stay partial"
+        );
+    }
+
+    /// Two signatures (one above the protocol, one below the module) leave a
+    /// signature on the stack, so the name does not decode.
+    #[test]
+    fn generic_conformance_takes_one_signature() {
+        for bad in ["$sSayxGSesSeRzlGSeSrzlWP", "$sSayxGSesSeRzlGSeSrzlWl"] {
+            assert!(
+                matches!(&demangle(bad), Demangled::Partial { .. }) && demangle(bad).text().is_none(),
+                "{bad}: {:?}",
+                demangle(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_generic_conformance_does_not_decode() {
+        for bad in [
+            "$sSayxGSesSeRzlWPWl",
+            "$sSayxGSesSeRzl",
+            "$sSayxGSesSe",
+            "$sSayxGSesSeRzlWaZZZ",
+            "$sSayxGSesSeRzWl",
+        ] {
+            assert!(
+                !matches!(demangle(bad), Demangled::Full(_)),
+                "{bad} decoded unexpectedly: {:?}",
+                demangle(bad)
+            );
+        }
+        assert_eq!(demangle("$sSayxGSesSeRz").state(), "swift_partial");
     }
 }
