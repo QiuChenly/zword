@@ -1063,3 +1063,148 @@ fn malformed_closure_metadata_types_are_none() {
     );
     assert_eq!(swift_type_from_metadata("?"), None);
 }
+
+#[test]
+fn float_bit_pattern_constructors_become_decimal_literals() {
+    // Double takes a bare literal (Swift's default floating type).
+    assert_eq!(
+        swift_expr("Double(bitPattern: 0x3fd5555555555555)"),
+        "0.3333333333333333"
+    );
+    assert_eq!(swift_expr("Double(bitPattern: 0x3ff0000000000000)"), "1.0");
+    assert_eq!(swift_expr("Double(bitPattern: 0xbfe0000000000000)"), "-0.5");
+    assert_eq!(swift_expr("Double(bitPattern: 0x3fc1eb851eb851ec)"), "0.14");
+    assert_eq!(
+        swift_expr("Double(bitPattern: 0x3fc0000000000000)"),
+        "0.125"
+    );
+    assert_eq!(
+        swift_expr("Double(bitPattern: UInt64(0x3ff0000000000000))"),
+        "1.0"
+    );
+    assert_eq!(
+        swift_expr("Double(bitPattern: (uint64_t)0x3ff0000000000000)"),
+        "1.0"
+    );
+    assert_eq!(
+        swift_expr("Double(bitPattern: 0x3ff0000000000000ULL)"),
+        "1.0"
+    );
+    assert_eq!(
+        swift_expr("Swift.Double(bitPattern: 0x3ff0000000000000)"),
+        "1.0"
+    );
+    // Float and CGFloat keep their constructor so the type is unchanged.
+    assert_eq!(swift_expr("Float(bitPattern: 0x3f000000)"), "Float(0.5)");
+    assert_eq!(
+        swift_expr("Float(bitPattern: UInt32(0x3fc00000))"),
+        "Float(1.5)"
+    );
+    assert_eq!(
+        swift_expr("CGFloat(bitPattern: 0x3ff0000000000000)"),
+        "CGFloat(1.0)"
+    );
+    // They rewrite inside larger expressions with the original spacing.
+    assert_eq!(
+        swift_expr("let v1 = Double(bitPattern: 0x3fd5555555555555)"),
+        "let v1 = 0.3333333333333333"
+    );
+    assert_eq!(
+        swift_expr("foo(Double(bitPattern: UInt64(0x3ff0000000000000)), 1)"),
+        "foo(1.0, 1)"
+    );
+    assert_eq!(
+        swift_expr("return Double(bitPattern: 0xbfe0000000000000)"),
+        "return -0.5"
+    );
+    assert_eq!(
+        swift_expr(
+            "Double(bitPattern: 0x3ff0000000000000) + Double(bitPattern: 0x3fc0000000000000)"
+        ),
+        "1.0 + 0.125"
+    );
+    assert_eq!(
+        swift_decl("double v1 = Double(bitPattern: 0x3fd5555555555555);"),
+        "let v1: Double = 0.3333333333333333"
+    );
+    assert_eq!(
+        swift_decl("float v1 = Float(bitPattern: 0x3f000000);"),
+        "let v1: Float = Float(0.5)"
+    );
+}
+
+#[test]
+fn non_finite_and_unknown_bit_patterns_stay_visible() {
+    for text in [
+        // Infinite and NaN bit patterns are not decimal literals.
+        "Double(bitPattern: 0x7ff0000000000000)",
+        "Double(bitPattern: 0xfff0000000000000)",
+        "Double(bitPattern: 0x7ff8000000000000)",
+        "Float(bitPattern: 0x7f800000)",
+        "Float(bitPattern: 0x7fc00000)",
+        // Too wide for Float, or for UInt64.
+        "Float(bitPattern: 0x1ff000000)",
+        "Double(bitPattern: 0x10000000000000000)",
+        // Not a literal, or not a bitPattern constructor, or Float80.
+        "Double(bitPattern: mask)",
+        "Double(bitPattern: UInt64(x))",
+        "Double(0x3ff0000000000000)",
+        "UInt64(0x3ff0000000000000)",
+        "Float80(bitPattern: 0x3fff8000000000000000)",
+        "Double(bitPattern: 0x3ff0000000000000, 1)",
+    ] {
+        assert_eq!(swift_expr(text), text, "input {text}");
+    }
+}
+
+#[test]
+fn zero_offsets_on_simple_chains_collapse() {
+    assert_eq!(swift_expr("(self + 0)"), "self");
+    assert_eq!(swift_expr("(self - 0)"), "self");
+    assert_eq!(swift_expr("(self + 0x0)"), "self");
+    assert_eq!(swift_expr("(self + 0UL)"), "self");
+    assert_eq!(swift_expr("(self.field + 0)"), "self.field");
+    assert_eq!(swift_expr("(v1->field - 0)"), "v1->field");
+    assert_eq!(swift_expr("(self + 0).field"), "self.field");
+    assert_eq!(swift_expr("1 + (self + 0)"), "1 + self");
+    assert_eq!(swift_expr("*(uint64_t*)(self + 0)"), "self.pointee");
+    assert_eq!(swift_expr("(int64_t)(self + 0)"), "Int64(self)");
+    assert_eq!(swift_expr("(int64_t)(self + 0).field"), "Int64(self.field)");
+    assert_eq!(
+        swift_expr("(int64_t)(self.field - 0x0)"),
+        "Int64(self.field)"
+    );
+    // Non-zero offsets, float zero and compound bases stay as written.
+    assert_eq!(swift_expr("(self + 0x8)"), "(self + 0x8)");
+    assert_eq!(swift_expr("(self + 0.0)"), "(self + 0.0)");
+    assert_eq!(swift_expr("(self + 1)"), "(self + 1)");
+    assert_eq!(swift_expr("(self + 0 + 1)"), "(self + 0 + 1)");
+    assert_eq!(swift_expr("(foo() + 0)"), "(foo() + 0)");
+    assert_eq!(swift_expr("(self[0] + 0)"), "(self[0] + 0)");
+    assert_eq!(swift_expr("(0 + self)"), "(0 + self)");
+    assert_eq!(
+        swift_expr("*(uint64_t*)(self + 0x8)"),
+        "(self + 0x8).pointee"
+    );
+}
+
+#[test]
+fn dereference_of_address_cancels() {
+    assert_eq!(swift_expr("*&v1"), "v1");
+    assert_eq!(swift_expr("return *&v1"), "return v1");
+    assert_eq!(swift_expr("*&self.field"), "self.field");
+    assert_eq!(swift_expr("*&v1->field"), "v1->field");
+    assert_eq!(swift_expr("*&arr[i]"), "arr[i]");
+    assert_eq!(swift_expr("foo(*&arr[i], 1)"), "foo(arr[i], 1)");
+    assert_eq!(swift_expr("x * *&y"), "x * y");
+    assert_eq!(swift_expr("*&v1 + 4"), "v1 + 4");
+    // Multiplication by an address and bare address-of stay.
+    assert_eq!(swift_expr("a * &b"), "a * &b");
+    assert_eq!(swift_expr("&v1"), "&v1");
+    assert_eq!(swift_expr("*&(v1)"), "*&(v1)");
+    // The typed pointer dereference keeps the address form.
+    assert_eq!(
+        swift_expr("*(uint64_t*)&someSymbol"),
+        "(&someSymbol).pointee"
+    );
+}

@@ -1464,6 +1464,14 @@ fn rewrite_tokens(tokens: &[Token]) -> Vec<Token> {
             index += consumed;
             continue;
         }
+        if token.kind == TokenKind::Punct
+            && token.text == "*"
+            && let Some((consumed, rewritten)) = rewrite_deref_address(tokens, index)
+        {
+            out.extend(rewritten);
+            index += consumed;
+            continue;
+        }
         if token.kind == TokenKind::Punct && token.text == "(" {
             if let Some((consumed, rewritten)) = rewrite_cast(tokens, index) {
                 out.extend(rewritten);
@@ -1634,7 +1642,12 @@ fn rewrite_cast_at(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)>
                     }
                     extend_inner(&mut out, rewrite_tokens(&tokens[close..end]));
                 } else {
-                    extend_inner(&mut out, rewrite_tokens(inner_tokens));
+                    let inner = rewrite_tokens(inner_tokens);
+                    if let Some(chain) = strip_zero_offset(&inner) {
+                        extend_inner(&mut out, chain);
+                    } else {
+                        extend_inner(&mut out, inner);
+                    }
                 }
                 end
             }
@@ -1881,6 +1894,35 @@ fn rewrite_deref_cast_after(
     Some((next_index - star, out))
 }
 
+/// Rewrite `*&X` → `X` for a simple lvalue chain `X` (`v1`,
+/// `self.field`, `arr[i]`): the address-of and dereference cancel. A `*`
+/// after an operand is multiplication and stays.
+fn rewrite_deref_address(tokens: &[Token], star: usize) -> Option<(usize, Vec<Token>)> {
+    if tokens.get(star)?.text != "*" {
+        return None;
+    }
+    if let Some(previous) = star.checked_sub(1).and_then(|i| tokens.get(i))
+        && ends_operand(previous)
+    {
+        return None;
+    }
+    let amp = star + 1;
+    if tokens.get(amp)?.kind != TokenKind::Punct || tokens.get(amp)?.text != "&" {
+        return None;
+    }
+    let operand = tokens.get(amp + 1)?;
+    if operand.kind != TokenKind::Ident {
+        return None;
+    }
+    let end = postfix_end(tokens, amp + 1);
+    let space_before = tokens[star].space_before;
+    let mut chain = rewrite_tokens(&tokens[amp + 1..end]);
+    if let Some(first) = chain.first_mut() {
+        first.space_before = space_before;
+    }
+    Some((end - star, chain))
+}
+
 /// Rewrite the C-specific forms of an emitted expression into Swift
 /// spelling. The pass is token-level and conservative:
 ///
@@ -1899,6 +1941,13 @@ fn rewrite_deref_cast_after(
 /// parentheses, brackets and braces are unbalanced (a truncated or already
 /// damaged line), is returned unchanged: a rewrite that drops the closing
 /// parenthesis of a leading cast must never add to an imbalance.
+///
+/// Two expression-level normalizations run on the rewritten tokens: a
+/// `Double(bitPattern: 0x...)` / `Float(bitPattern: 0x...)` /
+/// `CGFloat(bitPattern: 0x...)` constructor with a finite hex bit pattern
+/// (optionally wrapped in `UInt64(...)` / `UInt32(...)`) becomes a decimal
+/// literal, and `*&chain` / `(chain + 0)` / `(chain - 0)` collapse to the
+/// bare chain.
 pub fn swift_expr(text: &str) -> String {
     if text.len() > MAX_TEXT {
         return text.to_owned();
@@ -1909,7 +1958,7 @@ pub fn swift_expr(text: &str) -> String {
     if !groups_balanced(&tokens) {
         return text.to_owned();
     }
-    join_tokens(&rewrite_tokens(&tokens))
+    join_tokens(&normalize_tokens(&rewrite_tokens(&tokens)))
 }
 
 /// Whether every `(`/`[`/`{` in `tokens` has its matching closer, in order.
@@ -2007,6 +2056,300 @@ pub fn swift_decl_local(line: &str, assigned_later: bool) -> String {
         format!("{indent}{keyword} {name} = {value}")
     } else {
         format!("{indent}{keyword} {name}: {ty} = {value}")
+    }
+}
+
+/// Token-level normalizations applied after the cast and dereference
+/// rewrite:
+///
+/// * `Double(bitPattern: 0x...)`, `Float(bitPattern: 0x...)` and
+///   `CGFloat(bitPattern: 0x...)` (a hex literal, or one wrapped in
+///   `UInt64(...)` / `UInt32(...)` / ...) become decimal floating
+///   literals when the bits are a finite value: `Double` as a bare literal
+///   (Swift's default floating type), `Float`/`CGFloat` keeping their
+///   constructor (`Float(0.5)`) so the type is preserved. Infinite, NaN
+///   and out-of-width bit patterns are left as written;
+/// * `(chain + 0)` / `(chain - 0)` → `chain` for a bare identifier or
+///   member chain (`(self + 0)` → `self`).
+fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if let Some((consumed, replacement)) = bit_pattern_call(tokens, index) {
+            out.extend(replacement);
+            index += consumed;
+            continue;
+        }
+        if tokens[index].kind == TokenKind::Punct
+            && tokens[index].text == "("
+            && let Some((end, chain_end)) = zero_offset_group(tokens, index)
+        {
+            let mut chain = tokens[index + 1..chain_end].to_vec();
+            if let Some(first) = chain.first_mut() {
+                first.space_before = tokens[index].space_before;
+            }
+            out.extend(chain);
+            index = end;
+            continue;
+        }
+        out.push(tokens[index].clone());
+        index += 1;
+    }
+    out
+}
+
+/// Match `Double(bitPattern: value)`, `Float(bitPattern: value)` or
+/// `CGFloat(bitPattern: value)` (with an optional `Swift.` prefix) at
+/// `start`. Returns the tokens consumed and the decimal-literal
+/// replacement. `None` keeps the original tokens for non-finite values,
+/// values wider than the type and any other spelling (`Float80`).
+fn bit_pattern_call(tokens: &[Token], start: usize) -> Option<(usize, Vec<Token>)> {
+    let mut name_index = start;
+    if tokens
+        .get(start)
+        .is_some_and(|token| token.kind == TokenKind::Ident && token.text == "Swift")
+        && tokens
+            .get(start + 1)
+            .is_some_and(|token| token.kind == TokenKind::Punct && token.text == ".")
+    {
+        name_index = start + 2;
+    }
+    let name = tokens.get(name_index)?;
+    if name.kind != TokenKind::Ident {
+        return None;
+    }
+    let kind = match name.text.as_str() {
+        "Double" | "Float" | "CGFloat" => name.text.as_str(),
+        _ => return None,
+    };
+    let open = name_index + 1;
+    if tokens.get(open)?.kind != TokenKind::Punct || tokens[open].text != "(" {
+        return None;
+    }
+    if tokens.get(open + 1)?.kind != TokenKind::Ident || tokens[open + 1].text != "bitPattern" {
+        return None;
+    }
+    if tokens.get(open + 2)?.kind != TokenKind::Punct || tokens[open + 2].text != ":" {
+        return None;
+    }
+    let value_start = open + 3;
+    let (value_consumed, bits) = bit_pattern_value(tokens, value_start)?;
+    let close = value_start + value_consumed;
+    if tokens.get(close)?.kind != TokenKind::Punct || tokens[close].text != ")" {
+        return None;
+    }
+    let space_before = tokens[start].space_before;
+    let replacement = match kind {
+        "Double" => {
+            let value = f64::from_bits(bits);
+            if !value.is_finite() {
+                return None;
+            }
+            vec![Token {
+                kind: TokenKind::Number,
+                text: format!("{value:?}"),
+                space_before,
+            }]
+        }
+        "Float" => {
+            if bits > u64::from(u32::MAX) {
+                return None;
+            }
+            let value = f32::from_bits(bits as u32);
+            if !value.is_finite() {
+                return None;
+            }
+            typed_literal("Float", format!("{value:?}"), space_before)
+        }
+        "CGFloat" => {
+            let value = f64::from_bits(bits);
+            if !value.is_finite() {
+                return None;
+            }
+            typed_literal("CGFloat", format!("{value:?}"), space_before)
+        }
+        _ => return None,
+    };
+    Some((close + 1 - start, replacement))
+}
+
+/// The value inside `T(bitPattern: value)`: a hex literal, or one wrapped
+/// in an integer constructor (`UInt64(0x...)`, `UInt32(0x...)`, ...).
+/// Returns the tokens consumed and the bits.
+fn bit_pattern_value(tokens: &[Token], start: usize) -> Option<(usize, u64)> {
+    let token = tokens.get(start)?;
+    if let Some(bits) = hex_literal(token) {
+        return Some((1, bits));
+    }
+    if token.kind == TokenKind::Ident
+        && matches!(
+            token.text.as_str(),
+            "UInt64" | "UInt" | "Int64" | "Int" | "UInt32" | "Int32"
+        )
+        && tokens.get(start + 1)?.kind == TokenKind::Punct
+        && tokens[start + 1].text == "("
+        && tokens.get(start + 3)?.kind == TokenKind::Punct
+        && tokens[start + 3].text == ")"
+        && let Some(bits) = hex_literal(tokens.get(start + 2)?)
+    {
+        return Some((4, bits));
+    }
+    None
+}
+
+/// Parse a hexadecimal integer literal token (`0x3ff0000000000000`; an
+/// optional C integer suffix and `_` separators are allowed).
+fn hex_literal(token: &Token) -> Option<u64> {
+    if token.kind != TokenKind::Number {
+        return None;
+    }
+    let mut text = token.text.as_str();
+    while let Some(last) = text.chars().last() {
+        if matches!(last, 'u' | 'U' | 'l' | 'L') {
+            text = &text[..text.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_') {
+        return None;
+    }
+    let clean: String = digits.chars().filter(|ch| *ch != '_').collect();
+    u64::from_str_radix(&clean, 16).ok()
+}
+
+/// `Name(literal)` tokens keeping the value's type (`Float(0.5)`).
+fn typed_literal(name: &str, literal: String, space_before: bool) -> Vec<Token> {
+    vec![
+        Token {
+            kind: TokenKind::Ident,
+            text: name.to_owned(),
+            space_before,
+        },
+        Token {
+            kind: TokenKind::Punct,
+            text: "(".to_owned(),
+            space_before: false,
+        },
+        Token {
+            kind: TokenKind::Number,
+            text: literal,
+            space_before: false,
+        },
+        Token {
+            kind: TokenKind::Punct,
+            text: ")".to_owned(),
+            space_before: false,
+        },
+    ]
+}
+
+/// Match `(chain + 0)` or `(chain - 0)` starting at `open`: returns the
+/// index past `)` and the end of the chain tokens inside.
+fn zero_offset_group(tokens: &[Token], open: usize) -> Option<(usize, usize)> {
+    if tokens.get(open)?.kind != TokenKind::Punct || tokens[open].text != "(" {
+        return None;
+    }
+    let mut index = open + 1;
+    let first = tokens.get(index)?;
+    if first.kind != TokenKind::Ident || EXPRESSION_KEYWORDS.contains(&first.text.as_str()) {
+        return None;
+    }
+    index += 1;
+    loop {
+        match tokens
+            .get(index)
+            .map(|token| (token.kind, token.text.as_str()))
+        {
+            Some((TokenKind::Punct, "." | "->")) => {
+                if tokens.get(index + 1)?.kind != TokenKind::Ident {
+                    return None;
+                }
+                index += 2;
+            }
+            _ => break,
+        }
+    }
+    let chain_end = index;
+    let op = tokens.get(index)?;
+    if op.kind != TokenKind::Punct || !matches!(op.text.as_str(), "+" | "-") {
+        return None;
+    }
+    if !tokens.get(index + 1).is_some_and(zero_literal) {
+        return None;
+    }
+    let close = tokens.get(index + 2)?;
+    if close.kind != TokenKind::Punct || close.text != ")" {
+        return None;
+    }
+    Some((index + 3, chain_end))
+}
+
+/// If `tokens` is a simple identifier chain followed by `+ 0` or `- 0`,
+/// return the chain (`self + 0` → `self`, `a.b - 0x0` → `a.b`). A call,
+/// subscript or compound base is not touched.
+fn strip_zero_offset(tokens: &[Token]) -> Option<Vec<Token>> {
+    let len = tokens.len();
+    if len < 3 || !zero_literal(&tokens[len - 1]) {
+        return None;
+    }
+    let op = &tokens[len - 2];
+    if op.kind != TokenKind::Punct || !matches!(op.text.as_str(), "+" | "-") {
+        return None;
+    }
+    let chain = &tokens[..len - 2];
+    if !is_simple_chain(chain) {
+        return None;
+    }
+    Some(chain.to_vec())
+}
+
+/// Whether `tokens` is an identifier chain (`name`, `a.b`, `a->b`, ...);
+/// the head is not an expression keyword.
+fn is_simple_chain(tokens: &[Token]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if first.kind != TokenKind::Ident
+        || EXPRESSION_KEYWORDS.contains(&first.text.as_str())
+        || tokens.len() % 2 == 0
+    {
+        return false;
+    }
+    let mut index = 1;
+    while index < tokens.len() {
+        let member = &tokens[index];
+        if member.kind != TokenKind::Punct || !matches!(member.text.as_str(), "." | "->") {
+            return false;
+        }
+        if tokens[index + 1].kind != TokenKind::Ident {
+            return false;
+        }
+        index += 2;
+    }
+    true
+}
+
+/// Whether a number token is an integer zero literal (`0`, `0x0`, `0UL`).
+fn zero_literal(token: &Token) -> bool {
+    if token.kind != TokenKind::Number {
+        return false;
+    }
+    let mut text = token.text.as_str();
+    while let Some(last) = text.chars().last() {
+        if matches!(last, 'u' | 'U' | 'l' | 'L') {
+            text = &text[..text.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b == b'0' || b == b'_')
+    } else {
+        !text.is_empty() && text.bytes().all(|b| b == b'0' || b == b'_')
     }
 }
 
