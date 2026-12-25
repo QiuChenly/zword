@@ -387,7 +387,7 @@ fn an_aarch64_selector_stub_lists_and_prints_a_written_float_argument() {
     // Simplification folds the 128-bit zero extension of the 64-bit double
     // into a 128-bit constant, whose scalar lane is no longer recorded.
     assert_eq!(float.float, Some(calls::FloatLane::Register));
-    assert!(call.hide_arguments && call.show_objc_receiver);
+    assert!(!call.hide_arguments && call.show_objc_receiver);
     assert!(
         function
             .issues
@@ -399,7 +399,7 @@ fn an_aarch64_selector_stub_lists_and_prints_a_written_float_argument() {
     let printed = output.decompilation.text();
     let line = stub_line(&printed);
     assert!(
-        line.contains("(x20 /* inferred receiver */, x21, /*v0*/ 0x402c000000000000"),
+        line.contains("(x20, x21, /*v0*/ 0x402c000000000000"),
         "{printed}"
     );
 }

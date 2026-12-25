@@ -3749,6 +3749,7 @@ fn selector_stub_arguments(
     site: &CallSite,
     convention: CallConvention,
     calls_at: &BTreeSet<InsnIx>,
+    source_layer: bool,
 ) -> Option<Vec<RecoveredArg>> {
     if !matches!(
         convention,
@@ -3792,7 +3793,11 @@ fn selector_stub_arguments(
         }
         args.push(recovered(var, arg));
     }
-    args.extend(float_bank_arguments(function, site, convention, calls_at));
+    if source_layer && convention == CallConvention::Aapcs64 {
+        args.extend(arm64_source_float_bank(function, site, calls_at));
+    } else {
+        args.extend(float_bank_arguments(function, site, convention, calls_at));
+    }
     Some(args)
 }
 
@@ -5600,7 +5605,8 @@ fn describe(
     // caller signature. On AAPCS64 the selector stub's list hides the
     // method's argument count (its receiver, x0, stays observed); System V
     // AMD64 prints the list recovered here.
-    let hide_arguments = selector_stub && site.convention == Some(CallConvention::Aapcs64);
+    let hide_arguments =
+        selector_stub && site.convention == Some(CallConvention::Aapcs64) && !source_layer;
     if hide_arguments {
         arity = Source::Heuristic;
         for argument in &mut args {
@@ -5614,7 +5620,8 @@ fn describe(
     // skipping the selector slot.
     if selector_stub
         && let Some(convention) = site.convention
-        && let Some(mut recovered) = selector_stub_arguments(function, site, convention, calls_at)
+        && let Some(mut recovered) =
+            selector_stub_arguments(function, site, convention, calls_at, source_layer)
     {
         // Stack arguments the generic scan placed past the registers follow
         // the rebuilt register list.
@@ -6431,7 +6438,7 @@ pub(crate) fn recover_call_for_test(
         true,
         true,
         false,
-        true,
+        false,
     ))
 }
 
