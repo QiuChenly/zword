@@ -3175,7 +3175,14 @@ fn is_implicit_statement(core: &str) -> bool {
     // and the rest of the compiler-inserted calls Swift source does not
     // spell. Two legacy lowering names the table leaves to callers stay
     // omitted as before.
+    // Swift's frozen stdlib precondition helpers report a trap and do not
+    // return; the following `fatalError()` is the trap itself, so the
+    // helper call is not a statement Swift source spells. These names are
+    // exact stdlib identifiers (the dictionary key hashable precondition).
+    const STDLIB_PRECONDITION_TRAPS: [&str; 1] =
+        ["KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS"];
     super::swift_runtime::is_implicit_swift_runtime(name)
+        || STDLIB_PRECONDITION_TRAPS.contains(&name)
         || matches!(name, "swift_destroy" | "swift_initStrongPointer")
         || name.starts_with("lazy_protocol_witness_table_accessor_for_")
         || name.starts_with("protocol_witness_table_accessor_for_")

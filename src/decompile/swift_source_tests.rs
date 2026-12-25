@@ -617,6 +617,16 @@ fn declarations_and_control_lines() {
     assert_eq!(rewrite("uint64_t v6 = __result_rdx();"), "let v6 = result_rdx");
     assert_eq!(rewrite("swift_bridgeObjectRetain(v2) /* arguments inferred */;"), "<dropped>");
     assert_eq!(rewrite("swift_beginAccess(v7, rsp - 0x170, 1, 0);"), "<dropped>");
+    // Swift's dictionary key hashable precondition helper reports and
+    // traps; the following `fatalError()` is the trap itself.
+    assert_eq!(
+        rewrite("KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS(String.self);"),
+        "<dropped>"
+    );
+    assert_eq!(
+        rewrite("KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS(String.self) + 1;"),
+        "KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS(String.self) + 1"
+    );
     assert_eq!(rewrite("if ((v3 & 1) == 0) {"), "if (v3 & 1) == 0 {");
     assert_eq!(rewrite("if (v40 == 0 || x < v39) {"), "if v40 == 0 || x < v39 {");
     assert_eq!(rewrite("if ((int64_t)v38 > (int64_t)v37) __trap();"), "if Int64(v38) > Int64(v37) { fatalError() }");
