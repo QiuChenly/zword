@@ -284,12 +284,14 @@ pub(crate) fn written_sites(entries: &[super::xmm_results::Hidden]) -> super::xm
     sites
 }
 
-/// [`written_sites`] for the Objective-C source layer: the places also
-/// keep an argument register whose value the text does not show when it is
-/// a load into the register (`WRITTEN`) or a call result (`RESULT`). The
-/// caller's selector stubs (`with.locationInWindow` returning an NSPoint in
-/// XMM0/XMM1 or V0/V1, then `convertPoint:fromView:`) list the registers
-/// the earlier call returned as candidate arguments of the later call.
+/// [`written_sites`] for the System V AMD64 Objective-C source layer: the
+/// places also keep an argument register whose value the text does not
+/// show when it is a load into the register (`WRITTEN`) or a call result
+/// (`RESULT`) of a direct `objc_msgSend` whose declared selector returns a
+/// point or size pair (`source_call_results`). The AAPCS64 source layer
+/// keeps [`written_sites`]: a returned HFA occupies several V registers,
+/// and listing those aggregate halves as scalar float arguments would
+/// mislabel one struct value.
 pub(crate) fn source_written_sites(
     entries: &[super::xmm_results::Hidden],
 ) -> super::xmm_results::Sites {
@@ -310,16 +312,22 @@ pub(crate) fn source_written_sites(
 /// The floating-point result registers of the selector calls of `ir`,
 /// by call instruction address (`Sites::call_results`): the Objective-C
 /// source layer's declared return types `NSPoint`/`CGPoint`/`NSSize`/
-/// `CGSize` (two `double`s) and `NSRect`/`CGRect` (four `double`s).
+/// `CGSize` (two `double`s).
 ///
-/// The generated selector stub's selector comes from the callee source
-/// (`CalleeSource::objc_selector`); the return type is the built-in SDK
-/// declaration (`objc_api::all_methods`) for that selector, required to
-/// agree across every declared class. System V AMD64 returns the two
-/// `double`s of a 16-byte aggregate in XMM0 and XMM1 and a 32-byte one in
-/// memory, so only the pair is listed; AAPCS64 returns an HFA of two or
-/// four `double`s in V0-V1 or V0-V3. Every other call and every earlier
-/// profile keeps an empty map.
+/// Only a direct System V AMD64 `objc_msgSend` message send lists the two
+/// XMM result registers of a 16-byte aggregate. The selector comes from
+/// `CalleeSource::objc_selector` at the selector register (`rsi`) value
+/// loaded in the same block (`source_selector_slot`). The return type is
+/// the built-in SDK declaration (`objc_api::all_methods`) for that
+/// selector, required to agree across every declared class; a 32-byte
+/// aggregate (`NSRect`/`CGRect`) returns in memory and lists nothing.
+///
+/// A selector stub's call and an AAPCS64 HFA result (`V0-V1` or `V0-V3`)
+/// are not listed: those aggregate halves are several 128-bit registers,
+/// while selector-stub call recovery places a floating-point register bank
+/// as individual scalar arguments; listing them would print one struct as
+/// unrelated scalar parameters. Every other call and every earlier profile
+/// keeps an empty map.
 pub(crate) fn source_call_results(
     ir: &FunctionIr,
     convention: super::xmm_results::FloatConvention,
@@ -327,56 +335,173 @@ pub(crate) fn source_call_results(
 ) -> std::collections::BTreeMap<u64, u8> {
     use super::xmm_results::FloatConvention;
     let mut results = std::collections::BTreeMap::new();
-    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
-        let address = instruction.effects.iter().find_map(|effect| {
-            let target = match effect {
-                crate::ir::Effect::Call { target } | crate::ir::Effect::AbiCall { target, .. } => {
-                    target
+    for block in &ir.blocks {
+        for (position, instruction) in block.instructions.iter().enumerate() {
+            let address = instruction.effects.iter().find_map(|effect| {
+                let target = match effect {
+                    crate::ir::Effect::Call { target }
+                    | crate::ir::Effect::AbiCall { target, .. } => target,
+                    _ => return None,
+                };
+                match target {
+                    crate::ir::ControlTarget::Direct { address } => Some(*address),
+                    crate::ir::ControlTarget::Indirect { .. } => None,
                 }
-                _ => return None,
+            });
+            let Some(address) = address else {
+                continue;
             };
-            match target {
-                crate::ir::ControlTarget::Direct { address } => Some(*address),
-                crate::ir::ControlTarget::Indirect { .. } => None,
+            let (selector, direct_send) = match callees.objc_selector(address) {
+                Some(selector) => (selector, false),
+                None => match message_send_selector(
+                    &block.instructions[..position],
+                    convention,
+                    callees,
+                    address,
+                ) {
+                    Some(selector) => (selector, true),
+                    None => continue,
+                },
+            };
+            let mut members: Option<usize> = None;
+            let mut conflict = false;
+            for method in super::objc_api::all_methods()
+                .iter()
+                .filter(|method| method.selector == selector.as_str())
+            {
+                let count = match method.returns {
+                    "NSPoint" | "CGPoint" | "NSSize" | "CGSize" => 2,
+                    "NSRect" | "CGRect" => 4,
+                    _ => 0,
+                };
+                match members {
+                    Some(previous) if previous != count => {
+                        conflict = true;
+                        break;
+                    }
+                    _ => members = Some(count),
+                }
             }
-        });
-        let Some(address) = address else {
-            continue;
-        };
-        let Some(selector) = callees.objc_selector(address) else {
-            continue;
-        };
-        let mut members: Option<usize> = None;
-        let mut conflict = false;
-        for method in super::objc_api::all_methods()
-            .iter()
-            .filter(|method| method.selector == selector.as_str())
-        {
-            let count = match method.returns {
-                "NSPoint" | "CGPoint" | "NSSize" | "CGSize" => 2,
-                "NSRect" | "CGRect" => 4,
+            if conflict {
+                continue;
+            }
+            let mask = match (convention, members) {
+                (FloatConvention::SysVAmd64, Some(2)) if direct_send => 0b11,
                 _ => 0,
             };
-            match members {
-                Some(previous) if previous != count => {
-                    conflict = true;
-                    break;
-                }
-                _ => members = Some(count),
+            if mask != 0 {
+                results.insert(instruction.address, mask);
             }
-        }
-        if conflict {
-            continue;
-        }
-        let mask = match (convention, members) {
-            (FloatConvention::SysVAmd64, Some(2)) => 0b11,
-            (FloatConvention::Aapcs64, Some(2)) => 0b11,
-            (FloatConvention::Aapcs64, Some(4)) => 0b1111,
-            _ => 0,
-        };
-        if mask != 0 {
-            results.insert(instruction.address, mask);
         }
     }
     results
+}
+
+/// The selector a direct `objc_msgSend` message send at `address` passes in
+/// the convention's selector register (`rsi` on System V AMD64, `x1` on
+/// AAPCS64), loaded earlier in the same block from a selector reference
+/// slot (`CalleeSource::objc_selector`). `None` for other callees or when
+/// the selector register's value is not a slot the callee source names.
+fn message_send_selector(
+    before: &[crate::ir::InstructionIr],
+    convention: super::xmm_results::FloatConvention,
+    callees: &dyn super::calls::CalleeSource,
+    address: u64,
+) -> Option<String> {
+    use super::xmm_results::FloatConvention;
+    let name = callees.name(address)?;
+    let name = name.strip_prefix('_').unwrap_or(name.as_str());
+    // `_stret` returns its aggregate in memory and takes its selector in a
+    // different register; the plain sends take it second.
+    if !matches!(
+        name,
+        "objc_msgSend" | "objc_msgSendSuper" | "objc_msgSendSuper2" | "objc_msgSend_fpret"
+    ) {
+        return None;
+    }
+    let register = match convention {
+        FloatConvention::SysVAmd64 => "rsi",
+        FloatConvention::Aapcs64 => "x1",
+        _ => return None,
+    };
+    let slot = source_selector_slot(before, register)?;
+    callees.objc_selector(slot)
+}
+
+/// The selector-reference slot last loaded into `register` by the
+/// instructions before a call: a memory read at an absolute address
+/// (x86-64 `mov rsi, [rip+disp]`) or through a base register whose page a
+/// preceding constant write set (AArch64 `adrp xN, page; ldr x1, [xN,
+/// #off]`). A later write that is not such a load ends the answer.
+fn source_selector_slot(instructions: &[crate::ir::InstructionIr], register: &str) -> Option<u64> {
+    use crate::ir::{Effect, Location, Value};
+    let mut constants: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut slot: Option<u64> = None;
+    for instruction in instructions {
+        for effect in &instruction.effects {
+            if matches!(
+                effect,
+                Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Opaque { .. }
+            ) {
+                // A call or an unmodeled instruction ends what the registers
+                // held before it.
+                slot = None;
+                constants.clear();
+                continue;
+            }
+            let Effect::Write {
+                destination, value, ..
+            } = effect
+            else {
+                continue;
+            };
+            let Location::Register { slice } = destination else {
+                continue;
+            };
+            if slice.root.as_str() == register {
+                slot = if slice.low_bit == 0 && slice.bits == 64 {
+                    slot_load(value, &constants)
+                } else {
+                    None
+                };
+            }
+            let constant = match value {
+                Value::Constant { value, bits: 64 } => Some(*value),
+                _ => None,
+            };
+            match constant {
+                Some(constant) => {
+                    constants.insert(slice.root.as_str().to_owned(), constant);
+                }
+                None => {
+                    constants.remove(slice.root.as_str());
+                }
+            }
+        }
+    }
+    slot
+}
+
+/// The memory slot `value` reads, from its absolute address or from a
+/// constant base register recorded in `constants` plus the displacement.
+fn slot_load(
+    value: &crate::ir::Value,
+    constants: &std::collections::BTreeMap<String, u64>,
+) -> Option<u64> {
+    use crate::ir::{Location, Value};
+    let Value::Read { location } = value else {
+        return None;
+    };
+    let Location::Memory { address, .. } = location.as_ref() else {
+        return None;
+    };
+    if let Some(absolute) = address.absolute {
+        return Some(absolute);
+    }
+    if address.index.is_some() {
+        return None;
+    }
+    let base = address.base.as_ref()?;
+    let page = *constants.get(base.root.as_str())?;
+    Some(page.wrapping_add_signed(address.displacement))
 }

@@ -1920,8 +1920,10 @@ fn native_forked(
             side.format == "macho"
                 && (side.architecture == "x86_64" || crate::aarch64::is_aarch64(&side.architecture))
         });
-    // The source layer's selector calls that return a point, size or rect
-    // in floating-point result registers (`float_calls::source_call_results`).
+    // The source layer's direct System V `objc_msgSend` sends whose
+    // declared selector returns a point or size pair in XMM0/XMM1
+    // (`float_calls::source_call_results`). Selector-stub result
+    // aggregates are not listed as scalar float arguments.
     let mut call_results: std::collections::BTreeMap<u64, u8> = if objc_source_float_args {
         float_convention
             .map(|convention| {
@@ -1956,10 +1958,11 @@ fn native_forked(
             // registers too where the function wrote one of them for it,
             // and call recovery places them by the callee's evidence
             // (`calls::sysv_float_arguments`). Under the Objective-C
-            // source layer a Mach-O x86_64 or AArch64 call lists the
-            // registers the function wrote, loaded or received as a call
-            // result for it, which call recovery places for a selector stub
-            // (`calls::selector_stub_arguments`).
+            // source layer a Mach-O AArch64 call lists the written or
+            // loaded registers as for earlier profiles, and a Mach-O x86_64
+            // call lists the written, loaded or direct `objc_msgSend`
+            // pair-result registers; selector-stub result aggregates are
+            // not scalar float arguments.
             Some(convention) if renders_float_returns => {
                 let observed_entries;
                 let entries = if observed == super::xmm_results::Observed::EntryAndResults {
@@ -1980,10 +1983,13 @@ fn native_forked(
                         super::xmm_results::FloatConvention::SysVAmd64
                             | super::xmm_results::FloatConvention::Aapcs64
                     );
-                if source_arguments {
+                if source_arguments && convention == super::xmm_results::FloatConvention::SysVAmd64
+                {
                     super::float_calls::source_written_sites(entries)
-                } else if profile.has_floats_and_saves()
-                    && convention == super::xmm_results::FloatConvention::SysVAmd64
+                } else if (source_arguments
+                    && convention == super::xmm_results::FloatConvention::Aapcs64)
+                    || (profile.has_floats_and_saves()
+                        && convention == super::xmm_results::FloatConvention::SysVAmd64)
                 {
                     super::float_calls::written_sites(entries)
                 } else {

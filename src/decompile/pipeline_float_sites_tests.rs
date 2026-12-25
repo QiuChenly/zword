@@ -12,19 +12,26 @@
 use super::*;
 use crate::decompile::emit::tests::side;
 use crate::decompile::ssa_build::tests::{
-    based, constant, instruction, location, read, straight_line, write,
+    absolute, based, constant, instruction, location, read, straight_line, write,
 };
 use crate::ir::{AARCH64_PE_GAPS_IR_SCHEMA_VERSION, ControlTarget, Value};
 
 /// The selector stub's address, a second callee that clobbers the argument
-/// registers, and the Double 14.0 bit pattern an `fmov d0, #14.0` writes.
+/// registers, the direct `objc_msgSend` address with the selector
+/// references its callers load into `rsi`, and the Double 14.0 bit pattern
+/// an `fmov d0, #14.0` writes.
 const STUB: u64 = 0x9000;
 const OTHER: u64 = 0x9100;
 const RESULT_CALL: u64 = 0x9200;
+const SEND: u64 = 0x9300;
+const BOUNDS: u64 = 0x9400;
+const SEL_LOCATION: u64 = 0x7300;
+const SEL_CONVERT: u64 = 0x7308;
 const FOURTEEN: u64 = 0x402c_0000_0000_0000;
 
-/// A callee source naming the selector stub at `STUB` and a plain callee
-/// at `OTHER`.
+/// A callee source naming the selector stub at `STUB`, the bounds stub at
+/// `BOUNDS`, the direct `objc_msgSend` message-send entry at `SEND` with
+/// its selector references, and a plain callee at `OTHER`.
 struct NamedStub(&'static str);
 
 impl CalleeSource for NamedStub {
@@ -33,12 +40,19 @@ impl CalleeSource for NamedStub {
             STUB => Some(self.0.to_owned()),
             OTHER => Some("other".to_owned()),
             RESULT_CALL => Some("objc_msgSend_locationInWindow".to_owned()),
+            SEND => Some("objc_msgSend".to_owned()),
+            BOUNDS => Some("objc_msgSend_bounds".to_owned()),
             _ => None,
         }
     }
 
     fn objc_selector(&self, slot: u64) -> Option<String> {
-        (slot == RESULT_CALL).then(|| "locationInWindow".to_owned())
+        match slot {
+            RESULT_CALL | SEL_LOCATION => Some("locationInWindow".to_owned()),
+            SEL_CONVERT => Some("convertPoint:fromView:".to_owned()),
+            BOUNDS => Some("bounds".to_owned()),
+            _ => None,
+        }
     }
 }
 
@@ -127,6 +141,45 @@ fn load_double_into(root: &str, base: &str, displacement: i64) -> Effect {
     }
 }
 
+/// `movsd [base+disp], xmmN`: a 64-bit store of a scalar register to memory.
+fn store_double_from(root: &str, base: &str, displacement: i64) -> Effect {
+    Effect::Write {
+        destination: crate::ir::Location::Memory {
+            address: based(base, displacement),
+            bits: 64,
+        },
+        value: Value::Read {
+            location: Box::new(location(root, 0, 64)),
+        },
+        zero_extend_upper: false,
+    }
+}
+
+/// A whole-register copy `mov vN.16b, vM.16b` (both 128-bit slices).
+fn copy_register(destination: &str, source: &str) -> Effect {
+    Effect::Write {
+        destination: location(destination, 0, 128),
+        value: Value::Read {
+            location: Box::new(location(source, 0, 128)),
+        },
+        zero_extend_upper: false,
+    }
+}
+
+/// `mov rsi, [slot]` on System V AMD64: a 64-bit load from an absolute
+/// selector-reference slot into a register.
+fn load_selector_slot(root: &str, slot: u64) -> Effect {
+    write(
+        root,
+        Value::Read {
+            location: Box::new(crate::ir::Location::Memory {
+                address: absolute(slot),
+                bits: 64,
+            }),
+        },
+    )
+}
+
 /// A plain Mach-O function (`nop; ret`) whose profile selection is
 /// semantic row 83 with `PassSet::OBJC_SOURCE` in `current()`.
 fn selection_graph(architecture: &str) -> FunctionGraph {
@@ -207,6 +260,29 @@ fn call_site_arg_roots(function: &hir::Function) -> Vec<String> {
             _ => None,
         })
         .expect("one call site");
+    site.args
+        .iter()
+        .filter_map(|arg| match arg.loc {
+            hir::ArgLoc::Register(var) => Some(function.var_name(var)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The register roots of the HIR call site at instruction `address`.
+fn call_site_arg_roots_at(function: &hir::Function, address: u64) -> Vec<String> {
+    let site = function
+        .values
+        .iter()
+        .find_map(|value| {
+            let Op::Call(site) = &value.op else {
+                return None;
+            };
+            let instruction = function.origins.members(value.origin).first().copied()?;
+            let insn = function.insns.get(instruction as usize)?;
+            (insn.address == address).then_some(site)
+        })
+        .unwrap_or_else(|| panic!("a call site at {address:#x}"));
     site.args
         .iter()
         .filter_map(|arg| match arg.loc {
@@ -530,9 +606,12 @@ fn line_with(printed: &str, needle: &str) -> String {
 }
 
 #[test]
-fn selector_stub_float_arguments_include_call_results_of_known_selectors() {
+fn selector_stub_call_result_registers_are_not_float_arguments() {
     let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
-    for (architecture, effects, expected, old_expected, labels) in [
+    // A selector stub returning an NSPoint (XMM0/XMM1 or V0/V1) followed
+    // by a selector stub call: those aggregate halves must not become
+    // individual scalar float arguments of the second stub.
+    for (architecture, effects, expected) in [
         (
             "x86_64",
             vec![
@@ -542,9 +621,7 @@ fn selector_stub_float_arguments_include_call_results_of_known_selectors() {
                 call_to_conv(STUB, CallConvention::SysvAmd64),
                 plain_return(),
             ],
-            ["rdi", "rdx", "xmm0", "xmm1"],
             ["rdi", "rdx"],
-            ["/*xmm0*/", "/*xmm1*/"],
         ),
         (
             "aarch64",
@@ -555,19 +632,80 @@ fn selector_stub_float_arguments_include_call_results_of_known_selectors() {
                 call_to_conv(STUB, CallConvention::Aapcs64),
                 register_return(),
             ],
-            ["x0", "x2", "v0", "v1"],
             ["x0", "x2"],
-            ["/*v0*/", "/*v1*/"],
         ),
     ] {
         let (before, source) = profiles_for(architecture);
         let run =
             |profile| run_pipeline_on(program(effects.clone()), architecture, profile, &callees);
-        let output = run(source);
-        assert!(output.fallback.is_none(), "{architecture}");
+        for profile in [before, source] {
+            let output = run(profile);
+            assert!(output.fallback.is_none(), "{architecture}");
+            let function = output.ssa.hir().expect("native HIR");
+            let emitted = output.emitted.as_ref().expect("emitted");
+            let stub = emitted
+                .calls
+                .calls
+                .iter()
+                .find(|call| {
+                    call.name
+                        .as_deref()
+                        .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+                })
+                .expect("stub recovered");
+            assert_eq!(recovered_places(function, stub), expected, "{architecture}");
+            assert!(stub.args.iter().all(|arg| arg.float.is_none()));
+            let printed = output.decompilation.text();
+            let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+            assert!(
+                !line.contains("/*xmm0*/")
+                    && !line.contains("/*xmm1*/")
+                    && !line.contains("/*v0*/")
+                    && !line.contains("/*v1*/")
+                    && !line.contains("/*double*/"),
+                "{architecture}: {printed}"
+            );
+            for placeholder in ["result_xmm0", "result_xmm1", "result_v0", "result_v1"] {
+                assert!(
+                    !printed.contains(placeholder),
+                    "{architecture}: {placeholder}: {printed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn aarch64_struct_return_results_do_not_become_scalar_float_stub_arguments() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // An NSPoint result in V0/V1 is copied to V8/V9 and then to V4/V5, as
+    // a struct-return property result is; a following bounds selector stub
+    // does not take those copies as float arguments, and the converter stub
+    // does not take the first send's result registers as scalar floats.
+    let effects = || {
+        vec![
+            call_to_conv(RESULT_CALL, CallConvention::Aapcs64),
+            write("x0", read("x20")),
+            write("x2", constant(0)),
+            call_to_conv(STUB, CallConvention::Aapcs64),
+            copy_register("v8", "v0"),
+            copy_register("v9", "v1"),
+            copy_register("v4", "v8"),
+            copy_register("v5", "v9"),
+            write("x0", read("x20")),
+            call_to_conv(BOUNDS, CallConvention::Aapcs64),
+            call_to_conv(OTHER, CallConvention::Aapcs64),
+            register_return(),
+        ]
+    };
+    let (before, source) = profiles_for("aarch64");
+    let run = |profile| run_pipeline_on(program(effects()), "aarch64", profile, &callees);
+    for profile in [before, source] {
+        let output = run(profile);
+        assert!(output.fallback.is_none());
         let function = output.ssa.hir().expect("native HIR");
         let emitted = output.emitted.as_ref().expect("emitted");
-        let stub = emitted
+        let convert = emitted
             .calls
             .calls
             .iter()
@@ -576,47 +714,29 @@ fn selector_stub_float_arguments_include_call_results_of_known_selectors() {
                     .as_deref()
                     .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
             })
-            .expect("stub recovered");
-        assert_eq!(recovered_places(function, stub), expected, "{architecture}");
-        assert!(
-            function
-                .issues
-                .iter()
-                .all(|issue| issue.kind != IssueKind::FloatCallArgumentNotRendered),
-            "{architecture}: {:?}",
-            function.issues
-        );
+            .expect("convert stub recovered");
+        assert_eq!(recovered_places(function, convert), ["x0", "x2"]);
+        assert!(convert.args.iter().all(|arg| arg.float.is_none()));
+        let bounds = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_bounds"))
+            })
+            .expect("bounds stub recovered");
+        assert_eq!(recovered_places(function, bounds), ["x0"]);
+        assert!(bounds.args.iter().all(|arg| arg.float.is_none()));
         let printed = output.decompilation.text();
-        let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
-        for label in labels {
-            assert!(line.contains(label), "{architecture}: {printed}");
+        for placeholder in ["/*v0*/", "/*v1*/", "/*double*/", "result_v0", "result_v1"] {
+            assert!(!printed.contains(placeholder), "{placeholder}: {printed}");
         }
-
-        // The earlier profile does not list the call-result registers.
-        let old = run(before);
-        let old_function = old.ssa.hir().expect("native HIR");
-        let old_emitted = old.emitted.as_ref().expect("emitted");
-        let old_stub = old_emitted
-            .calls
-            .calls
-            .iter()
-            .find(|call| {
-                call.name
-                    .as_deref()
-                    .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
-            })
-            .expect("stub recovered");
-        assert_eq!(
-            recovered_places(old_function, old_stub),
-            old_expected,
-            "{architecture}"
+        assert!(
+            !printed.contains("bounds(/*") && !printed.contains("bounds(v"),
+            "{printed}"
         );
-        assert!(old_stub.args.iter().all(|arg| arg.float.is_none()));
-        let old_printed = old.decompilation.text();
-        let old_line = line_with(&old_printed, "objc_msgSend_convertPoint_fromView_(");
-        for label in labels {
-            assert!(!old_line.contains(label), "{architecture}: {old_printed}");
-        }
     }
 }
 
@@ -747,5 +867,223 @@ fn a_selector_stub_without_float_definitions_lists_no_float_argument() {
     assert!(
         !line.contains("/*v0*/") && !line.contains("/*double*/") && !line.contains("/*float*/"),
         "{printed}"
+    );
+}
+
+#[test]
+fn x64_objc_msg_send_selectors_give_the_next_call_its_result_registers() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    let effects = || {
+        vec![
+            // mov rsi, [SEL_LOCATION]; call objc_msgSend (locationInWindow)
+            load_selector_slot("rsi", SEL_LOCATION),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            // mov rsi, [SEL_CONVERT]; mov rdi, r12; mov rdx, r13;
+            // call objc_msgSend (convertPoint:fromView:)
+            load_selector_slot("rsi", SEL_CONVERT),
+            write("rdi", read("r12")),
+            write("rdx", read("r13")),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            // mov rsi, r14; call objc_msgSend: no selector slot on record.
+            write("rsi", read("r14")),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let map = crate::decompile::float_calls::source_call_results(
+        &program(effects()),
+        crate::decompile::xmm_results::FloatConvention::SysVAmd64,
+        &callees,
+    );
+    assert_eq!(map.get(&0x1004), Some(&0b11));
+    assert_eq!(map.get(&0x1014), Some(&0b11));
+    assert_eq!(map.get(&0x101c), None);
+
+    let (before, source) = profiles_for("x86_64");
+    let run = |profile| run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+    let output = run(source);
+    assert!(output.fallback.is_none());
+    let function = output.ssa.hir().expect("native HIR");
+    let first = call_site_arg_roots_at(function, 0x1004);
+    assert!(
+        !first.iter().any(|root| root == "xmm0" || root == "xmm1"),
+        "{first:?}"
+    );
+    let second = call_site_arg_roots_at(function, 0x1014);
+    assert!(
+        second.iter().any(|root| root == "xmm0") && second.iter().any(|root| root == "xmm1"),
+        "{second:?}"
+    );
+
+    // The earlier profile does not follow the selector reference into the
+    // message-send selector register: no call result is listed.
+    let old = run(before);
+    let old_function = old.ssa.hir().expect("native HIR");
+    let old_second = call_site_arg_roots_at(old_function, 0x1014);
+    assert!(
+        !old_second
+            .iter()
+            .any(|root| root == "xmm0" || root == "xmm1"),
+        "{old_second:?}"
+    );
+}
+
+#[test]
+fn x64_selector_stub_float_arguments_include_call_results_and_memory_loads() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // A call returning NSPoint in XMM0/XMM1 stored to two stack slots
+    // (movsd [rbp-0x30], xmm0; movsd [rbp-0x28], xmm1), reloaded
+    // (movsd xmm0, [rbp-0x30]; movsd xmm1, [rbp-0x28]), then the selector
+    // stub call takes xmm0 and xmm1 as arguments.
+    let effects = || {
+        vec![
+            load_selector_slot("rsi", SEL_LOCATION),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            store_double_from("xmm0", "rbp", -0x30),
+            store_double_from("xmm1", "rbp", -0x28),
+            write("rdi", read("r12")),
+            write("rdx", read("r13")),
+            load_double_into("xmm0", "rbp", -0x30),
+            load_double_into("xmm1", "rbp", -0x28),
+            call_to_conv(STUB, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let (before, source) = profiles_for("x86_64");
+    let run = |profile| run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+
+    let output = run(source);
+    assert!(output.fallback.is_none());
+    let function = output.ssa.hir().expect("native HIR");
+    let stub_roots = call_site_arg_roots_at(function, 0x1020);
+    assert!(
+        stub_roots.iter().any(|root| root == "xmm0")
+            && stub_roots.iter().any(|root| root == "xmm1"),
+        "{stub_roots:?}"
+    );
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let stub = emitted
+        .calls
+        .calls
+        .iter()
+        .find(|call| {
+            call.name
+                .as_deref()
+                .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+        })
+        .expect("stub recovered");
+    assert_eq!(
+        recovered_places(function, stub),
+        ["rdi", "rdx", "xmm0", "xmm1"]
+    );
+    let printed = output.decompilation.text();
+    let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+    assert!(line.matches("/*double*/").count() >= 2, "{printed}");
+
+    // The earlier profile keeps its written-site behaviour for the movsd
+    // loads (both registers were written for the call).
+    let old = run(before);
+    let old_function = old.ssa.hir().expect("native HIR");
+    let old_emitted = old.emitted.as_ref().expect("emitted");
+    let old_stub = old_emitted
+        .calls
+        .calls
+        .iter()
+        .find(|call| {
+            call.name
+                .as_deref()
+                .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+        })
+        .expect("stub recovered");
+    assert_eq!(
+        recovered_places(old_function, old_stub),
+        ["rdi", "rdx", "xmm0", "xmm1"]
+    );
+    let old_printed = old.decompilation.text();
+    let old_line = line_with(&old_printed, "objc_msgSend_convertPoint_fromView_(");
+    assert!(old_line.matches("/*double*/").count() >= 2, "{old_printed}");
+}
+
+#[test]
+fn an_x64_selector_stub_without_float_definitions_lists_no_float_argument() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    let (before, source) = profiles_for("x86_64");
+    let ir = || {
+        program(vec![
+            write("rdi", read("r12")),
+            write("rdx", read("r13")),
+            call_to_conv(STUB, CallConvention::SysvAmd64),
+            plain_return(),
+        ])
+    };
+    for profile in [before, source] {
+        let output = run_pipeline_on(ir(), "x86_64", profile, &callees);
+        assert!(output.fallback.is_none());
+        let function = output.ssa.hir().expect("native HIR");
+        let roots = call_site_arg_roots_at(function, 0x1008);
+        assert!(
+            !roots.iter().any(|root| root == "xmm0" || root == "xmm1"),
+            "{roots:?}"
+        );
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let stub = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+            })
+            .expect("stub recovered");
+        assert_eq!(recovered_places(function, stub), ["rdi", "rdx"]);
+        assert!(stub.args.iter().all(|arg| arg.float.is_none()));
+        let printed = output.decompilation.text();
+        let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+        assert!(
+            !line.contains("/*xmm0*/")
+                && !line.contains("/*xmm1*/")
+                && !line.contains("/*double*/"),
+            "{printed}"
+        );
+    }
+}
+
+#[test]
+fn x64_direct_call_site_lists_result_registers_of_the_previous_send() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // mov rsi, [SEL_LOCATION]; call objc_msgSend; call other; ret.
+    // The second call takes XMM0/XMM1 straight from the first call's
+    // NSPoint result, as a C callee takes a point struct in those registers.
+    let effects = || {
+        vec![
+            load_selector_slot("rsi", SEL_LOCATION),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            call_to_conv(OTHER, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let (before, source) = profiles_for("x86_64");
+    let run = |profile| run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+
+    let output = run(source);
+    assert!(output.fallback.is_none());
+    let function = output.ssa.hir().expect("native HIR");
+    let roots = call_site_arg_roots_at(function, 0x1008);
+    assert!(
+        roots.iter().any(|root| root == "xmm0") && roots.iter().any(|root| root == "xmm1"),
+        "{roots:?}"
+    );
+
+    // Without the source layer the previous call's result registers are
+    // not observed: the second call lists none.
+    let old = run(before);
+    let old_function = old.ssa.hir().expect("native HIR");
+    let old_roots = call_site_arg_roots_at(old_function, 0x1008);
+    assert!(
+        !old_roots
+            .iter()
+            .any(|root| root == "xmm0" || root == "xmm1"),
+        "{old_roots:?}"
     );
 }

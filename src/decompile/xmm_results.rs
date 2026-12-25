@@ -47,16 +47,20 @@
 //! signature. Such a function keeps the floating-point argument issues and
 //! is partial. Under the Objective-C source layer a Mach-O x86_64 or
 //! AArch64 call also lists the XMM0 to XMM7 or V0 to V7 registers the
-//! function wrote, loaded or received as a call result for it
-//! (`pipeline::float_sites_from`), which call recovery places for a
-//! selector stub (`calls::selector_stub_arguments`).
+//! function wrote or loaded for it, and a direct System V AMD64
+//! `objc_msgSend` call lists the XMM registers a declared pair aggregate
+//! result occupies (`Sites::call_results`), as candidate arguments
+//! (`pipeline::float_sites_from`); call recovery places the written
+//! registers for a selector stub (`calls::selector_stub_arguments`).
+//! Selector-stub result aggregates are not listed: their halves are not
+//! scalar arguments.
 //!
 //! Row 83 also observes values no instruction of the function wrote: the
 //! value the function received in its floating-point return register, the
-//! value a call left there, and the result registers the source layer's
-//! declared selector results reach (`Sites::call_results`). Where such a
-//! value reaches a call, a jump out of the function or a return, it is
-//! reported (and the function is partial) unless the text shows it. The entry value is observed where
+//! value a call left there, and the result registers `Sites::call_results`
+//! lists. Where such a value reaches a call, a jump out of the function or
+//! a return, it is reported (and the function is partial) unless the text
+//! shows it. The entry value is observed where
 //! the function's own code can carry a floating-point value: it touches a
 //! floating-point register, it leaves by a jump, its body is a return
 //! alone, or it follows Go's register ABI. A call result is followed to a
@@ -2536,5 +2540,33 @@ mod tests {
             reported,
             [(0x1008, 0, 0x1004, RESULT), (0x1008, 1, 0x1004, RESULT)]
         );
+    }
+
+    #[test]
+    fn sysv_scalar_memory_loads_are_written_float_argument_sites() {
+        // movsd xmm0, [rbp-0x30]; movsd xmm1, [rbp-0x28]; call; ret.
+        // Each load writes the whole XMM register with the 64-bit memory
+        // value zero-extended, which is a WRITTEN origin for the call.
+        let ir = lifted(&[
+            &[0xf2, 0x0f, 0x10, 0x45, 0xd0],
+            &[0xf2, 0x0f, 0x10, 0x4d, 0xd8],
+            CALL,
+            RET,
+        ]);
+        let found = sites(&ir, FloatConvention::SysVAmd64);
+        assert_eq!(found.arguments, BTreeMap::from([(0x100a, 0b11)]));
+        assert!(found.spare.is_empty());
+        let entries = hidden(
+            &ir,
+            &Sites::NONE,
+            FloatConvention::SysVAmd64,
+            Observed::EntryAndResults,
+        );
+        let origins: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == IssueKind::FloatCallArgumentNotRendered)
+            .map(|entry| (entry.site, entry.register, entry.origins))
+            .collect();
+        assert_eq!(origins, [(0x100a, 0, WRITTEN), (0x100a, 1, WRITTEN)]);
     }
 }
