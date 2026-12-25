@@ -2174,6 +2174,15 @@ fn floating_point_lane_literals_become_double_literals() {
         ),
         "Self.animateIconScale(v10, self.isHovered != 0 ? 1.07 : 1.0, 0.14)"
     );
+    // The emitted C form has the integer cast outside a parenthesised
+    // ternary: `(uint64_t)(cond ? 0x... : 0x...)`.
+    assert_eq!(
+        rewrite_expression(
+            "Self.animateIconScale(v10, /*double*/ (uint64_t)(self.isHovered != 0 ? 0x3ff11eb851eb851f : 0x3ff0000000000000), 0.14)",
+            &facts
+        ),
+        "Self.animateIconScale(v10, self.isHovered != 0 ? 1.07 : 1.0, 0.14)"
+    );
     // A cast of a non-constant integer stays as printed (not a double).
     assert_eq!(
         rewrite_expression("Self.fade(/*xmm0*/ UInt64(v3))", &facts),

@@ -4063,12 +4063,34 @@ fn wrap_float_ternary(operand: &str) -> Option<String> {
     let leading = operand.len() - operand.trim_start().len();
     let prefix = &operand[..leading];
     let (trimmed, trailing) = trimmed.split_at(trimmed.trim_end().len());
+    // A parenthesised expression (`(cond ? 0x... : 0x...)`) is the same
+    // value: unwrap it so the conditional's branches are found.
+    if trimmed.starts_with('(')
+        && matching_close(&trimmed[1..]) == Some(trimmed.len() - 1)
+    {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let wrapped = wrap_float_ternary(inner)?;
+        // A conditional's own syntax groups it; the cast's outer
+        // parentheses were only C's.
+        if wrapped.contains(" ? ") && wrapped.contains(" : ") && !wrapped.starts_with('(') {
+            return Some(format!("{prefix}{wrapped}{trailing}"));
+        }
+        return Some(format!("{prefix}({wrapped}){trailing}"));
+    }
     if let Some(inner) = strip_integer_cast(trimmed) {
         let wrapped = wrap_float_ternary(inner)?;
         return Some(format!("{prefix}{wrapped}{trailing}"));
     }
     if is_hex_u64_literal(trimmed) {
         return Some(format!("{prefix}Double(bitPattern: {trimmed}){trailing}"));
+    }
+    if let Some(inner) = trimmed.strip_prefix("UInt64(")
+        && trimmed.ends_with(')')
+        && matching_close(&trimmed[6..]) == Some(trimmed.len() - 6)
+        && has_double_bit_pattern(inner)
+    {
+        let wrapped = wrap_float_ternary(inner)?;
+        return Some(format!("{prefix}{wrapped}{trailing}"));
     }
     // Find the top-level `?` and `:` of a conditional.
     let bytes = trimmed.as_bytes();
@@ -4102,6 +4124,10 @@ fn has_double_bit_pattern(operand: &str) -> bool {
     let trimmed = operand.trim();
     if is_hex_u64_literal(trimmed) {
         return is_double_bit_pattern(trimmed);
+    }
+    // A parenthesised expression is the same value.
+    if trimmed.starts_with('(') && matching_close(&trimmed[1..]) == Some(trimmed.len() - 1) {
+        return has_double_bit_pattern(&trimmed[1..trimmed.len() - 1]);
     }
     // A narrow C integer cast of a bit pattern (`UInt64(cond ? 0x... : 0x...)`,
     // `(uint64_t)0x...`): the value is the same 64 bits.
