@@ -1650,48 +1650,85 @@ fn fold_metatype_self_receivers(lines: &mut Vec<SourceLine>, origins: &mut Origi
 }
 
 /// Fold a Swift small-string immediate the emitter split into two 64-bit
-/// word assignments back into its string literal.
+/// words back into its string literal.
 ///
-/// A small string is 16 bytes carried in two adjacent 64-bit words (`vLow
-/// = 0x<low>`, `vHigh = 0x<high>`; the little-endian bytes are the UTF-8
+/// A small string is 16 bytes carried in two 64-bit words (`vLow =
+/// 0x<low>`, `vHigh = 0x<high>`; the little-endian bytes are the UTF-8
 /// text, the top byte of the high word holds the flags and length, see
 /// [`small_string_pair`]). The emitter prints each word as its own
-/// assignment — in straight-line code or in different branches of one
-/// `if`/`else if` chain — and the joined string is passed to a call such
-/// as `String._bridgeToObjectiveC` as `(vLow, vHigh[, ...])` — the text
-/// word first, the flags word second.
+/// assignment (or its own value expression) and the joined string is
+/// passed to a call such as `String._bridgeToObjectiveC` as `(lowExpr,
+/// highExpr[, ...])` — the text word first, the flags word second.
 ///
-/// A pair qualifies when:
-/// * both word assignments are plain 64-bit hex literals, adjacent lines
-///   at the same block depth;
-/// * the pair decodes by [`small_string_pair`] (in assignment order, or
-///   reversed: the emitter is free to assign the high word first);
-/// * neither variable is mentioned anywhere else (its declaration line
-///   aside) than those assignments and one call whose first two arguments
-///   are exactly `(vLow, vHigh)`;
-/// * the assignments all target the same pair of variables (one pair per
-///   branch), and each variable's declaration, when present, is the
-///   emitter's plain `UInt64` `var` list (never another type).
+/// Two shapes are folded:
 ///
-/// Inside a branch chain, the low word's assignment becomes the literal
-/// (`vLow = "text"`), the high word's assignment is dropped (its origins
-/// move onto the low-word line), and the call passes `vLow` alone with the
-/// same trailing arguments (a literal argument keeps its residual argument
-/// position, unlike a call spelled from a full argument list). For a
-/// straight-line pair immediately before its call in the same block, the
-/// call takes the literal in the text word's argument position
-/// (`Name("text", vHigh, ...)`), keeping every later argument in its
-/// position, and `collapse_string_bridges` then turns a bridge whose first
-/// argument is the literal into the literal alone (`let v113 = "Fixture"`);
-/// both assignment lines are dropped (their origins move onto the call
-/// line). The declaration lines of the folded variables lose the folded
-/// names (the stale `UInt64` type goes with them). Every dropped line's
-/// origins move to the line it folds into (through [`add_dropped_origins`],
-/// like the other folding passes).
+/// * **Word assignments.** Two adjacent lines at the same block depth
+///   assign plain 64-bit hex literals to two variables (`vLow = 0x<low>`,
+///   `vHigh = 0x<high>`), in straight-line code or in one branch per pair
+///   of an `if`/`else if` chain. A pair set qualifies when the pair
+///   decodes by [`small_string_pair`] (in assignment order, or reversed:
+///   the emitter is free to assign the high word first); neither variable
+///   is mentioned anywhere else (its declaration line aside) than those
+///   assignments and one call whose first two arguments are exactly
+///   `(vLow, vHigh)`; all assignments target the same pair of variables;
+///   and each variable's declaration, when present, is the emitter's
+///   plain `UInt64` `var` list (never another type).
+///   Inside a branch chain, the low word's assignment becomes the literal
+///   (`vLow = "text"`), the high word's assignment is dropped (its origins
+///   move onto the low-word line), and the call passes `vLow` alone with
+///   the same trailing arguments (a literal argument keeps its residual
+///   argument position, unlike a call spelled from a full argument list).
+///   For a straight-line pair immediately before its call in the same
+///   block, the call takes the literal in the text word's argument
+///   position (`Name("text", vHigh, ...)`), keeping every later argument
+///   in its position, and `collapse_string_bridges` then turns a bridge
+///   whose first argument is the literal into the literal alone (`let
+///   v113 = "Fixture"`); both assignment lines are dropped (their origins
+///   move onto the call line). The declaration lines of the folded
+///   variables lose the folded names (the stale `UInt64` type goes with
+///   them).
+///
+/// * **Branch conditionals.** A conditional expression whose branches
+///   are the word literals of one small string is a single value
+///   expression per word:
+///   `let vHigh = c1 ? 0x<a1> : UInt64(c2 ? 0x<a2> : 0x<a3>)` and
+///   `String._bridgeToObjectiveC((c1 ? 0x<b1> : UInt64(c2 ? 0x<b2> :
+///   0x<b3>)), vHigh)`, or both word conditionals inline in the call
+///   (`Name(condLow, condHigh[, ...])`), or both bound to locals. The call
+///   line drives the fold: its first two arguments are the text word and
+///   the flags word (each a conditional written inline after unwrapping
+///   balanced parentheses and a `UInt64(...)` emitter cast, or a variable
+///   bound to a conditional by a nearby `let|var <name> = <conditional>`
+///   line in the same straight-line block above the call). Both
+///   conditional trees must have the same conditions in the same shape
+///   (the `UInt64(...)` emitter cast around a nested conditional dropped),
+///   and every branch word pair must decode by [`small_string_pair`] —
+///   the pairing of one validity mask with the matching text words, never
+///   a mix across branches; any failure leaves the lines untouched. A
+///   bound variable must be named in exactly one surviving line besides its
+///   binding line: the call line itself (a plain `UInt64` declaration is
+///   not a use; any other mention leaves the pair untouched). The call's
+///   first argument is normally the text word; a reversed pair (text word
+///   second) is recognized when it decodes the other way round.
+///   The text word's conditional is rewritten to the rendered decoded tree
+///   (`c1 ? "text1" : (c2 ? "text2" : "text3")`, nested branches
+///   parenthesized, the `UInt64(...)` cast dropped): in its binding line
+///   when bound (the call then passes the variable name), or in place in
+///   the call line when inline. The flags word's argument is dropped from
+///   the call with its separating comma, and its binding line, when bound,
+///   is dropped too (its origins move onto the call line). Later arguments
+///   of the call stay.
+///
+/// Every dropped line's origins move to the line it folds into (through
+/// [`add_dropped_origins`], like the other folding passes).
 fn fold_small_string_words(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
     if lines.is_empty() {
         return;
     }
+    // The branch-conditional shape is a separate fold on the same lines:
+    // it rewrites the conditions' literals and never depends on the word
+    // assignment shape.
+    fold_small_string_conditionals(lines, origins);
     let mut depths: Vec<i32> = Vec::with_capacity(lines.len());
     let mut depth = 0i32;
     for line in lines.iter() {
@@ -1967,6 +2004,620 @@ fn fold_small_string_words(lines: &mut Vec<SourceLine>, origins: &mut OriginTabl
     *lines = new_lines;
 }
 
+// ---------------------------------------------------------------------------
+// Small-string conditional expressions
+// ---------------------------------------------------------------------------
+
+/// A conditional-expression tree over word literals: `condition ? when_true
+/// : when_false` where each branch is a word literal or a nested
+/// conditional. The two word conditionals of one small string share the same
+/// condition tree, so their word leaves pair branch by branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConditionalTree {
+    Word(u64),
+    Branch {
+        condition: String,
+        when_true: Box<ConditionalTree>,
+        when_false: Box<ConditionalTree>,
+    },
+}
+
+impl ConditionalTree {
+    /// Whether the two trees have the same conditions in the same shape
+    /// (their word leaves may differ): the shared skeleton a small string's
+    /// two word conditionals must agree on.
+    fn same_conditions(&self, other: &ConditionalTree) -> bool {
+        match (self, other) {
+            (ConditionalTree::Word(_), ConditionalTree::Word(_)) => true,
+            (
+                ConditionalTree::Branch {
+                    condition: left,
+                    when_true: left_true,
+                    when_false: left_false,
+                },
+                ConditionalTree::Branch {
+                    condition: right,
+                    when_true: right_true,
+                    when_false: right_false,
+                },
+            ) => {
+                left == right
+                    && left_true.same_conditions(right_true)
+                    && left_false.same_conditions(right_false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Decode the pair of word conditionals branch by branch: every leaf
+    /// pair must decode by [`small_string_pair`]. Returns a tree of decoded
+    /// strings with the same conditions, or `None` if any branch pair does
+    /// not decode.
+    fn decode_pairs(&self, other: &ConditionalTree) -> Option<DecodedTree> {
+        match (self, other) {
+            (ConditionalTree::Word(low), ConditionalTree::Word(high)) => {
+                Some(DecodedTree::Word(small_string_pair(*low, *high)?))
+            }
+            (
+                ConditionalTree::Branch {
+                    condition: left,
+                    when_true: left_true,
+                    when_false: left_false,
+                },
+                ConditionalTree::Branch {
+                    condition: right,
+                    when_true: right_true,
+                    when_false: right_false,
+                },
+            ) if left == right => Some(DecodedTree::Branch {
+                condition: left.clone(),
+                when_true: Box::new(left_true.decode_pairs(right_true)?),
+                when_false: Box::new(left_false.decode_pairs(right_false)?),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A decoded conditional tree: the same conditions, with each word leaf
+/// replaced by its decoded string.
+#[derive(Debug, Clone)]
+enum DecodedTree {
+    Word(String),
+    Branch {
+        condition: String,
+        when_true: Box<DecodedTree>,
+        when_false: Box<DecodedTree>,
+    },
+}
+
+impl DecodedTree {
+    /// Render as Swift: `c1 ? "a" : (c2 ? "b" : "c")` — a nested branch
+    /// conditional is parenthesized so the grouping stays explicit.
+    fn render(&self) -> String {
+        match self {
+            DecodedTree::Word(text) => format!("\"{}\"", escape_string_literal(text)),
+            DecodedTree::Branch {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                let when_true = render_branch(when_true);
+                let when_false = render_branch(when_false);
+                format!("{condition} ? {when_true} : {when_false}")
+            }
+        }
+    }
+}
+
+/// A branch of a decoded conditional tree: a string literal or a
+/// parenthesized nested conditional.
+fn render_branch(tree: &DecodedTree) -> String {
+    match tree {
+        DecodedTree::Word(text) => format!("\"{}\"", escape_string_literal(text)),
+        branch @ DecodedTree::Branch { .. } => format!("({})", branch.render()),
+    }
+}
+
+/// Where a conditional word argument of the call came from.
+enum ConditionalArgument {
+    /// Written inline in the call's argument list.
+    Inline,
+    /// A variable bound by a `let|var <name> = <conditional>` line: the
+    /// binding line index, the byte offset of the conditional text within
+    /// that line, and the conditional text.
+    Bound {
+        line: usize,
+        at: usize,
+        text: String,
+    },
+}
+
+/// An accepted branch-conditional pair found on one call line.
+struct ConditionalCallPair {
+    low: ConditionalArgument,
+    high: ConditionalArgument,
+    decoded: DecodedTree,
+    /// Which of the call's first two arguments (0 or 1) is the text word:
+    /// the emitter prints it first; a call printed the other way round is
+    /// still recognized (the text word is whichever argument's words pair
+    /// with the other's flags).
+    low_slot: usize,
+}
+
+/// Fold a small string the emitter spelled as two conditional expressions
+/// over the same conditions: the text word and the flags word are each a
+/// `cond ? 0x<word> : ...` branch tree, passed to a call such as
+/// `String._bridgeToObjectiveC(low, high[, ...])`. Both conditionals must
+/// have the same condition tree and every branch pair must decode by
+/// [`small_string_pair`]; see [`fold_small_string_words`] for the rules.
+///
+/// The call line drives the fold: its first two arguments are the text word
+/// and the flags word. Each argument is either a conditional expression
+/// written inline in the call (possibly parenthesized or wrapped in
+/// `UInt64(...)`), or a variable bound by a nearby `let|var <name> =
+/// <conditional>` line above the call in the same straight-line block. A
+/// bound variable must be named in exactly one surviving line besides its
+/// binding line: the call line itself.
+///
+/// The text word's conditional is rewritten to the rendered decoded tree
+/// (in its binding line when bound, in place in the call when inline). The
+/// flags word's argument is dropped from the call; its binding line, when
+/// it has one, is dropped too and its origins move onto the call line.
+fn fold_small_string_conditionals(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    if lines.is_empty() {
+        return;
+    }
+    let mut drop: BTreeSet<usize> = BTreeSet::new();
+    let mut rewrites: BTreeMap<usize, String> = BTreeMap::new();
+    let mut folds_into: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for index in 0..lines.len() {
+        if drop.contains(&index) {
+            continue;
+        }
+        let Some(accepted) = conditional_call_pair(lines, index) else {
+            continue;
+        };
+        let ConditionalCallPair {
+            low,
+            high,
+            decoded,
+            low_slot,
+        } = accepted;
+        let call_text = &lines[index].text;
+        let Some((args, spans, close)) = first_call_with_close(call_text) else {
+            continue;
+        };
+        if args.len() < 2 {
+            continue;
+        }
+        // 1. A bound text word is rewritten in its binding line: the
+        // conditional becomes the rendered decoded tree.
+        if let ConditionalArgument::Bound { line, at, text } = &low {
+            rewrites.insert(
+                *line,
+                replace_conditional_in_line(&lines[*line].text, text, *at, &decoded),
+            );
+        }
+        // 2. The call line: the text word's argument becomes the rendered
+        // tree (inline text word) or stays the bound variable name; the
+        // flags word's argument is dropped, later arguments stay. The text
+        // word is the call's first argument in the emitter's output; a
+        // reversed pair (text word second) replaces the second slot.
+        let low_replacement = match &low {
+            ConditionalArgument::Inline => decoded.render(),
+            ConditionalArgument::Bound { .. } => args[low_slot].clone(),
+        };
+        let Some(new_call) = rewrite_call_conditional_pair(
+            call_text,
+            low_slot,
+            &low_replacement,
+            &spans,
+            close,
+        ) else {
+            continue;
+        };
+        rewrites.insert(index, new_call);
+        // A bound flags word's binding line is dropped; its origins move
+        // onto the call line.
+        if let ConditionalArgument::Bound { line, .. } = &high
+            && *line != index
+        {
+            drop.insert(*line);
+            folds_into.entry(index).or_default().push(*line);
+        }
+    }
+    if rewrites.is_empty() {
+        return;
+    }
+    let old = std::mem::take(lines);
+    let dropped: Vec<Option<SourceLine>> = old
+        .iter()
+        .enumerate()
+        .map(|(index, line)| drop.contains(&index).then(|| line.clone()))
+        .collect();
+    let mut new_lines: Vec<SourceLine> = Vec::with_capacity(old.len());
+    for (index, mut line) in old.into_iter().enumerate() {
+        if drop.contains(&index) {
+            continue;
+        }
+        if let Some(text) = rewrites.get(&index) {
+            let old_line = line.clone();
+            let merged = fold(origins, &line_origins(&old_line));
+            line = build_line(&old_line, text, origins);
+            line.tokens = map_tokens(&old_line, text, merged);
+        }
+        if let Some(sources) = folds_into.get(&index) {
+            for source in sources {
+                if let Some(dropped_line) = dropped.get(*source).and_then(Option::as_ref) {
+                    add_dropped_origins(&mut line, dropped_line, origins);
+                }
+            }
+        }
+        new_lines.push(line);
+    }
+    *lines = new_lines;
+}
+
+/// Rewrite a call line whose first two arguments are `spans[0]` and
+/// `spans[1]`: the text word's slot (`low_slot`) becomes `low_replacement`
+/// and the flags word's slot is dropped (its separating comma included),
+/// keeping the prefix and all later arguments.
+fn rewrite_call_conditional_pair(
+    text: &str,
+    low_slot: usize,
+    low_replacement: &str,
+    spans: &[(usize, usize)],
+    close: usize,
+) -> Option<String> {
+    if spans.len() < 2 || low_slot > 1 {
+        return None;
+    }
+    let (first, second) = (spans[0], spans[1]);
+    if first.1 > second.0 || close > text.len() || second.1 > close.saturating_sub(1) {
+        return None;
+    }
+    // Everything between the second argument's span end and the call's
+    // closing `)` is the separator and any later arguments. The sum of the
+    // two spans (the later one, which is `second` in printed order, or
+    // `first` when the text word came second) decides which arguments are
+    // kept. Both arguments are in the first two slots: any later argument
+    // starts after `second`'s end.
+    let mut trailing = text[second.1..close - 1].trim_start();
+    if let Some(rest) = trailing.strip_prefix(',') {
+        trailing = rest.trim_start();
+    }
+    let separator = if trailing.is_empty() { "" } else { ", " };
+    // The prefix ends where the first argument starts: when the text word
+    // is the second argument (a reversed pair) the flags word (first
+    // argument and its comma) is dropped with it.
+    let prefix = &text[..first.0];
+    Some(format!(
+        "{prefix}{low_replacement}{separator}{trailing}{}",
+        &text[close - 1..]
+    ))
+}
+
+/// Find (at the call line `index`) a call whose first two arguments are the
+/// text word and the flags word, each a conditional expression either inline
+/// or bound by a nearby `let|var` line, over the same conditions, with every
+/// branch pair decoding.
+fn conditional_call_pair(lines: &[SourceLine], index: usize) -> Option<ConditionalCallPair> {
+    let call_text = &lines[index].text;
+    // Only the emitter's Objective-C string bridge call carries the two
+    // word arguments of a small string.
+    if !call_text.contains("_bridgeToObjectiveC(") && !call_text.contains("bridgeToObjectiveC(") {
+        return None;
+    }
+    let (args, spans) = first_call_arguments(call_text)?;
+    if args.len() < 2 {
+        return None;
+    }
+    // The text word is normally the call's first argument; also accept the
+    // reverse order (first argument flags word), whichever way the two
+    // conditionals' branch words decode.
+    for low_slot in [0usize, 1usize] {
+        let high_slot = 1 - low_slot;
+        let Some(low) = resolve_conditional_argument(
+            lines,
+            index,
+            args[low_slot].trim(),
+            call_text,
+            spans[low_slot],
+        ) else {
+            continue;
+        };
+        let Some(high) = resolve_conditional_argument(
+            lines,
+            index,
+            args[high_slot].trim(),
+            call_text,
+            spans[high_slot],
+        ) else {
+            continue;
+        };
+        let Some(low_tree) = conditional_tree_of(&low, call_text, spans[low_slot]) else {
+            continue;
+        };
+        let Some(high_tree) = conditional_tree_of(&high, call_text, spans[high_slot]) else {
+            continue;
+        };
+        if !low_tree.same_conditions(&high_tree) {
+            continue;
+        }
+        let Some(decoded) = low_tree.decode_pairs(&high_tree) else {
+            continue;
+        };
+        let mut bound_ok = true;
+        for (arg, slot) in [(&low, low_slot), (&high, high_slot)] {
+            if let ConditionalArgument::Bound { line, .. } = arg
+                && (!bound_name_used_only_here(lines, *line, args[slot].trim(), index, call_text)
+                    || *line == index)
+            {
+                bound_ok = false;
+            }
+        }
+        if !bound_ok {
+            continue;
+        }
+        return Some(ConditionalCallPair {
+            low,
+            high,
+            decoded,
+            low_slot,
+        });
+    }
+    None
+}
+
+/// The conditional tree of a resolved argument.
+fn conditional_tree_of(
+    arg: &ConditionalArgument,
+    call_text: &str,
+    span: (usize, usize),
+) -> Option<ConditionalTree> {
+    match arg {
+        ConditionalArgument::Inline => {
+            let text = &call_text[span.0..span.1];
+            conditional_parse(unwrap_conditional_cast(strip_outer_parens(text)))
+        }
+        ConditionalArgument::Bound { text, .. } => conditional_parse(text),
+    }
+}
+
+/// Resolve one call argument as a conditional argument: a conditional
+/// written inline (after unwrapping parentheses and an `UInt64(...)` cast),
+/// or a plain variable bound by a nearby `let|var <name> = <conditional>`
+/// line above the call in the same straight-line block.
+fn resolve_conditional_argument(
+    lines: &[SourceLine],
+    call_line: usize,
+    arg: &str,
+    call_text: &str,
+    span: (usize, usize),
+) -> Option<ConditionalArgument> {
+    let arg_text = &call_text[span.0..span.1];
+    let unwrapped = unwrap_conditional_cast(strip_outer_parens(arg_text));
+    if top_level_char(unwrapped, '?').is_some() {
+        return conditional_parse(unwrapped).map(|_| ConditionalArgument::Inline);
+    }
+    if !is_decl_name(arg) {
+        return None;
+    }
+    for back in (0..call_line).rev() {
+        let trimmed = lines[back].text.trim();
+        if trimmed == "}"
+            || trimmed.ends_with('{')
+            || trimmed.starts_with("if ")
+            || trimmed.starts_with("else")
+        {
+            break;
+        }
+        if let Some((bound_name, text)) = conditional_binding(&lines[back].text)
+            && bound_name == arg
+        {
+            let at = binding_rhs_at(&lines[back].text, &text)?;
+            return Some(ConditionalArgument::Bound {
+                line: back,
+                at,
+                text,
+            });
+        }
+    }
+    None
+}
+
+/// Unwrap the emitter's `UInt64(...)` cast around a conditional text.
+fn unwrap_conditional_cast(text: &str) -> &str {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("UInt64(")
+        && matching_close(rest) == Some(rest.len())
+    {
+        return rest[..rest.len() - 1].trim();
+    }
+    text
+}
+
+/// A bound variable `name` (bound at line `binding`) is named in the call
+/// line once and nowhere else outside its binding line and plain
+/// declarations.
+fn bound_name_used_only_here(
+    lines: &[SourceLine],
+    binding: usize,
+    name: &str,
+    call_line: usize,
+    call_text: &str,
+) -> bool {
+    for (index, line) in lines.iter().enumerate() {
+        if index == binding || index == call_line || is_plain_declaration(&line.text) {
+            continue;
+        }
+        if count_word_sites(&line.text, name) > 0 {
+            return false;
+        }
+    }
+    count_word_sites(call_text, name) == 1
+}
+
+/// A `let|var <name> = <conditional>` (or `<name> = <conditional>`) line
+/// whose right-hand side is a conditional expression over word literals:
+/// the variable name and the conditional text (balanced outer parentheses
+/// stripped).
+fn conditional_binding(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim().trim_end_matches(';').trim_end();
+    let (lhs, rhs) = split_top_level_assign(trimmed)?;
+    let lhs = lhs.trim();
+    let name = lhs
+        .strip_prefix("let ")
+        .or_else(|| lhs.strip_prefix("var "))
+        .unwrap_or(lhs)
+        .trim();
+    if !is_decl_name(name) {
+        return None;
+    }
+    let rhs = strip_outer_parens(rhs.trim());
+    conditional_parse(rhs)?;
+    Some((name.to_owned(), rhs.to_owned()))
+}
+
+/// The byte offset in `line` of the binding's right-hand side `conditional`
+/// (the text after `name = `, outer parentheses already stripped).
+fn binding_rhs_at(line: &str, conditional: &str) -> Option<usize> {
+    let (lhs, rhs) = split_top_level_assign(line)?;
+    let at = rhs.find(conditional)?;
+    // Everything before the conditional on the right-hand side is
+    // whitespace and opening parentheses (the outer `(` of `let v = (...)`).
+    let prefix = rhs[..at].trim();
+    if !prefix.chars().all(|c| c == '(' || c.is_ascii_whitespace()) {
+        return None;
+    }
+    let rhs_start = line.len() - rhs.len();
+    Some(rhs_start + at).filter(|_| !lhs.is_empty())
+}
+
+/// Strip balanced outer parentheses around a whole expression
+/// (`(a ? b : c)` → `a ? b : c`).
+fn strip_outer_parens(text: &str) -> &str {
+    let mut text = text.trim();
+    while let Some((inner, _)) = strip_outer_parens_at(text) {
+        text = inner;
+    }
+    text
+}
+
+/// Parse a conditional expression over word literals:
+/// `cond ? word : word`, `cond ? word : UInt64(cond ? word : word)`, the
+/// same with a nested conditional in the `?` branch or both branches, and
+/// any nesting depth. `None` for anything that is not exactly one such
+/// conditional.
+fn conditional_parse(text: &str) -> Option<ConditionalTree> {
+    parse_conditional(text.trim())
+}
+
+/// Recursive conditional parser: `condition ? <then> : <else>` where each
+/// branch is a word literal, a nested conditional, optionally wrapped in
+/// the emitter's `UInt64(...)` cast and balanced parentheses.
+fn parse_conditional(text: &str) -> Option<ConditionalTree> {
+    let question = top_level_char(text, '?')?;
+    let condition = text[..question].trim();
+    if condition.is_empty() {
+        return None;
+    }
+    let after_question = &text[question + 1..];
+    let colon = top_level_char(after_question, ':')?;
+    let when_true = &after_question[..colon];
+    let when_false = &after_question[colon + 1..];
+    if when_true.trim().is_empty() || when_false.trim().is_empty() {
+        return None;
+    }
+    Some(ConditionalTree::Branch {
+        condition: condition.to_owned(),
+        when_true: Box::new(parse_conditional_branch(when_true)?),
+        when_false: Box::new(parse_conditional_branch(when_false)?),
+    })
+}
+
+/// One branch of a conditional: a word literal or a nested conditional,
+/// after unwrapping balanced outer parentheses and the emitter's
+/// `UInt64(...)` cast in any order.
+fn parse_conditional_branch(text: &str) -> Option<ConditionalTree> {
+    let mut body = text.trim();
+    loop {
+        if let Some((inner, _)) = strip_outer_parens_at(body) {
+            body = inner;
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("UInt64(")
+            && matching_close(rest) == Some(rest.len())
+        {
+            body = rest[..rest.len() - 1].trim();
+            continue;
+        }
+        break;
+    }
+    if let Some(word) = word_literal_value(body) {
+        return Some(ConditionalTree::Word(word));
+    }
+    parse_conditional(body)
+}
+
+/// If `text` is wrapped in one pair of balanced outer parentheses, the
+/// inner trimmed text and its offset within `text`.
+fn strip_outer_parens_at(text: &str) -> Option<(&str, usize)> {
+    let text = text.trim();
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return None;
+    }
+    if matching_close(&text[1..]) != Some(text.len() - 1) {
+        return None;
+    }
+    let inner = &text[1..text.len() - 1];
+    let lead = inner.len() - inner.trim_start().len();
+    Some((inner.trim(), 1 + lead))
+}
+
+/// The top-level (outside parentheses and brackets) position of `needle`.
+fn top_level_char(text: &str, needle: char) -> Option<usize> {
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ if ch == needle && depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The value of a 64-bit word literal (`0x...`, up to 16 hex digits).
+fn word_literal_value(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Replace the conditional text at `at` in `line_text` with the rendered
+/// decoded conditional tree (`c1 ? "a" : (c2 ? "b" : "c")`, a nested
+/// conditional branch parenthesized, the emitter's `UInt64(...)` cast
+/// dropped), keeping everything around it on the line.
+fn replace_conditional_in_line(
+    line_text: &str,
+    conditional: &str,
+    at: usize,
+    decoded: &DecodedTree,
+) -> String {
+    if line_text.get(at..at + conditional.len()) != Some(conditional) {
+        return line_text.to_owned();
+    }
+    let mut out = line_text.to_owned();
+    out.replace_range(at..at + conditional.len(), &decoded.render());
+    out
+}
+
 /// Whether a line declares named variables without an initializer
 /// (`var v111, v112: UInt64`, `let v1: UInt64`): a type declaration, not a
 /// use of its names.
@@ -2081,6 +2732,101 @@ fn bridge_string_pair_arguments(
             if !name.is_empty() {
                 return Some((name, open, close));
             }
+        }
+        cursor = open + 1;
+    }
+    None
+}
+
+/// Split a call's argument list into trimmed arguments and their byte spans
+/// within `text` (`args[i]` and `spans[i]`). `open` is the index of the `(`
+/// in `text`; `None` when it has no matching `)`.
+fn split_args_with_spans(text: &str, open: usize) -> Option<(Vec<String>, Vec<(usize, usize)>)> {
+    // `matching_close` returns the offset just past the `)` within the
+    // slice after the opening `(`: the call's `)` is at `open + len`.
+    let len = matching_close(&text[open + 1..])?;
+    let inner_start = open + 1;
+    let inner_end = open + 1 + len;
+    let inner = &text[inner_start..inner_end - 1];
+    let mut args: Vec<String> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < inner.len() {
+        if inner[index..].starts_with("/*") {
+            match inner[index + 2..].find("*/") {
+                Some(close) => {
+                    index += 2 + close + 2;
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        let ch = inner[index..].chars().next()?;
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                push_argument(inner, start, index, inner_start, &mut args, &mut spans);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += ch.len_utf8();
+    }
+    if !inner[start..].trim().is_empty() {
+        push_argument(inner, start, inner.len(), inner_start, &mut args, &mut spans);
+    }
+    Some((args, spans))
+}
+
+/// One trimmed argument and its span in the call line.
+fn push_argument(
+    inner: &str,
+    start: usize,
+    end: usize,
+    inner_start: usize,
+    args: &mut Vec<String>,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    let piece = &inner[start..end];
+    let lead = piece.len() - piece.trim_start().len();
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let from = inner_start + start + lead;
+    args.push(trimmed.to_owned());
+    spans.push((from, from + trimmed.len()));
+}
+
+/// The first call on `text` on a named call (`Name(`) with a matching `)`
+/// and at least two arguments: its argument texts and spans, and the index
+/// of the call's closing `)`.
+fn first_call_arguments(text: &str) -> Option<(Vec<String>, Vec<(usize, usize)>)> {
+    let (args, spans, _) = first_call_with_close(text)?;
+    Some((args, spans))
+}
+
+/// `first_call_arguments` plus the index just past the call's closing `)`.
+fn first_call_with_close(text: &str) -> Option<(Vec<String>, Vec<(usize, usize)>, usize)> {
+    let mut cursor = 0usize;
+    while let Some(offset) = text[cursor..].find('(') {
+        let open = cursor + offset;
+        let before = &text[..open];
+        let named = before
+            .trim_end()
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        if named
+            && let Some((args, spans)) = split_args_with_spans(text, open)
+            && let Some(len) = matching_close(&text[open + 1..])
+            && args.len() >= 2
+        {
+            // Index just past the call's closing `)`.
+            return Some((args, spans, open + 1 + len));
         }
         cursor = open + 1;
     }

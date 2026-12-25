@@ -268,7 +268,7 @@ fn run_pipeline_on(
     ir: FunctionIr,
     architecture: &str,
     profile: &'static SemanticProfile,
-    callees: &NamedStub,
+    callees: &dyn CalleeSource,
 ) -> Output {
     native(
         ir,
@@ -282,7 +282,7 @@ fn run_pipeline_on(
     )
 }
 
-fn run_pipeline(ir: FunctionIr, profile: &'static SemanticProfile, callees: &NamedStub) -> Output {
+fn run_pipeline(ir: FunctionIr, profile: &'static SemanticProfile, callees: &dyn CalleeSource) -> Output {
     run_pipeline_on(ir, "aarch64", profile, callees)
 }
 
@@ -1413,4 +1413,96 @@ fn an_aarch64_selector_stub_lists_its_float_bank_under_the_source_layer() {
         "{old_printed}"
     );
     let _ = old_function;
+}
+
+/// A callee source that names its callees as `NamedStub` does and gives
+/// the synthetic function at entry 0 a readable Swift identifier
+/// (`FixturePanel_contains`), so the source-layer output runs the Swift
+/// source renderer for this function.
+struct SwiftEntryStub(&'static str);
+
+impl CalleeSource for SwiftEntryStub {
+    fn name(&self, address: u64) -> Option<String> {
+        NamedStub(self.0).name(address)
+    }
+
+    fn defined_name(&self, address: u64) -> Option<String> {
+        (address == 0).then(|| "FixturePanel_contains".to_owned())
+    }
+
+    fn objc_selector(&self, slot: u64) -> Option<String> {
+        NamedStub(self.0).objc_selector(slot)
+    }
+}
+
+#[test]
+fn an_aarch64_direct_contains_point_lists_the_rect_and_point_float_arguments_in_order() {
+    let callees = SwiftEntryStub("CGRectContainsPoint");
+    // `CGRectContainsPoint(CGRect, CGPoint)` takes a 32-byte rect as four
+    // doubles in V0..V3 (`mov vN.16b, vM.16b` whole-register copies here)
+    // and a 16-byte point as two doubles in V4..V5 (`ldr dN, [sp+..]`).
+    // Under the source layer the recovered call lists all six float
+    // registers in V order; the Swift source renderer prints the call
+    // without the missing-argument marker. The earlier profile lists none.
+    let effects = || {
+        vec![
+            copy_register("v0", "v8"),
+            copy_register("v1", "v9"),
+            copy_register("v2", "v10"),
+            copy_register("v3", "v11"),
+            load_double_into("v4", "sp", 0x30),
+            load_double_into("v5", "sp", 0x38),
+            call_to_conv(CONTAINS, CallConvention::Aapcs64),
+            register_return(),
+        ]
+    };
+    let (before, source) = profiles_for("aarch64");
+    let output = run_pipeline_on(program(effects()), "aarch64", source, &callees);
+    assert!(output.fallback.is_none());
+    let function = output.ssa.hir().expect("native HIR");
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let [call] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(
+        recovered_places(function, call),
+        ["v0", "v1", "v2", "v3", "v4", "v5"]
+    );
+    let lanes: Vec<_> = call.args.iter().map(|arg| arg.float).collect();
+    assert_eq!(
+        lanes,
+        vec![
+            Some(calls::FloatLane::Register),
+            Some(calls::FloatLane::Register),
+            Some(calls::FloatLane::Register),
+            Some(calls::FloatLane::Register),
+            Some(calls::FloatLane::Double),
+            Some(calls::FloatLane::Double),
+        ]
+    );
+    let printed = output.decompilation.text();
+    assert!(
+        printed.contains("func FixturePanel.contains("),
+        "{printed}"
+    );
+    let line = line_with(&printed, "CGRectContainsPoint(");
+    assert!(!line.contains("arguments not recovered"), "{printed}");
+    assert!(
+        !line.contains("unknown arguments") && !line.contains("/*?*/"),
+        "{printed}"
+    );
+    for label in ["/*v0*/", "/*v1*/", "/*v2*/", "/*v3*/"] {
+        assert!(line.contains(label), "{label}: {printed}");
+    }
+    assert_eq!(line.matches("/*double*/").count(), 2, "{printed}");
+
+    // The earlier profile leaves the direct call's float bank out.
+    let old = run_pipeline_on(program(effects()), "aarch64", before, &callees);
+    let old_function = old.ssa.hir().expect("native HIR");
+    let old_emitted = old.emitted.as_ref().expect("emitted");
+    let [old_call] = old_emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert!(recovered_places(old_function, old_call).is_empty());
+    assert!(old_call.args.iter().all(|arg| arg.float.is_none()));
 }

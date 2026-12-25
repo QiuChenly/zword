@@ -4367,3 +4367,272 @@ fn scalar_float_helpers_take_readable_spellings() {
         "__x86_float_bits64_maximum__xmm4(mxcsr=mxcsr, xmm4=v3, src=v4)"
     );
 }
+
+#[test]
+fn small_string_conditional_bindings_fold_branch_by_branch() {
+    // Swift small-string immediates carried by a conditional expression
+    // (arm64 branchless selects): synthetic texts "Fixture" (0xe0 | 7),
+    // "Setup" (0xe0 | 5) and "Widget" (0xe0 | 6). The flags word is bound to
+    // a local, the text word is inline in the bridge call.
+    const FIXTURE_LOW: &str = "0x0065727574786946";
+    const FIXTURE_HIGH: &str = "0xe700000000000000";
+    const SETUP_LOW: &str = "0x0000007075746553";
+    const SETUP_HIGH: &str = "0xe500000000000000";
+    const WIDGET_LOW: &str = "0x0000746567646957";
+    const WIDGET_HIGH: &str = "0xe600000000000000";
+    let o = |instruction: u32| instruction + 1;
+    let build = || {
+        let mut origins = OriginTable::new();
+        for instruction in 0..6 {
+            origins.single(instruction);
+        }
+        let lines = vec![
+            source_line(
+                "func AppDelegate.demoMethod() {",
+                &[("demoMethod", TokenKind::Function, o(0))],
+            ),
+            source_line("    let v113 = g_10002000 == 0", &[("v113", TokenKind::Local, o(1))]),
+            source_line("    let v112 = g_10002000 == 1", &[("v112", TokenKind::Local, o(2))]),
+            source_line(
+                &format!(
+                    "    let v114 = v113 ? {WIDGET_HIGH} : UInt64(v112 ? {SETUP_HIGH} : {FIXTURE_HIGH})"
+                ),
+                &[("v114", TokenKind::Local, o(3))],
+            ),
+            source_line(
+                &format!(
+                    "    let v115 = String._bridgeToObjectiveC((v113 ? {WIDGET_LOW} : UInt64(v112 ? {SETUP_LOW} : {FIXTURE_LOW})), v114)"
+                ),
+                &[("bridgeToObjectiveC", TokenKind::Function, o(4))],
+            ),
+            source_line("    v111.add(itemWithTitle: v115)", &[("v115", TokenKind::Local, o(5))]),
+            source_line("}", &[]),
+        ];
+        (origins, lines)
+    };
+    let (mut origins, mut lines) = build();
+    fold_small_string_words(&mut lines, &mut origins);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod() {",
+            "let v113 = g_10002000 == 0",
+            "let v112 = g_10002000 == 1",
+            "let v115 = String._bridgeToObjectiveC(v113 ? \"Widget\" : (v112 ? \"Setup\" : \"Fixture\"))",
+            "v111.add(itemWithTitle: v115)",
+            "}",
+        ],
+        "{texts:?}"
+    );
+    // The dropped flags-word binding's origins stay cited on the call line;
+    // every original instruction stays cited.
+    let mut cited = vec![false; 6];
+    for token in lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    assert_eq!(cited, vec![true; 6]);
+    // Negative cases: one branch pair that does not decode keeps the whole
+    // pair untouched; a bound flags word used elsewhere is not folded.
+    let (mut origins, mut lines) = build();
+    lines[4].text = format!(
+        "    let v115 = String._bridgeToObjectiveC((v113 ? {WIDGET_LOW} : UInt64(v112 ? {SETUP_LOW} : 0x0000000000000000)), v114)"
+    );
+    let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    fold_small_string_words(&mut lines, &mut origins);
+    let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    assert_eq!(after, before);
+    let (mut origins, mut lines) = build();
+    lines.insert(
+        5,
+        source_line("    let v116 = v114 + 1", &[("v114", TokenKind::Local, o(5))]),
+    );
+    let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    fold_small_string_words(&mut lines, &mut origins);
+    let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    assert_eq!(after, before);
+    // A condition mismatch between the two conditionals is not folded.
+    let (mut origins, mut lines) = build();
+    lines[4].text = format!(
+        "    let v115 = String._bridgeToObjectiveC((v113 ? {WIDGET_LOW} : UInt64(v111 ? {SETUP_LOW} : {FIXTURE_LOW})), v114)"
+    );
+    let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    fold_small_string_words(&mut lines, &mut origins);
+    let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn small_string_conditionals_parse_pair_and_render() {
+    // The conditional tree decoder: same conditions in the same shape,
+    // branch pairs decoded by `small_string_pair`, nested branches
+    // parenthesized on render, `UInt64(...)` emitter casts around nested
+    // conditionals dropped.
+    let low = conditional_parse(
+        "v113 ? 0x0065727574786946 : UInt64(v112 ? 0x0000007075746553 : 0x0000746567646957)",
+    )
+    .expect("low conditional");
+    let high = conditional_parse(
+        "v113 ? 0xe700000000000000 : UInt64(v112 ? 0xe500000000000000 : 0xe600000000000000)",
+    )
+    .expect("high conditional");
+    assert!(low.same_conditions(&high));
+    let decoded = low.decode_pairs(&high).expect("every branch pair decodes");
+    assert_eq!(decoded.render(), "v113 ? \"Fixture\" : (v112 ? \"Setup\" : \"Widget\")");
+    // A different condition shape does not pair.
+    let other = conditional_parse("v113 ? 0x1 : 0x2").expect("simple conditional");
+    assert!(!other.same_conditions(&high));
+    assert!(other.decode_pairs(&high).is_none());
+    // A condition mismatch at the same shape does not pair.
+    let swapped = conditional_parse(
+        "v111 ? 0xe700000000000000 : UInt64(v112 ? 0xe500000000000000 : 0xe600000000000000)",
+    )
+    .expect("swapped conditional");
+    assert!(!low.same_conditions(&swapped));
+    // The two-branch form (no nested conditional).
+    let two_low = conditional_parse("v113 ? 0x0065727574786946 : 0x0000007075746553").expect("two");
+    let two_high = conditional_parse("v113 ? 0xe700000000000000 : 0xe500000000000000").expect("two");
+    assert_eq!(
+        two_low.decode_pairs(&two_high).expect("decodes").render(),
+        "v113 ? \"Fixture\" : \"Setup\""
+    );
+    // A non-small-string branch pair fails to decode.
+    let bad_high = conditional_parse("v113 ? 0x0000000000000000 : 0x0000000000000000").expect("two");
+    assert!(two_low.decode_pairs(&bad_high).is_none());
+    // A branch that is not a word literal or a conditional is not parsed.
+    assert!(conditional_parse("v113 ? foo(v1) : 0x1").is_none());
+    assert!(conditional_parse("v113 ? 0x1").is_none());
+}
+
+#[test]
+fn small_string_conditional_inline_arguments_fold_in_place() {
+    // Both word conditionals written inline in the bridge call: the text
+    // word becomes the rendered tree, the flags word's argument is dropped,
+    // later arguments stay.
+    const FIXTURE_LOW: &str = "0x0065727574786946";
+    const FIXTURE_HIGH: &str = "0xe700000000000000";
+    const SETUP_LOW: &str = "0x0000007075746553";
+    const SETUP_HIGH: &str = "0xe500000000000000";
+    let o = |instruction: u32| instruction + 1;
+    let mut origins = OriginTable::new();
+    for instruction in 0..3 {
+        origins.single(instruction);
+    }
+    let mut lines = vec![
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            &format!(
+                "    let v113 = String._bridgeToObjectiveC(v110 ? {FIXTURE_LOW} : {SETUP_LOW}, v110 ? {FIXTURE_HIGH} : {SETUP_HIGH}, self)"
+            ),
+            &[("bridgeToObjectiveC", TokenKind::Function, o(1))],
+        ),
+        source_line("}", &[]),
+    ];
+    fold_small_string_words(&mut lines, &mut origins);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod() {",
+            "let v113 = String._bridgeToObjectiveC(v110 ? \"Fixture\" : \"Setup\", self)",
+            "}",
+        ],
+        "{texts:?}"
+    );
+    let mut cited = vec![false; 2];
+    for token in lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    assert_eq!(cited, vec![true, true]);
+    // Negative: different conditions in the two inline conditionals leave
+    // the line untouched.
+    let mut origins = OriginTable::new();
+    for instruction in 0..3 {
+        origins.single(instruction);
+    }
+    let mut lines = vec![
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            &format!(
+                "    let v113 = String._bridgeToObjectiveC(v110 ? {FIXTURE_LOW} : {SETUP_LOW}, v111 ? {FIXTURE_HIGH} : {SETUP_HIGH})"
+            ),
+            &[("bridgeToObjectiveC", TokenKind::Function, o(1))],
+        ),
+        source_line("}", &[]),
+    ];
+    let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    fold_small_string_words(&mut lines, &mut origins);
+    let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn small_string_conditional_reversed_arguments_and_bound_text_word() {
+    // Both words bound, the text word the call's second argument (reversed
+    // order): the text word's binding line is rendered, the flags word's
+    // binding line drops, and the call takes the rendered tree for the text
+    // word and its trailing arguments.
+    const FIXTURE_LOW: &str = "0x0065727574786946";
+    const FIXTURE_HIGH: &str = "0xe700000000000000";
+    const SETUP_LOW: &str = "0x0000007075746553";
+    const SETUP_HIGH: &str = "0xe500000000000000";
+    let o = |instruction: u32| instruction + 1;
+    let mut origins = OriginTable::new();
+    for instruction in 0..5 {
+        origins.single(instruction);
+    }
+    let mut lines = vec![
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            &format!("    let v114 = v113 ? {SETUP_HIGH} : {FIXTURE_HIGH}"),
+            &[("v114", TokenKind::Local, o(1))],
+        ),
+        source_line(
+            &format!("    let v115 = v113 ? {SETUP_LOW} : {FIXTURE_LOW}"),
+            &[("v115", TokenKind::Local, o(2))],
+        ),
+        source_line(
+            "    let v116 = String._bridgeToObjectiveC(v114, v115, self)",
+            &[("bridgeToObjectiveC", TokenKind::Function, o(3))],
+        ),
+        source_line("}", &[]),
+    ];
+    fold_small_string_words(&mut lines, &mut origins);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod() {",
+            "let v115 = v113 ? \"Setup\" : \"Fixture\"",
+            "let v116 = String._bridgeToObjectiveC(v115, self)",
+            "}",
+        ],
+        "{texts:?}"
+    );
+    let mut cited = vec![false; 4];
+    for token in lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    assert_eq!(cited, vec![true, true, true, true]);
+}
