@@ -1899,3 +1899,141 @@ fn truncated_printed_witness_names_use_the_type_columns_not_the_last_column() {
         assert_eq!(decoded.kind, SwiftCallKind::WitnessTableAccessor, "{written}");
     }
 }
+
+#[test]
+fn printed_protocol_witness_thunk_names_entity_and_conformance() {
+    // `[merged ]protocol witness for FixtureApp.FixtureProto.run(value: Swift.Int) -> () in conformance FixtureApp.Entry : FixtureApp.FixtureProto in FixtureApp`
+    // flattened by c_identifier.
+    let merged = call(
+        "merged_protocol_witness_for_FixtureApp_FixtureProto_run_value_Swift_Int_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp",
+    );
+    assert_eq!(merged.kind, SwiftCallKind::Thunk);
+    assert!(merged.is_thunk);
+    assert_eq!(merged.receiver_kind, ReceiverKind::Static);
+    assert!(merged.is_static);
+    assert_eq!(merged.module, "FixtureApp");
+    assert_eq!(merged.owner.as_deref(), Some("FixtureProto"));
+    assert_eq!(merged.member, "run.witness");
+    assert_eq!(merged.path, "FixtureProto.run.witness");
+    assert_eq!(merged.call_display, "FixtureProto.run.witness");
+    assert!(merged.labels.is_empty());
+    assert!(
+        merged
+            .evidence
+            .contains("conformance `FixtureApp.Entry : FixtureApp.FixtureProto in FixtureApp`"),
+        "{}",
+        merged.evidence
+    );
+    assert!(
+        merged
+            .evidence
+            .contains("printed signature columns `value_Swift_Int`"),
+        "{}",
+        merged.evidence
+    );
+
+    let plain = call(
+        "protocol_witness_for_FixtureApp_FixtureProto_run_value_Swift_Int_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp",
+    );
+    assert_eq!(plain.path, merged.path);
+    assert_eq!(plain.owner, merged.owner);
+    assert_eq!(plain.module, merged.module);
+
+    // A printed name truncated before `_in_conformance_` (the 160-byte
+    // c_identifier bound) still names the witness entity.
+    let truncated = call("protocol_witness_for_FixtureApp_FixtureProto_run_value_Swift_Int");
+    assert_eq!(truncated.path, "FixtureProto.run.witness");
+    assert_eq!(truncated.owner.as_deref(), Some("FixtureProto"));
+    assert!(!truncated.evidence.contains("conformance"));
+
+    // A Clang-imported class conformance
+    // (`__C.FixtureClass : Swift.Hashable in __C_Synthesized`).
+    let objc = call(
+        "merged_protocol_witness_for_Swift_Hashable_hash_into_inout_Swift_Hasher_in_conformance___C_FixtureClass_Swift_Hashable_in___C_Synthesized",
+    );
+    assert_eq!(objc.path, "Hashable.hash.witness");
+    assert_eq!(objc.owner.as_deref(), Some("Hashable"));
+    assert_eq!(objc.member, "hash.witness");
+    assert_eq!(objc.module, "Swift");
+    assert!(
+        objc.evidence
+            .contains("conformance `FixtureClass : Swift.Hashable in __C_Synthesized`"),
+        "{}",
+        objc.evidence
+    );
+
+    // Nested context columns.
+    let nested = call(
+        "merged_protocol_witness_for_FixtureApp_Outer_Inner_run_value_Swift_Int_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp",
+    );
+    assert_eq!(nested.path, "Outer.Inner.run.witness");
+    assert_eq!(nested.owner.as_deref(), Some("Outer.Inner"));
+    assert_eq!(nested.member, "run.witness");
+
+    // Malformed names stay unclaimed.
+    assert!(swift_call_name("protocol_witness_for_").is_none());
+    assert!(swift_call_name("merged_protocol_witness_for_").is_none());
+    assert!(swift_call_name("protocol_witness_for_FixtureApp").is_none());
+}
+
+#[test]
+fn demangled_protocol_witness_thunk_text_names_entity_and_conformance() {
+    let text = "merged protocol witness for FixtureApp.FixtureProto.run(value: Swift.Int) -> () in conformance FixtureApp.Entry : FixtureApp.FixtureProto in FixtureApp";
+    let decoded =
+        super::swift_runtime::witness_text_call(text, text, text).expect("witness thunk text");
+    assert_eq!(decoded.path, "FixtureProto.run.witness");
+    assert_eq!(decoded.kind, SwiftCallKind::Thunk);
+    assert!(decoded.is_thunk);
+    assert!(decoded.is_static);
+    assert_eq!(decoded.module, "FixtureApp");
+    assert_eq!(decoded.owner.as_deref(), Some("FixtureProto"));
+    assert_eq!(decoded.member, "run.witness");
+    assert!(
+        decoded.evidence.contains("merged protocol witness thunk"),
+        "{}",
+        decoded.evidence
+    );
+    assert!(
+        decoded
+            .evidence
+            .contains("conformance `FixtureApp.Entry : FixtureApp.FixtureProto in FixtureApp`"),
+        "{}",
+        decoded.evidence
+    );
+    assert!(
+        decoded
+            .evidence
+            .contains("signature `(value: Swift.Int) -> ()`"),
+        "{}",
+        decoded.evidence
+    );
+
+    let objc = "merged protocol witness for Swift.Hashable.hash(into: inout Swift.Hasher) -> () in conformance __C.FixtureClass : Swift.Hashable in __C_Synthesized";
+    let decoded =
+        super::swift_runtime::witness_text_call(objc, objc, objc).expect("objc witness thunk text");
+    assert_eq!(decoded.path, "Hashable.hash.witness");
+    assert_eq!(decoded.module, "Swift");
+    assert_eq!(decoded.owner.as_deref(), Some("Hashable"));
+    assert!(
+        decoded
+            .evidence
+            .contains("conformance `FixtureClass : Hashable in __C_Synthesized`"),
+        "{}",
+        decoded.evidence
+    );
+
+    // The raw witness-thunk mangling (`...TW`: `protocol witness for ...
+    // in conformance ...`) demangles to the same entity form.
+    let raw = call("$s10FixtureKit5PanelCAA5ThingA2aDP02doD0yyFTW");
+    assert_eq!(raw.path, "Thing.doThing.witness");
+    assert_eq!(raw.kind, SwiftCallKind::Thunk);
+    assert!(raw.is_thunk);
+    assert_eq!(raw.module, "FixtureKit");
+    assert_eq!(raw.owner.as_deref(), Some("Thing"));
+    assert_eq!(raw.member, "doThing.witness");
+    assert!(
+        raw.evidence.contains("signature `() -> ()`"),
+        "{}",
+        raw.evidence
+    );
+}

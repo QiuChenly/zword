@@ -1641,6 +1641,11 @@ pub fn swift_call_name(symbol_or_display: &str) -> Option<SwiftCallName> {
     if input.starts_with("type_metadata_for_") {
         return type_metadata_call(input);
     }
+    if input.starts_with("protocol_witness_for_")
+        || input.starts_with("merged_protocol_witness_for_")
+    {
+        return printed_protocol_witness_call(input);
+    }
     let witness_stem = input.strip_prefix("merged_").unwrap_or(input);
     if witness_stem.starts_with("lazy_protocol_witness_table_accessor_for_type_")
         || witness_stem.starts_with("lazy_protocol_witness_table_cache_variable_for_type_")
@@ -2050,7 +2055,11 @@ fn printed_witness_value_parts(rest: &str) -> (String, Option<String>) {
     let Some((before, _module)) = rest.rsplit_once("_in_") else {
         return (rest.to_owned(), None);
     };
-    let columns: Vec<&str> = before
+    // `__C_Class` is the Clang-imported Objective-C class `Class`
+    // (`__C` is the ObjC module marker, not a Swift module column).
+    let clang_type = before.starts_with("__C_");
+    let columns_source = before.strip_prefix("__C_").unwrap_or(before);
+    let columns: Vec<&str> = columns_source
         .split('_')
         .filter(|column| !column.is_empty())
         .collect();
@@ -2074,6 +2083,171 @@ fn printed_witness_value_parts(rest: &str) -> (String, Option<String>) {
         }
     }
     (before.to_owned(), None)
+}
+
+/// Build the readable name of a protocol witness thunk: the witnessed
+/// protocol requirement (`FixtureProto.run`) plus the `.witness` tag the
+/// name layer gives a witness symbol (`Thing.doThing.witness`). The
+/// conformance and signature are stated in `evidence` only.
+fn protocol_witness_name(
+    entity_path: &str,
+    module: &str,
+    evidence: &str,
+    demangled: Option<String>,
+) -> Option<SwiftCallName> {
+    let (owner, member) = entity_path.rsplit_once('.')?;
+    if owner.is_empty() || member.is_empty() {
+        return None;
+    }
+    let path = format!("{entity_path}.witness");
+    Some(SwiftCallName {
+        receiver_kind: ReceiverKind::Static,
+        call_display: path.clone(),
+        path,
+        evidence: evidence.to_owned(),
+        module: module.to_owned(),
+        extension_module: None,
+        owner: Some(owner.to_owned()),
+        member: format!("{member}.witness"),
+        labels: Vec::new(),
+        kind: SwiftCallKind::Thunk,
+        is_static: true,
+        is_thunk: true,
+        demangled,
+    })
+}
+
+/// Decode a printed protocol witness thunk identifier: the flattened
+/// `c_identifier` of `[merged ]protocol witness for <Sig> in conformance
+/// <Type> : <Protocol> in <Module>`, e.g.
+/// `merged_protocol_witness_for_FixtureApp_FixtureProto_run_value_Swift_Int_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp`
+/// → `FixtureProto.run.witness`.
+///
+/// The entity columns are the leading module column, the upper-case
+/// type/context columns and the lower-case member column; the columns
+/// after the member are the flattened parameter types and are kept in the
+/// evidence (`printed signature columns \`…\``). A printed name truncated
+/// before `_in_conformance_` (the `c_identifier` 160-byte bound) still
+/// names the witness entity. The conformance columns are decoded by
+/// [`printed_conformance_text`] for the evidence.
+fn printed_protocol_witness_call(name: &str) -> Option<SwiftCallName> {
+    let (merged, rest) = match name.strip_prefix("merged_") {
+        Some(rest) => (true, rest),
+        None => (false, name),
+    };
+    let rest = rest.strip_prefix("protocol_witness_for_")?;
+    let (entity_part, conformance_part) = match rest.split_once("_in_conformance_") {
+        Some((entity, conformance)) => (entity, Some(conformance)),
+        None => (rest, None),
+    };
+    let columns: Vec<&str> = entity_part
+        .split('_')
+        .filter(|column| !column.is_empty())
+        .collect();
+    if columns.is_empty() {
+        return None;
+    }
+    let (module, context, member_index) = if columns.len() >= 3
+        && is_printed_column(columns[0])
+        && is_printed_type_segment(columns[1])
+    {
+        let mut index = 1usize;
+        let mut context = Vec::new();
+        while index < columns.len() && is_printed_type_segment(columns[index]) {
+            context.push(columns[index]);
+            index += 1;
+        }
+        if context.is_empty() || index >= columns.len() {
+            return None;
+        }
+        (columns[0].to_owned(), context, index)
+    } else if columns.len() >= 2
+        && is_printed_type_segment(columns[0])
+        && columns[1].starts_with(|ch: char| ch.is_ascii_lowercase())
+    {
+        (String::new(), vec![columns[0]], 1)
+    } else {
+        return None;
+    };
+    let member = columns[member_index];
+    if !member.starts_with(|ch: char| ch.is_ascii_lowercase())
+        || !member
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    let entity_path = format!("{}.{member}", context.join("."));
+    let signature = columns[member_index + 1..].join("_");
+    let conformance = conformance_part.and_then(printed_conformance_text);
+    let mut evidence = format!(
+        "printed {}protocol witness thunk `{name}`: entity `{entity_path}`",
+        if merged { "merged " } else { "" }
+    );
+    if !signature.is_empty() {
+        evidence.push_str(&format!(", printed signature columns `{signature}`"));
+    }
+    if let Some(conformance) = &conformance {
+        evidence.push_str(&format!(", conformance `{conformance}`"));
+    }
+    protocol_witness_name(&entity_path, &module, &evidence, None)
+}
+
+/// The conformance of a printed protocol witness thunk
+/// (`<Type columns>_<Protocol columns>_in_<Module>`, e.g.
+/// `__C_FixtureClass_Swift_Hashable_in___C_Synthesized`) as a readable
+/// `Type : Protocol in Module` note for the evidence.
+fn printed_conformance_text(part: &str) -> Option<String> {
+    let part = part.trim_end_matches('_');
+    if part.is_empty() {
+        return None;
+    }
+    let (before, module) = match part.rsplit_once("_in_") {
+        Some((before, module)) if is_printed_column(module) => (before, Some(module)),
+        _ => (part, None),
+    };
+    // `__C_Class` is the Clang-imported Objective-C class `Class`
+    // (`__C` is the ObjC module marker, not a Swift module column).
+    let clang_type = before.starts_with("__C_");
+    let columns_source = before.strip_prefix("__C_").unwrap_or(before);
+    let columns: Vec<&str> = columns_source
+        .split('_')
+        .filter(|column| !column.is_empty())
+        .collect();
+    if columns.len() >= 3 {
+        let last = columns[columns.len() - 1];
+        let protocol_module = columns[columns.len() - 2];
+        let protocol_like = last.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && last
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        let container_needs_argument = columns.len() >= 4
+            && stdlib_container_arity(columns[columns.len() - 3]).is_some();
+        if protocol_like
+            && !container_needs_argument
+            && (is_known_module_column(protocol_module) || protocol_module == columns[0])
+        {
+            let type_columns = &columns[..columns.len() - 2];
+            let protocol_columns = &columns[columns.len() - 2..];
+            let typed = type_columns.join("_");
+            let ty = printed_type_path(&typed)?;
+            let ty = if clang_type {
+                ty.strip_prefix("C.").map(str::to_owned).unwrap_or(ty)
+            } else {
+                ty
+            };
+            let protocol = printed_type_path(&protocol_columns.join("_"))?;
+            return Some(match module {
+                Some(module) => format!("{ty} : {protocol} in {module}"),
+                None => format!("{ty} : {protocol}"),
+            });
+        }
+    }
+    let ty = printed_type_path(before)?;
+    Some(match module {
+        Some(module) => format!("{ty} in {module}"),
+        None => ty,
+    })
 }
 
 fn witness_table_call(name: &str) -> Option<SwiftCallName> {
@@ -3422,6 +3596,9 @@ pub(crate) fn witness_text_call(text: &str, raw: &str, shown: &str) -> Option<Sw
             break;
         }
     }
+    if let Some(after) = rest.strip_prefix("protocol witness for ") {
+        return demangled_protocol_witness_call(after, merged, text, raw, shown);
+    }
     let prefixes = [
         (
             WitnessText::Accessor,
@@ -3572,6 +3749,78 @@ fn conformance_protocol_name(text: &str) -> Option<(String, Option<String>)> {
     let display = witness_type_display(&strip_objc_module(protocol_text));
     let declaring = declaring.filter(|module| is_printed_column(module)).map(str::to_owned);
     Some((display, declaring))
+}
+
+/// Decode the demangled text of a protocol witness thunk: `protocol
+/// witness for <Entity>(types) -> result in conformance <Type> : <Protocol>
+/// in <Module>` (with the `merged ` / `static ` prefix already stripped by
+/// the caller). `FixtureKit.Thing.doThing() -> () in conformance
+/// FixtureKit.Panel : FixtureKit.Thing in FixtureKit` →
+/// `Thing.doThing.witness`.
+fn demangled_protocol_witness_call(
+    rest: &str,
+    merged: bool,
+    text: &str,
+    raw: &str,
+    shown: &str,
+) -> Option<SwiftCallName> {
+    let split = top_level_word(rest, " in conformance ")?;
+    let entity_text = rest[..split].trim();
+    let conformance = rest[split + " in conformance ".len()..].trim();
+    let open = parameter_list_open(entity_text)?;
+    let qualified = entity_text[..open].trim();
+    let signature = entity_text[open..].trim();
+    let parts: Vec<&str> = qualified.split('.').collect();
+    if parts.len() < 2
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !is_printed_column(part))
+    {
+        return None;
+    }
+    let (module, entity_path) = if parts.len() >= 3 {
+        (parts[0].to_owned(), parts[1..].join("."))
+    } else {
+        (String::new(), parts.join("."))
+    };
+    let conformance_note = demangled_conformance_note(conformance);
+    let mut evidence = format!(
+        "raw Swift symbol `{shown}`: demangled {}protocol witness thunk `{text}`: entity `{entity_path}`",
+        if merged { "merged " } else { "" }
+    );
+    if !signature.is_empty() {
+        evidence.push_str(&format!(", signature `{signature}`"));
+    }
+    if let Some(conformance) = &conformance_note {
+        evidence.push_str(&format!(", conformance `{conformance}`"));
+    }
+    if shown != raw {
+        evidence.push_str(&format!(" (printed `$` as `_`: `{raw}`)"));
+    }
+    protocol_witness_name(&entity_path, &module, &evidence, Some(text.to_owned()))
+}
+
+/// The conformance of a demangled protocol witness thunk
+/// (`FixtureApp.Entry : FixtureApp.FixtureProto in FixtureApp`) as a
+/// readable `Type : Protocol in Module` note.
+fn demangled_conformance_note(text: &str) -> Option<String> {
+    let (head, tail) = text.split_once(" : ")?;
+    let ty = witness_type_display(&strip_objc_module(head.trim()));
+    let tail = tail.trim();
+    let (protocol_text, declaring) = match top_level_word(tail, " in ") {
+        Some(at) => (&tail[..at], Some(tail[at + " in ".len()..].trim())),
+        None => (tail, None),
+    };
+    let protocol = witness_type_display(&strip_objc_module(protocol_text.trim()));
+    if ty.is_empty() || protocol.is_empty() {
+        return None;
+    }
+    Some(
+        match declaring.filter(|module| is_printed_column(module)) {
+            Some(module) => format!("{ty} : {protocol} in {module}"),
+            None => format!("{ty} : {protocol}"),
+        },
+    )
 }
 
 /// Whether a demangled type text spells one of its generic arguments with
