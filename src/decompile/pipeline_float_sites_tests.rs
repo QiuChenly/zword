@@ -1,5 +1,5 @@
-//! Floating-point argument sites of an AAPCS64 selector stub under the
-//! Objective-C source layer (semantic row 83).
+//! Floating-point argument sites of selector stubs and direct message sends
+//! under the Objective-C source layer (semantic row 83).
 //!
 //! A Mach-O AArch64 graph selects row 83 with `PassSet::OBJC_SOURCE`
 //! (`profile::current()`). The builder lists the V0 to V7 argument
@@ -131,6 +131,25 @@ fn load_double_into(root: &str, base: &str, displacement: i64) -> Effect {
             value: Box::new(Value::Read {
                 location: Box::new(crate::ir::Location::Memory {
                     address: based(base, displacement),
+                    bits: 64,
+                }),
+            }),
+            bits: 128,
+            signed: false,
+        },
+        zero_extend_upper: false,
+    }
+}
+
+/// `movsd xmmN, [absolute]`: a RIP-relative literal-pool load, the
+/// 64-bit memory value zero-extended into the whole 128-bit register.
+fn load_double_absolute(root: &str, address: u64) -> Effect {
+    Effect::Write {
+        destination: location(root, 0, 128),
+        value: Value::Extend {
+            value: Box::new(Value::Read {
+                location: Box::new(crate::ir::Location::Memory {
+                    address: absolute(address),
                     bits: 64,
                 }),
             }),
@@ -1086,4 +1105,67 @@ fn x64_direct_call_site_lists_result_registers_of_the_previous_send() {
             .any(|root| root == "xmm0" || root == "xmm1"),
         "{old_roots:?}"
     );
+}
+
+#[test]
+fn x64_direct_send_lists_literal_pool_and_memory_load_float_arguments() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // mov rsi, [SEL_CONVERT]; mov rdi, r12;
+    // movsd xmm0, [literal]; movsd xmm1, [rbp-0x30];
+    // call objc_msgSend (convertPoint:fromView:); ret.
+    // A RIP-relative literal-pool double and a stack reload both write
+    // their XMM register in the 128-bit form the builder lists.
+    let literal = 0x2000;
+    let effects = || {
+        vec![
+            load_selector_slot("rsi", SEL_CONVERT),
+            write("rdi", read("r12")),
+            load_double_absolute("xmm0", literal),
+            load_double_into("xmm1", "rbp", -0x30),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let (before, source) = profiles_for("x86_64");
+    let run = |profile| run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+    for profile in [before, source] {
+        let output = run(profile);
+        assert!(output.fallback.is_none());
+        let function = output.ssa.hir().expect("native HIR");
+        let roots = call_site_arg_roots_at(function, 0x1010);
+        for root in ["rdi", "rsi", "xmm0", "xmm1"] {
+            assert!(roots.iter().any(|known| known == root), "{root}: {roots:?}");
+        }
+        let floats: Vec<_> = roots
+            .iter()
+            .filter(|root| root.starts_with("xmm"))
+            .collect();
+        assert_eq!(floats, ["xmm0", "xmm1"]);
+    }
+}
+
+#[test]
+fn x64_direct_send_without_float_writes_lists_no_float_argument() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // The same direct send with no XMM definition before it: the entry
+    // values alone are not listed as candidate float arguments.
+    let effects = || {
+        vec![
+            load_selector_slot("rsi", SEL_CONVERT),
+            write("rdi", read("r12")),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let (before, source) = profiles_for("x86_64");
+    for profile in [before, source] {
+        let output = run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+        assert!(output.fallback.is_none());
+        let function = output.ssa.hir().expect("native HIR");
+        let roots = call_site_arg_roots_at(function, 0x1008);
+        assert!(
+            !roots.iter().any(|root| root.starts_with("xmm")),
+            "{roots:?}"
+        );
+    }
 }

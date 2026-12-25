@@ -2570,4 +2570,32 @@ mod tests {
             .collect();
         assert_eq!(origins, [(0x100a, 0, WRITTEN), (0x100a, 1, WRITTEN)]);
     }
+
+    #[test]
+    fn sysv_rip_relative_literal_loads_are_written_float_argument_sites() {
+        // movsd xmm0, [rip+0x10]; movsd xmm1, [rip+0x10]; call; ret.
+        // A RIP-relative literal-pool load has the same 128-bit Extend of
+        // a 64-bit memory read as a frame-slot load: a WRITTEN site.
+        let ir = lifted(&[
+            &[0xf2, 0x0f, 0x10, 0x05, 0x10, 0, 0, 0],
+            &[0xf2, 0x0f, 0x10, 0x0d, 0x10, 0, 0, 0],
+            CALL,
+            RET,
+        ]);
+        let found = sites(&ir, FloatConvention::SysVAmd64);
+        assert_eq!(found.arguments, BTreeMap::from([(0x1010, 0b11)]));
+        assert!(found.spare.is_empty());
+        let entries = hidden(
+            &ir,
+            &Sites::NONE,
+            FloatConvention::SysVAmd64,
+            Observed::EntryAndResults,
+        );
+        let origins: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == IssueKind::FloatCallArgumentNotRendered)
+            .map(|entry| (entry.site, entry.register, entry.origins))
+            .collect();
+        assert_eq!(origins, [(0x1010, 0, WRITTEN), (0x1010, 1, WRITTEN)]);
+    }
 }

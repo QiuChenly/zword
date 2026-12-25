@@ -6,7 +6,10 @@
 //! Swift source has no such unnamed slot: the reload is a use of the spilled
 //! value. The slot key is the whitespace-free address including the stack
 //! base and the width in bytes (`rsp-0x68`/8, `sp-0xb0`/16); neighbouring
-//! words do not overlap. A stored value may be spelled by a plain local
+//! words do not overlap. A pointer-typed dereference
+//! (`*(uint64_t **)(rsp - 0x60)`, a stored pointer read back) has the
+//! pointer width (8 bytes) rather than the base type's width. A stored
+//! value may be spelled by a plain local
 //! (`vN`), a bare entry register (`x0`, `rdi`, `r13`, `x20`; every register
 //! name denotes its entry value and never changes), a width-matching cast
 //! of one (`(uint64_t)v10`), or a side-effect-free expression: identifier
@@ -1141,7 +1144,6 @@ fn strip_c_comments(text: &str) -> String {
                 rest = &rest[start + 2 + end + 2..];
                 out.push(' ');
             } else {
-                rest = "";
                 break;
             }
         } else {
@@ -1523,7 +1525,9 @@ fn preceded_by_bare_control(lines: &[SourceLine], index: usize) -> bool {
 /// A stack-slot dereference `*(uint64_t*)(rsp - 0x68)` or
 /// `*(uint128_t *)(sp - 0xb0)` at the start of `text`: the slot text,
 /// whitespace-free key, stack base, negative byte offset and width (bytes),
-/// plus the bytes consumed.
+/// plus the bytes consumed. A pointer-typed dereference
+/// (`*(uint64_t **)(rsp - 0x60)`, reading a stored pointer) has pointer
+/// width (8 bytes on x86_64/AArch64) rather than the base type's width.
 struct ParsedDeref {
     slot: String,
     key: String,
@@ -1533,10 +1537,14 @@ struct ParsedDeref {
     len: usize,
 }
 
+/// Width in bytes of a pointer on the stack bases this pass handles
+/// (x86_64 `rsp`, AArch64 `sp`).
+const POINTER_WIDTH: u8 = 8;
+
 fn parse_slot_deref(text: &str) -> Option<ParsedDeref> {
     let rest = text.strip_prefix("*(uint")?;
     let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    let width = match &rest[..digits_len] {
+    let scalar_width = match &rest[..digits_len] {
         "128" => 16,
         "64" => 8,
         "32" => 4,
@@ -1545,9 +1553,25 @@ fn parse_slot_deref(text: &str) -> Option<ParsedDeref> {
         _ => return None,
     };
     let after_type = rest[digits_len..].strip_prefix("_t")?;
-    let after_star = after_type
-        .strip_prefix("*)")
-        .or_else(|| after_type.strip_prefix(" *)"))?;
+    // One star reads the scalar; two or more read a stored pointer (pointer
+    // width regardless of the base type). Whitespace may sit between the
+    // base type, the stars and the closing parenthesis.
+    let mut cursor = after_type;
+    let mut stars = 0usize;
+    loop {
+        cursor = cursor.trim_start_matches([' ', '\t']);
+        let Some(rest) = cursor.strip_prefix('*') else {
+            break;
+        };
+        stars += 1;
+        cursor = rest;
+    }
+    let width = match stars {
+        1 => scalar_width,
+        2.. => POINTER_WIDTH,
+        _ => return None,
+    };
+    let after_star = cursor.trim_start_matches([' ', '\t']).strip_prefix(')')?;
     if !after_star.starts_with('(') {
         return None;
     }
