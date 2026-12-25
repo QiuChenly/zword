@@ -16,17 +16,23 @@ use crate::decompile::ssa_build::tests::{
 };
 use crate::ir::{AARCH64_PE_GAPS_IR_SCHEMA_VERSION, ControlTarget, Value};
 
-/// The selector stub's address and the Double 14.0 bit pattern an
-/// `fmov d0, #14.0` writes.
+/// The selector stub's address, a second callee that clobbers the argument
+/// registers, and the Double 14.0 bit pattern an `fmov d0, #14.0` writes.
 const STUB: u64 = 0x9000;
+const OTHER: u64 = 0x9100;
 const FOURTEEN: u64 = 0x402c_0000_0000_0000;
 
-/// A callee source naming only the selector stub at `STUB`.
+/// A callee source naming the selector stub at `STUB` and a plain callee
+/// at `OTHER`.
 struct NamedStub(&'static str);
 
 impl CalleeSource for NamedStub {
     fn name(&self, address: u64) -> Option<String> {
-        (address == STUB).then(|| self.0.to_owned())
+        match address {
+            STUB => Some(self.0.to_owned()),
+            OTHER => Some("other".to_owned()),
+            _ => None,
+        }
     }
 }
 
@@ -65,13 +71,21 @@ fn fmov_double(root: &str, bits: u64) -> Effect {
     }
 }
 
-fn call_stub() -> Effect {
+fn call_to(address: u64) -> Effect {
     Effect::AbiCall {
-        target: ControlTarget::Direct { address: STUB },
+        target: ControlTarget::Direct { address },
         convention: CallConvention::Aapcs64,
         link_address: None,
         go_evidence: None,
     }
+}
+
+fn call_stub() -> Effect {
+    call_to(STUB)
+}
+
+fn call_other() -> Effect {
+    call_to(OTHER)
 }
 
 fn register_return() -> Effect {
@@ -339,6 +353,109 @@ fn without_a_written_argument_float_register_the_selector_stub_lists_none() {
             !line.contains("/*v0*/")
                 && !line.contains("/*double*/")
                 && !line.contains("0x402c000000000000"),
+            "{label}: {printed}"
+        );
+    }
+}
+
+#[test]
+fn an_aarch64_float_argument_candidate_is_the_low_lane_not_the_whole_insert() {
+    let callees = NamedStub("objc_msgSend_setRowSpacing");
+    let (_, source) = profiles();
+    // A call clobbers V0 to V7 and leaves V8's high half unknown while its
+    // low half survives (`Insert { lo: 0, into: unknown_v8, .. }`). A full
+    // copy `v0 = v8` and a scalar write into V0's low 64 bits build a
+    // second Insert over it; simplification collapses the pair into one
+    // Insert whose upper half is the V8 unknown. The selector stub's float
+    // argument is the low scalar lane, never that 128-bit Insert.
+    let effects = |low: Value| {
+        vec![
+            call_other(),
+            Effect::Write {
+                destination: location("v0", 0, 128),
+                value: Value::Read {
+                    location: Box::new(location("v8", 0, 128)),
+                },
+                zero_extend_upper: false,
+            },
+            Effect::Write {
+                destination: location("v0", 0, 64),
+                value: low,
+                zero_extend_upper: false,
+            },
+            write("x0", read("x20")),
+            call_stub(),
+            register_return(),
+        ]
+    };
+    for (label, low, lane, expected) in [
+        (
+            "constant low lane",
+            constant(FOURTEEN),
+            calls::FloatLane::Register,
+            "/*v0*/ 0x402c000000000000",
+        ),
+        (
+            "register low lane",
+            Value::Read {
+                location: Box::new(location("x21", 0, 64)),
+            },
+            calls::FloatLane::Double,
+            "/*double*/ x21",
+        ),
+    ] {
+        let output = run_pipeline(program(effects(low)), source, &callees);
+        assert!(output.fallback.is_none(), "{label}");
+        let function = output.ssa.hir().expect("native HIR");
+        let site = function
+            .values
+            .iter()
+            .find_map(|value| match &value.op {
+                Op::Call(site)
+                    if matches!(site.target, Target::Direct { address } if address == STUB) =>
+                {
+                    Some(site)
+                }
+                _ => None,
+            })
+            .expect("stub call site");
+        let candidate = site
+            .args
+            .iter()
+            .find(|arg| {
+                matches!(arg.loc, hir::ArgLoc::Register(var)
+                    if function.var_name(var) == "v0")
+            })
+            .expect("v0 candidate");
+        let value = function.value(candidate.value);
+        assert_eq!(value.bits, 128, "{label}: {:?}", value.op);
+        let scalar = match &value.op {
+            Op::Const(constant) => constant.get() == u128::from(FOURTEEN),
+            Op::Ext { signed: false, v } => {
+                matches!(&function.value(*v).op, Op::LiveIn(var) if function.var_name(*var) == "x21")
+            }
+            _ => false,
+        };
+        assert!(scalar, "{label}: {:?}", value.op);
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let stub = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_setRowSpacing"))
+            })
+            .expect("stub recovered");
+        assert_eq!(recovered_places(function, stub), ["x0", "v0"], "{label}");
+        let float = stub.args.last().expect("float argument");
+        assert_eq!(float.float, Some(lane), "{label}");
+        let printed = output.decompilation.text();
+        let line = stub_line(&printed);
+        assert!(line.contains(expected), "{label}: {printed}");
+        assert!(
+            !printed.contains("__insert64_into128_at0") && !printed.contains("unknown_"),
             "{label}: {printed}"
         );
     }

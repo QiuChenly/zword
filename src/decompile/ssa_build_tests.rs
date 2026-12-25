@@ -2942,3 +2942,76 @@ fn an_aapcs64_call_lists_a_float_argument_only_from_its_sites() {
     let bare = roots(&Sites::NONE);
     assert!(bare.iter().all(|root| root != "v0"), "{bare:?}");
 }
+
+#[test]
+fn an_aapcs64_float_candidate_scalar_lane_is_not_the_whole_register() {
+    use crate::decompile::xmm_results::Sites;
+
+    // A scalar write into the low 64 bits of V0 builds `Insert { lo: 0,
+    // into: old v0, v: 0x402c... }`. The call's candidate value is the
+    // scalar lane zero-extended to 128 bits, not that whole register.
+    let ir = straight_line(vec![
+        instruction(
+            0x1000,
+            LiftStatus::Exact,
+            vec![Effect::Write {
+                destination: location("v0", 0, 64),
+                value: constant(0x402c_0000_0000_0000),
+                zero_extend_upper: false,
+            }],
+        ),
+        instruction(
+            0x1004,
+            LiftStatus::Partial,
+            vec![call(CallConvention::Aapcs64, None)],
+        ),
+        instruction(
+            0x1008,
+            LiftStatus::Exact,
+            vec![Effect::RegisterReturn {
+                target: read("x30"),
+            }],
+        ),
+    ]);
+    let sites = Sites {
+        arguments: BTreeMap::from([(0x1004_u64, 1_u8)]),
+        ..Sites::default()
+    };
+    let built = super::build_with_float_sites(
+        &ir,
+        &BuildOptions::default(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+        &[],
+        &sites,
+    )
+    .expect("build");
+    let function = &built.function;
+    let site = function
+        .values
+        .iter()
+        .find_map(|value| match &value.op {
+            Op::Call(site) => Some(site),
+            _ => None,
+        })
+        .expect("one call");
+    let candidate = site
+        .args
+        .iter()
+        .find(|arg| matches!(arg.loc, ArgLoc::Register(var) if function.var_name(var) == "v0"))
+        .expect("v0 candidate");
+    let value = function.value(candidate.value);
+    assert_eq!(value.bits, 128);
+    assert_eq!(value.class, Class::Int);
+    let Op::Ext { signed: false, v } = &value.op else {
+        panic!("expected the scalar lane extension, got {:?}", value.op);
+    };
+    let low = function.value(*v);
+    assert_eq!(low.bits, 64);
+    assert!(
+        matches!(&low.op, Op::Const(value) if value.get() == 0x402c_0000_0000_0000_u128),
+        "{:?}",
+        low.op
+    );
+}

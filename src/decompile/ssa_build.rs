@@ -6032,6 +6032,41 @@ impl<'a> Builder<'a> {
         self.body.push(id);
         Ok(Val { id, bits, class })
     }
+
+    /// The candidate value of an AArch64 floating-point argument register.
+    /// A scalar write into the low bits of a vector register whose upper
+    /// half is unknown or inherited (`Op::Insert { lo: 0, v, .. }`, a
+    /// 32- or 64-bit field) is the scalar lane, not the whole 128-bit
+    /// register: the convention passes the lane and call recovery shows it
+    /// through an `Op::Ext` (`calls::float_lane`). The upper half is no
+    /// part of the argument and must not reach the text as an unknown.
+    fn scalar_float_candidate(&mut self, value: Val) -> Result<Val, Stop> {
+        let field = match self
+            .function
+            .values
+            .get(value.id as usize)
+            .map(|value| &value.op)
+        {
+            Some(Op::Insert { lo: 0, v, .. }) => {
+                let bits = self.function.values[*v as usize].bits;
+                matches!(bits, 32 | 64).then_some(*v)
+            }
+            _ => None,
+        };
+        let Some(field) = field else {
+            return Ok(value);
+        };
+        Builder::emit(
+            self,
+            Op::Ext {
+                signed: false,
+                v: field,
+            },
+            128,
+            Class::Int,
+            Basis::Derived,
+        )
+    }
 }
 
 /// The register a call leaves its first integer result in. An unresolved
@@ -6304,12 +6339,14 @@ impl Sink for Builder<'_> {
                 }
                 Some(_) => true,
             };
-            let spare = float_spare != 0
-                && float_registers
-                    .iter()
-                    .position(|name| name == root)
-                    .is_some_and(|index| float_spare & (1 << index) != 0);
-            if let Some(value) = self.peek(var)? {
+            let float_position = float_registers.iter().position(|name| name == root);
+            let spare = float_position.is_some_and(|index| float_spare & (1 << index) != 0);
+            let float_candidate = convention == CallConvention::Aapcs64
+                && float_position.is_some_and(|index| float_arguments & (1 << index) != 0);
+            if let Some(mut value) = self.peek(var)? {
+                if float_candidate {
+                    value = self.scalar_float_candidate(value)?;
+                }
                 args.push(Arg {
                     loc: ArgLoc::Register(var),
                     value: value.id,
