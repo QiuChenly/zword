@@ -1445,6 +1445,7 @@ fn rewrite_all(
     inline_self_offset_stores(&mut out, origins);
     fold_alias_bindings(&mut out, origins);
     fold_slot_metatype_receivers(&mut out, origins);
+    fold_metatype_self_receivers(&mut out, origins);
     drop_dead_selector_bindings(&mut out, origins);
     Some(out)
 }
@@ -1524,6 +1525,16 @@ fn fold_slot_metatype_receivers(lines: &mut Vec<SourceLine>, origins: &mut Origi
             if after != Some(b'.') {
                 continue;
             }
+            // Also fold `(slot).pointee.self.method(...)`: the `self` suffix
+            // on a metatype receiver names the same type.
+            let suffix_self = use_line.text[at + needle.len()..]
+                .strip_prefix(".self.")
+                .is_some();
+            let consumed = if suffix_self {
+                needle.len() + ".self".len()
+            } else {
+                needle.len()
+            };
             if split_top_level_assign(use_line.text.trim())
                 .is_some_and(|(lhs, _)| lhs.contains(needle.as_str()))
             {
@@ -1540,7 +1551,7 @@ fn fold_slot_metatype_receivers(lines: &mut Vec<SourceLine>, origins: &mut Origi
                 "{}{}{}",
                 &use_line.text[..at],
                 receiver,
-                &use_line.text[at + needle.len()..]
+                &use_line.text[at + consumed..]
             );
             let old = lines[use_index].clone();
             let dropped = lines.remove(store);
@@ -1564,6 +1575,54 @@ fn fold_slot_metatype_receivers(lines: &mut Vec<SourceLine>, origins: &mut Origi
         if !folded {
             break;
         }
+    }
+}
+
+/// A static member call on a metatype spelled `Type.self.method(...)`:
+/// Swift's `Type.method(...)` is the same static call. Only a capitalized
+/// type chain (`NSLayoutConstraint.self.activate(`) is folded, so an
+/// instance value's `.self` is never touched. The `.self` bytes are dropped
+/// in place; token origins stay on the line.
+fn fold_metatype_self_receivers(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    for index in 0..lines.len() {
+        let old = lines[index].clone();
+        let text = old.text.as_str();
+        if !text.contains(".self.") {
+            continue;
+        }
+        let mut new_text = String::with_capacity(text.len());
+        let mut rest = text;
+        let mut changed = false;
+        while let Some(at) = rest.find(".self.") {
+            let before = &rest[..at];
+            let start = before
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .map_or(0, |pos| pos + 1);
+            let chain = &before[start..];
+            let capitalized = chain
+                .rsplit('.')
+                .next()
+                .is_some_and(|part| part.starts_with(|c: char| c.is_ascii_uppercase()))
+                && !chain.is_empty();
+            new_text.push_str(before);
+            if capitalized {
+                // Drop the `.self` before the member call.
+                new_text.push('.');
+                rest = &rest[at + ".self.".len()..];
+                changed = true;
+            } else {
+                new_text.push_str(".self.");
+                rest = &rest[at + ".self.".len()..];
+            }
+        }
+        new_text.push_str(rest);
+        if !changed {
+            continue;
+        }
+        let merged = fold(origins, &line_origins(&old));
+        let mut rebuilt = build_line(&old, &new_text, origins);
+        rebuilt.tokens = map_tokens(&old, &new_text, merged);
+        lines[index] = rebuilt;
     }
 }
 
@@ -2673,11 +2732,41 @@ const SDK_TYPE_MODULES: [&str; 16] = [
     "Combine",
 ];
 
+/// Swift standard-library value and collection types whose unqualified
+/// spelling is unambiguous so Swift source writes them without `Swift.`
+/// (`Swift.Int` → `Int`, `Swift.Array<Swift.String>` → `[String]`,
+/// `Swift.Result<Swift.String, Swift.Error>` → `Result<String, Error>`).
+/// Other Swift-module names keep their qualification (`Swift.Encoder`,
+/// `Swift.Decoder`, `Swift.Hashable`, `Swift.Encodable`): their short
+/// names could collide with a type in scope, so stripping `Swift.` there
+/// is not safe.
+const SWIFT_UNQUALIFIED_TYPES: [&str; 33] = [
+    "Int", "UInt", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+    "Double", "Float", "Bool", "String", "Character", "Substring", "Array", "Dictionary", "Set",
+    "Optional", "Result", "Void", "Any", "AnyObject", "AnyHashable", "Never", "Range",
+    "ClosedRange", "Error", "Int128", "UInt128", "Float16", "Float80",
+];
+
+/// Whether the component starting at `rest` is one of the standard
+/// library value and collection types whose `Swift.` qualification Swift
+/// source omits ([`SWIFT_UNQUALIFIED_TYPES`]).
+fn swift_type_unqualified(rest: &str) -> bool {
+    let component: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    SWIFT_UNQUALIFIED_TYPES.contains(&component.as_str())
+}
+
 /// Shorten module-qualified Apple SDK type names in a Swift type spelling:
-/// every `Module.` run whose module is an SDK module and whose next
-/// component starts a type name is dropped (`CoreGraphics.CGFloat` →
-/// `CGFloat`, `Swift.Array<Foundation.URL>` → `[URL]`). A module
-/// qualification of another module is kept (`FixtureApp.AppItem`).
+/// Foundation, CoreGraphics and the other framework modules drop their
+/// qualification (`CoreGraphics.CGFloat` → `CGFloat`,
+/// `Foundation.URL` → `URL`), and the standard library's value and
+/// collection types drop `Swift.` (`Swift.Array<Foundation.URL>` →
+/// `[URL]`, `Swift.Optional<Swift.Error>` → `Error?`). Other Swift-module
+/// names keep `Swift.` (`Swift.Encoder`, `Swift.Decoder`,
+/// `Swift.Hashable`, `Swift.Encodable`), as does a module qualification of
+/// another module (`FixtureApp.AppItem`).
 fn shorten_sdk_type_names(ty: &str) -> String {
     if ty.is_empty() || ty.len() > MAX_LINE {
         return ty.to_owned();
@@ -2701,6 +2790,9 @@ fn shorten_sdk_type_names(ty: &str) -> String {
                         .get(after)
                         .is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
                     {
+                        if module == "Swift" && !swift_type_unqualified(&ty[after..]) {
+                            break;
+                        }
                         skipped = Some(after);
                         break;
                     }
@@ -6692,15 +6784,48 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
                 }
             }
             SwiftSelectorForm::Setter { property, .. } => {
-                if call_args.len() == 1 {
+                // A two-double struct property setter (`setAnchorPoint:`,
+                // `setFrameSize:`) passes its point or size in two XMM
+                // registers: the printed float bank holds both halves and
+                // they group into the Swift struct initializer. A missing
+                // half keeps every recovered half and marks the other.
+                let declared = declared_parameter_types(&class, is_class_method, selector);
+                let struct_ty = declared.first().copied().and_then(swift_struct_type);
+                let floats: Vec<&String> = call_args
+                    .iter()
+                    .filter(|arg| is_float_lane_argument(arg))
+                    .copied()
+                    .collect();
+                let integers: Vec<&String> = call_args
+                    .iter()
+                    .filter(|arg| !is_float_lane_argument(arg))
+                    .copied()
+                    .collect();
+                if let Some(ty) = struct_ty
+                    && integers.is_empty()
+                    && floats.len() <= 2
+                    && (call_args.is_empty() || !floats.is_empty())
+                {
+                    let low = floats.first().copied();
+                    let high = floats.get(1).copied();
+                    let value = (low.is_some() || high.is_some())
+                        .then(|| struct_initializer_arguments(ty, &[low, high]))
+                        .unwrap_or_else(|| "/* arguments not recovered */".to_owned());
+                    Some(format!("{receiver}.{property} = {value}"))
+                } else if call_args.len() == 1 {
                     Some(format!("{receiver}.{property} = {}", call_args[0]))
                 } else {
                     None
                 }
             }
-            SwiftSelectorForm::Method { name, labels, .. } => {
-                Some(render_method_send(&receiver, &name, &labels, selector, &call_args))
-            }
+            SwiftSelectorForm::Method { name, labels, .. } => Some(render_method_send_typed(
+                &receiver,
+                &name,
+                &labels,
+                selector,
+                &call_args,
+                &declared_parameter_types(&class, is_class_method, selector),
+            )),
         };
         if rendered.is_some() {
             return rendered;
@@ -6740,6 +6865,135 @@ fn render_method_send(
     selector: &str,
     call_args: &[&String],
 ) -> String {
+    render_method_send_typed(receiver, name, labels, selector, call_args, &[])
+}
+
+/// The declared parameter types (`objc_api` spelling) of the SDK selector
+/// `selector` on `class` or its nearest declared ancestor: the class's own
+/// row for `is_class_method`, the instance row otherwise. Empty when the
+/// table has no row or the types are not exposed.
+fn declared_parameter_types(
+    class: &str,
+    is_class_method: bool,
+    selector: &str,
+) -> Vec<&'static str> {
+    objc_api::method(class, is_class_method, selector)
+        .map(|method| method.arguments.to_vec())
+        .unwrap_or_default()
+}
+
+/// The Swift spelling of a two-double SDK struct parameter type: `NSPoint`
+/// and `CGPoint` → `CGPoint`; `NSSize` and `CGSize` → `CGSize`. `None` for
+/// any other type (a 32-byte `NSRect`/`CGRect` is passed in memory on
+/// System V, not in the XMM bank, and stays integer-class).
+fn swift_struct_type(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "NSPoint" | "CGPoint" => Some("CGPoint"),
+        "NSSize" | "CGSize" => Some("CGSize"),
+        _ => None,
+    }
+}
+
+/// Whether a printed call argument is a floating-point-lane value: it
+/// carries an XMM/V lane label (`/*xmm0*/ v1`, `/*double*/ ...`,
+/// `/*v0*/ ...`), a wrapped double literal/ternary (`Double(bitPattern:
+/// ...)`), a bare decimal literal (`0.14`), or a result-register
+/// placeholder (`result_xmm0`, `result_v0`, `result_x1`). Such an
+/// argument names a floating-point register slot; an integer argument
+/// (`0`, a local, a view pointer) does not.
+fn is_float_lane_argument(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("/*") {
+        let Some(close) = rest[start + 2..].find("*/") else {
+            break;
+        };
+        if is_double_lane(rest[start + 2..start + 2 + close].trim()) {
+            return true;
+        }
+        rest = &rest[start + 2 + close + 2..];
+    }
+    if trimmed.contains("bitPattern:") || is_decimal_literal(trimmed) {
+        return true;
+    }
+    if let Some(register) = trimmed.strip_prefix("result_") {
+        return register.starts_with("xmm")
+            || register.starts_with('v')
+            || register.starts_with('d')
+            || register.starts_with('s');
+    }
+    false
+}
+
+/// Whether `text` is a plain decimal floating literal (`0.14`, `-1.0`,
+/// `2.5e-3`): parses as a finite number and contains a decimal point.
+fn is_decimal_literal(text: &str) -> bool {
+    text.contains('.') && !text.contains([' ', ',', '(', ')']) && text.parse::<f64>().is_ok()
+}
+
+/// The kind of a declared SDK parameter type for placing the printed call
+/// arguments: a two-double aggregate (`NSPoint`/`CGPoint`, `NSSize`/`CGSize`),
+/// a scalar floating-point type (`CGFloat`, `double`, `NSTimeInterval`),
+/// or an integer-class parameter (everything else, including any pointer).
+fn declared_parameter_kind(ty: &str) -> DeclaredParameterKind {
+    let ty = ty.trim();
+    if ty.ends_with('*') {
+        return DeclaredParameterKind::Integer;
+    }
+    if swift_struct_type(ty).is_some() {
+        return DeclaredParameterKind::FloatPair;
+    }
+    if matches!(
+        ty,
+        "CGFloat" | "float" | "double" | "NSTimeInterval" | "NSFontWeight" | "NSFontWidth"
+    ) {
+        return DeclaredParameterKind::Float;
+    }
+    DeclaredParameterKind::Integer
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclaredParameterKind {
+    Integer,
+    Float,
+    /// A two-double aggregate passed in two consecutive XMM registers.
+    FloatPair,
+}
+
+/// Pair a struct's printed arguments into one initializer:
+/// `CGPoint(x: low, y: high)`, `CGSize(width: low, height: high)`. A
+/// missing half keeps `/* arguments not recovered */`, so an unrecovered
+/// high register is never invented.
+fn struct_initializer_arguments(ty: &'static str, args: &[Option<&String>]) -> String {
+    let field_names: &[&str] = match ty {
+        "CGPoint" => &["x", "y"],
+        "CGSize" => &["width", "height"],
+        _ => return "/* arguments not recovered */".to_owned(),
+    };
+    if args.iter().all(Option::is_none) {
+        return "/* arguments not recovered */".to_owned();
+    }
+    let mut parts = Vec::with_capacity(field_names.len());
+    for (index, field) in field_names.iter().enumerate() {
+        match args.get(index).copied().flatten() {
+            Some(arg) => parts.push(format!("{field}: {arg}")),
+            None => parts.push(format!("{field}: /* arguments not recovered */")),
+        }
+    }
+    format!("{ty}({})", parts.join(", "))
+}
+
+fn render_method_send_typed(
+    receiver: &str,
+    name: &str,
+    labels: &[String],
+    selector: &str,
+    call_args: &[&String],
+    declared: &[&'static str],
+) -> String {
     let arity = selector.matches(':').count();
     // A Non-property `setX:` method imports into Swift as `setX(_:)`:
     // the base name is the whole selector stem, not the bridging `set`
@@ -6773,6 +7027,19 @@ fn render_method_send(
             labels = vec!["_".to_owned()];
         }
     }
+    // The printed arguments follow the call-site register bank order
+    // (`rdx` integer arguments, then `xmm0..` float registers), not
+    // necessarily the selector's declared parameter order. When the SDK
+    // declares a parameter list with a floating-point or two-double
+    // aggregate parameter, reorder the printed arguments to that order:
+    // float-lane arguments fill the declared float and aggregate
+    // parameters (a pair consumes two consecutive values), and the
+    // remaining arguments fill the integer-class parameters in order. A
+    // parameter with no recovered value keeps the `/* arguments not
+    // recovered */` marker rather than taking another parameter's argument.
+    let ordered = (declared.len() == arity)
+        .then(|| ordered_declared_arguments(&call_args, declared))
+        .flatten();
     let mut call = format!("{receiver}.{name}(");
     for index in 0..arity {
         if index > 0 {
@@ -6783,7 +7050,11 @@ fn render_method_send(
             call.push_str(label);
             call.push_str(": ");
         }
-        match call_args.get(index) {
+        let value = match &ordered {
+            Some(entries) => entries[index].as_deref(),
+            None => call_args.get(index).map(|arg| arg.as_str()),
+        };
+        match value {
             Some(arg) => call.push_str(arg),
             // The emitter recovered fewer arguments than the selector's
             // colons: the call is shown with the missing argument marked,
@@ -6793,6 +7064,87 @@ fn render_method_send(
     }
     call.push(')');
     call
+}
+
+/// Place the printed call arguments in the selector's declared parameter
+/// order when the SDK table declares a parameter list that holds a
+/// floating-point or two-double aggregate parameter; a struct parameter's
+/// two float values are grouped into one Swift initializer
+/// (`CGPoint(x: ..., y: ...)`, `CGSize(width: ..., height: ...)`).
+///
+/// The float bank is in register order (`xmm0..`, `v0..`), and the
+/// selector consumes XMM registers for its floating parameters in declared
+/// order, so the first float-lane argument is the first declared floating
+/// parameter's value. A parameter with no recovered value becomes `None`
+/// (the renderer prints the missing-argument marker). Returns `None` when
+/// the declarations leave the printed list undecidable: a list with more
+/// arguments of one bank than the declarations have slots for, or a
+/// declaration with no floating parameter (the printed order already
+/// matches).
+fn ordered_declared_arguments(
+    call_args: &[&String],
+    declared: &[&'static str],
+) -> Option<Vec<Option<String>>> {
+    let kinds: Vec<DeclaredParameterKind> = declared
+        .iter()
+        .map(|ty| declared_parameter_kind(ty))
+        .collect();
+    if kinds
+        .iter()
+        .all(|kind| *kind == DeclaredParameterKind::Integer)
+    {
+        return None;
+    }
+    let float_slots: usize = kinds
+        .iter()
+        .map(|kind| match kind {
+            DeclaredParameterKind::Integer => 0,
+            DeclaredParameterKind::Float => 1,
+            DeclaredParameterKind::FloatPair => 2,
+        })
+        .sum();
+    let integer_slots = kinds
+        .iter()
+        .filter(|kind| **kind == DeclaredParameterKind::Integer)
+        .count();
+    let floats: Vec<&String> = call_args
+        .iter()
+        .filter(|arg| is_float_lane_argument(arg))
+        .copied()
+        .collect();
+    let integers: Vec<&String> = call_args
+        .iter()
+        .filter(|arg| !is_float_lane_argument(arg))
+        .copied()
+        .collect();
+    if floats.len() > float_slots || integers.len() > integer_slots {
+        return None;
+    }
+    let mut out = Vec::with_capacity(kinds.len());
+    let (mut float_at, mut integer_at) = (0usize, 0usize);
+    for (index, kind) in kinds.iter().enumerate() {
+        match kind {
+            DeclaredParameterKind::Integer => {
+                out.push(integers.get(integer_at).map(|arg| (*arg).clone()));
+                integer_at += 1;
+            }
+            DeclaredParameterKind::Float => {
+                out.push(floats.get(float_at).map(|arg| (*arg).clone()));
+                float_at += 1;
+            }
+            DeclaredParameterKind::FloatPair => {
+                let ty = swift_struct_type(declared[index])?;
+                let low = floats.get(float_at).copied();
+                let high = floats.get(float_at + 1).copied();
+                float_at += 2;
+                out.push(
+                    (low.is_some() || high.is_some())
+                        .then(|| struct_initializer_arguments(ty, &[low, high])),
+                );
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Whether a printed argument is an integer constant the emitter folded

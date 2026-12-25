@@ -3101,3 +3101,327 @@ fn header_unknown_parameters_and_sdk_type_names() {
     );
 }
 
+
+#[test]
+fn swift_protocol_names_keep_their_module_in_headers() {
+    // Standard library value and collection types lose `Swift.`; protocol
+    // and other Swift-module names keep it (`Swift.Encoder`), because their
+    // short name is not unambiguous.
+    let symbol = SwiftSymbol {
+        kind: SwiftNameKind::Function,
+        module: "FixtureApp".to_owned(),
+        context: vec!["FixtureCodec".to_owned()],
+        name: "encode".to_owned(),
+        path: "FixtureCodec.encode".to_owned(),
+        display: "FixtureCodec.encode(_:to:)".to_owned(),
+        c_name: "FixtureCodec_encode".to_owned(),
+        parameters: vec![
+            swift_names::SwiftParameter {
+                label: None,
+                ty: "Swift.Encoder".to_owned(),
+            },
+            swift_names::SwiftParameter {
+                label: Some("error".to_owned()),
+                ty: "Swift.Optional<Swift.Error>".to_owned(),
+            },
+            swift_names::SwiftParameter {
+                label: Some("value".to_owned()),
+                ty: "Swift.Int".to_owned(),
+            },
+        ],
+        result: Some("Swift.Result<Swift.String, Swift.Error>".to_owned()),
+        is_static: false,
+        signature: String::new(),
+    };
+    assert_eq!(
+        swift_parameters(&symbol, &[]),
+        vec![
+            "_ arg0: Swift.Encoder".to_owned(),
+            "error: Error?".to_owned(),
+            "value: Int".to_owned()
+        ]
+    );
+    assert_eq!(swift_result(&symbol).as_deref(), Some("Result<String, Error>"));
+}
+
+#[test]
+fn shorten_sdk_type_names_keeps_swift_on_non_value_types() {
+    // Foundation and framework modules still drop their qualification.
+    assert_eq!(shorten_sdk_type_names("Foundation.URL"), "URL");
+    assert_eq!(shorten_sdk_type_names("CoreGraphics.CGFloat"), "CGFloat");
+    assert_eq!(shorten_sdk_type_names("Swift.Array<Foundation.URL>"), "Array<URL>");
+    // Standard library value and collection types drop `Swift.`.
+    for (qualified, short) in [
+        ("Swift.Int", "Int"),
+        ("Swift.UInt64", "UInt64"),
+        ("Swift.Double", "Double"),
+        ("Swift.Float", "Float"),
+        ("Swift.Bool", "Bool"),
+        ("Swift.String", "String"),
+        ("Swift.Character", "Character"),
+        ("Swift.Substring", "Substring"),
+        ("Swift.Array<Swift.Int>", "Array<Int>"),
+        ("Swift.Dictionary<Swift.String, Swift.Int>", "Dictionary<String, Int>"),
+        ("Swift.Set<Swift.String>", "Set<String>"),
+        ("Swift.Optional<Swift.Int>", "Optional<Int>"),
+        ("Swift.Result<Swift.String, Swift.Error>", "Result<String, Error>"),
+        ("Swift.Void", "Void"),
+        ("Swift.AnyObject", "AnyObject"),
+        ("Swift.AnyHashable", "AnyHashable"),
+        ("Swift.Never", "Never"),
+        ("Swift.Range<Swift.Int>", "Range<Int>"),
+        ("Swift.ClosedRange<Swift.Int>", "ClosedRange<Int>"),
+        ("Swift.Error", "Error"),
+    ] {
+        assert_eq!(shorten_sdk_type_names(qualified), short, "{qualified}");
+    }
+    // Other Swift-module names keep `Swift.`: their short name is not one
+    // of the standard value/collection spellings.
+    for kept in [
+        "Swift.Encoder",
+        "Swift.Decoder",
+        "Swift.Hashable",
+        "Swift.Encodable",
+        "Swift.Decodable",
+        "Swift.Equatable",
+    ] {
+        assert_eq!(shorten_sdk_type_names(kept), kept, "{kept}");
+    }
+    // An application-module qualification is never stripped.
+    assert_eq!(shorten_sdk_type_names("FixtureApp.AppItem"), "FixtureApp.AppItem");
+    // The header of a throwing `encode(to:)` keeps `Swift.Encoder`.
+    let symbol = SwiftSymbol {
+        kind: SwiftNameKind::Function,
+        module: "FixtureApp".to_owned(),
+        context: vec!["FixtureLayout".to_owned()],
+        name: "encode".to_owned(),
+        path: "FixtureLayout.encode".to_owned(),
+        display: "FixtureLayout.encode(to:)".to_owned(),
+        c_name: "FixtureLayout_encode".to_owned(),
+        parameters: vec![swift_names::SwiftParameter {
+            label: Some("to".to_owned()),
+            ty: "Swift.Encoder".to_owned(),
+        }],
+        result: None,
+        is_static: false,
+        signature: String::new(),
+    };
+    assert_eq!(
+        swift_parameters(&symbol, &[]),
+        vec!["to: Swift.Encoder".to_owned()]
+    );
+}
+
+#[test]
+fn struct_typed_sends_reorder_float_arguments_and_group_the_pair() {
+    // `-[NSView convertPoint:fromView:]` declares `(NSPoint point, NSView *view)`:
+    // the point fills two XMM registers and the view one integer register.
+    // The printed call lists the register banks (integer `0` first, then the
+    // float bank); the declared parameter order puts the point first, as a
+    // `CGPoint(x:y:)` initializer, and the view second.
+    let entry = fixture_entry();
+    let mut facts = facts(&entry);
+    facts.send_facts = vec![send_fact("convertPoint:fromView:", Some("NSView"), false)];
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertPoint:fromView:\", 0, /*xmm0*/ v1, /*xmm1*/ v2",
+            &facts
+        )
+        .as_deref(),
+        Some("self.convert(point: CGPoint(x: /*xmm0*/ v1, y: /*xmm1*/ v2), fromView: 0)")
+    );
+    // A missing high half is never invented: the recovered value fills
+    // `x:` and the other keeps the marker; the integer slot stays `view`.
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertPoint:fromView:\", 0, /*xmm0*/ v1",
+            &facts
+        )
+        .as_deref(),
+        Some(
+            "self.convert(point: CGPoint(x: /*xmm0*/ v1, y: /* arguments not recovered */), fromView: 0)"
+        )
+    );
+    // No recovered float: neither the integer view is taken for the point
+    // nor the point dropped.
+    assert_eq!(
+        render_send("objc_msgSend", "r13, \"convertPoint:fromView:\", 0", &facts).as_deref(),
+        Some(
+            "self.convert(point: /* arguments not recovered */, fromView: 0)"
+        )
+    );
+    // No arguments recovered at all keeps both labels marked.
+    assert_eq!(
+        render_send("objc_msgSend", "r13, \"convertPoint:fromView:\"", &facts).as_deref(),
+        Some(
+            "self.convert(point: /* arguments not recovered */, fromView: /* arguments not recovered */)"
+        )
+    );
+    // An already-simplified float value (`Double(bitPattern: ...)`) is
+    // still a float-lane argument.
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertPoint:fromView:\", v3, Double(bitPattern: 0x3ff0000000000000), 0.14",
+            &facts
+        )
+        .as_deref(),
+        Some(
+            "self.convert(point: CGPoint(x: Double(bitPattern: 0x3ff0000000000000), y: 0.14), fromView: v3)"
+        )
+    );
+    // `-[NSView convertSize:fromView:]` declares `(NSSize size, NSView *view)`:
+    // the same pairing uses the size's field names.
+    facts.send_facts = vec![send_fact("convertSize:fromView:", Some("NSView"), false)];
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertSize:fromView:\", v3, /*xmm0*/ v4, /*xmm1*/ v5",
+            &facts
+        )
+        .as_deref(),
+        Some("self.convert(size: CGSize(width: /*xmm0*/ v4, height: /*xmm1*/ v5), fromView: v3)")
+    );
+}
+
+#[test]
+fn scalar_float_parameters_follow_the_declared_order() {
+    // `-[NSColor blendedColorWithFraction:ofColor:]` declares `(CGFloat, NSColor *)`:
+    // the printed bank puts the object first and `xmm0` after it; the Swift
+    // call puts the fraction first and the color second.
+    let entry = fixture_entry();
+    let mut entry_facts = facts(&entry);
+    entry_facts.sends.insert(
+        "blendedColorWithFraction:ofColor:".to_owned(),
+        vec![Some("NSColor".to_owned())],
+    );
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "v1, \"blendedColorWithFraction:ofColor:\", v2, /*xmm0*/ v3",
+            &entry_facts
+        )
+        .as_deref(),
+        Some("v1.blended(colorWithFraction: /*xmm0*/ v3, ofColor: v2)")
+    );
+    // Both parameters floating (`+[NSFont systemFontOfSize:weight:]`) keep
+    // the float bank order and labels.
+    let factory = Entry {
+        symbol: SwiftSymbol {
+            kind: SwiftNameKind::Function,
+            module: "FixtureApp".to_owned(),
+            context: Vec::new(),
+            name: "defaultFont".to_owned(),
+            path: "FixtureApp.defaultFont".to_owned(),
+            display: String::new(),
+            c_name: String::new(),
+            parameters: Vec::new(),
+            result: None,
+            is_static: false,
+            signature: String::new(),
+        },
+        raw: String::new(),
+        objc_thunk: false,
+        params_known: false,
+    };
+    let mut class_facts = facts(&factory);
+    class_facts.class_vars.insert("v1".to_owned(), "NSFont".to_owned());
+    class_facts.send_facts = vec![send_fact("systemFontOfSize:weight:", Some("NSFont"), true)];
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "v1, \"systemFontOfSize:weight:\", /*xmm0*/ v2, /*xmm1*/ v3",
+            &class_facts
+        )
+        .as_deref(),
+        Some("NSFont.system(fontOfSize: /*xmm0*/ v2, weight: /*xmm1*/ v3)")
+    );
+}
+
+#[test]
+fn struct_typed_property_setters_group_the_pair() {
+    // `-[CALayer setAnchorPoint:]` is the `anchorPoint` property setter of
+    // type `CGPoint`, passed in two XMM registers.
+    let entry = fixture_entry();
+    let mut facts = facts(&entry);
+    facts.instance_vars.insert("v1".to_owned(), "CALayer".to_owned());
+    facts.send_facts = vec![send_fact("setAnchorPoint:", Some("CALayer"), false)];
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "v1, \"setAnchorPoint:\", /*xmm0*/ v2, /*xmm1*/ v3",
+            &facts
+        )
+        .as_deref(),
+        Some("v1.anchorPoint = CGPoint(x: /*xmm0*/ v2, y: /*xmm1*/ v3)")
+    );
+    // One float half only: the other half keeps the marker.
+    assert_eq!(
+        render_send("objc_msgSend", "v1, \"setAnchorPoint:\", /*xmm0*/ v2", &facts).as_deref(),
+        Some("v1.anchorPoint = CGPoint(x: /*xmm0*/ v2, y: /* arguments not recovered */)")
+    );
+    // A pointer-typed struct slot (`-[NSView setFrameOrigin:]`, an `NSPoint`
+    // non-property setter) with one integer argument stays the plain
+    // assignment: not every integer argument is a struct half.
+    facts.send_facts = vec![send_fact("setFrameOrigin:", Some("NSView"), false)];
+    assert_eq!(
+        render_send("objc_msgSend", "v1, \"setFrameOrigin:\", v9", &facts).as_deref(),
+        Some("v1.setFrameOrigin(v9)")
+    );
+}
+
+#[test]
+fn unknown_selector_arguments_are_not_reordered() {
+    // A selector the SDK table does not declare keeps the printed order
+    // with the bridging labels: no reordering or grouping is invented.
+    let entry = fixture_entry();
+    let unknown = facts_unknown(&entry);
+    assert_eq!(
+        render_send("objc_msgSend", "v1, \"convertPoint:fromView:\", 0, /*xmm0*/ v2", &unknown)
+            .as_deref(),
+        Some("v1.convert(point: 0, fromView: /*xmm0*/ v2)")
+    );
+    // A selector with integer parameters only keeps the printed order.
+    let mut entry_facts = facts(&entry);
+    entry_facts.sends.insert(
+        "addRowWithViews:".to_owned(),
+        vec![Some("NSGridView".to_owned())],
+    );
+    assert_eq!(
+        render_send("objc_msgSend", "v1, \"addRowWithViews:\", v2", &entry_facts).as_deref(),
+        Some("v1.add(rowWithViews: v2)")
+    );
+}
+
+#[test]
+fn declaration_types_classify_floating_and_struct_parameters() {
+    assert_eq!(
+        declared_parameter_kind("NSPoint"),
+        DeclaredParameterKind::FloatPair
+    );
+    assert_eq!(
+        declared_parameter_kind("CGSize"),
+        DeclaredParameterKind::FloatPair
+    );
+    assert_eq!(
+        declared_parameter_kind("CGFloat"),
+        DeclaredParameterKind::Float
+    );
+    assert_eq!(
+        declared_parameter_kind("NSTimeInterval"),
+        DeclaredParameterKind::Float
+    );
+    assert_eq!(
+        declared_parameter_kind("NSView *"),
+        DeclaredParameterKind::Integer
+    );
+    assert_eq!(
+        declared_parameter_kind("NSRect"),
+        DeclaredParameterKind::Integer
+    );
+    assert_eq!(swift_struct_type("NSPoint"), Some("CGPoint"));
+    assert_eq!(swift_struct_type("NSSize"), Some("CGSize"));
+    assert_eq!(swift_struct_type("NSRange"), None);
+}
