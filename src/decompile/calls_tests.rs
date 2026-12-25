@@ -2929,6 +2929,246 @@ fn explicit_call_arguments_skip_the_x86_64_selector_slot_of_a_stub() {
     assert_eq!(places(function, old_call), ["rdi", "rsi", "rdx"]);
 }
 
+/// A 128-bit write of the double bit pattern `bits` to `root`, as a scalar
+/// `fmov dN, #imm` lowers: the 64-bit constant zero-extended to the whole
+/// vector register.
+fn fmov_double(root: &str, bits: u64) -> Effect {
+    Effect::Write {
+        destination: location(root, 0, 128),
+        value: Value::Extend {
+            value: Box::new(constant(bits)),
+            bits: 128,
+            signed: false,
+        },
+        zero_extend_upper: false,
+    }
+}
+
+/// The unsimplified HIR of `ir` with the 128-bit value written at effect
+/// index `write_index` added as a candidate argument for `root` at the
+/// function's one call: the entry a builder that lists a floating-point
+/// argument register records at the call. Returns the function and the
+/// call's value id.
+fn built_with_float_candidate(
+    ir: &FunctionIr,
+    root: &str,
+    write_index: usize,
+) -> (Function, ValueId) {
+    use crate::decompile::ssa_build::{BuildOptions, build};
+
+    let mut built = build(
+        ir,
+        &BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        },
+    )
+    .expect("build")
+    .function;
+    let write_insn = built
+        .insns
+        .iter()
+        .position(|insn| insn.address == 0x1000 + write_index as u64)
+        .expect("write instruction") as InsnIx;
+    let var = built
+        .vars
+        .iter()
+        .position(|var| {
+            matches!(
+                &var.variable,
+                crate::ssa::Variable::Register { root: name } if name == root
+            )
+        })
+        .expect("register variable") as VarId;
+    let value = {
+        let origins = &built.origins;
+        built
+            .values
+            .iter()
+            .enumerate()
+            .find_map(|(index, value)| {
+                (value.bits == 128 && origins.members(value.origin).contains(&write_insn))
+                    .then_some(index as ValueId)
+            })
+            .expect("128-bit write value")
+    };
+    let mut call = None;
+    for (index, item) in built.values.iter_mut().enumerate() {
+        if let Op::Call(site) = &mut item.op {
+            site.args.push(Arg {
+                loc: ArgLoc::Register(var),
+                value,
+                written: true,
+                spare: false,
+            });
+            call = Some(index as ValueId);
+        }
+    }
+    (built, call.expect("one call"))
+}
+
+/// Print the recovered call of `function` under the explicit-call-argument
+/// twin of the native profile, without the pipeline's message annotations.
+fn print_stub(
+    ir: &FunctionIr,
+    function: &Function,
+    table: &CallTable,
+    arch: &str,
+    callees: &dyn CalleeSource,
+) -> String {
+    use crate::decompile::{emit_text, limits::Budget, profile};
+
+    let convention = Some(match arch {
+        "aarch64" => CallConvention::Aapcs64,
+        _ => CallConvention::SysvAmd64,
+    });
+    let summary =
+        crate::decompile::summary::summarize(function, table, convention, false, false, true);
+    emit_text::emit_typed_with_callees(
+        ir,
+        function,
+        table,
+        &summary,
+        profile::with_explicit_call_arguments(profile::native()),
+        &[],
+        Budget::new(1 << 40),
+        None,
+        callees,
+    )
+    .expect("printed")
+    .decompilation
+    .text()
+}
+
+#[test]
+fn explicit_call_arguments_recover_selector_stub_floating_point_arguments() {
+    // A scalar floating-point argument is in the other register bank
+    // (`v0`..`v7` on AAPCS64, the `xmm0`..`xmm7` low lanes on System V
+    // AMD64) and follows the integer arguments, as `sysv_float_arguments`
+    // places the XMM registers. The selector slot stays skipped.
+    let bits = 0x402c_0000_0000_0000u64; // 14.0
+    for (label, effects, write_index, expected_places, expected) in [
+        (
+            "integer and floating-point arguments",
+            vec![
+                write("x0", read("x20")),
+                write("x2", read("x21")),
+                fmov_double("v0", bits),
+                call(CallConvention::Aapcs64, None),
+                register_return(),
+            ],
+            2,
+            vec!["x0", "x2", "v0"],
+            "(x20 /* inferred receiver */, x21, /*double*/ 0x402c000000000000",
+        ),
+        (
+            "floating-point argument alone",
+            vec![
+                write("x0", read("x20")),
+                fmov_double("v0", bits),
+                call(CallConvention::Aapcs64, None),
+                register_return(),
+            ],
+            1,
+            vec!["x0", "v0"],
+            "(x20 /* inferred receiver */, /*double*/ 0x402c000000000000",
+        ),
+        (
+            "selector register set, not an argument",
+            vec![
+                write("x0", read("x20")),
+                write("x1", read("x21")),
+                fmov_double("v0", bits),
+                call(CallConvention::Aapcs64, None),
+                register_return(),
+            ],
+            2,
+            vec!["x0", "v0"],
+            "(x20 /* inferred receiver */, /*double*/ 0x402c000000000000",
+        ),
+    ] {
+        let ir = program(effects);
+        let (function, call) = built_with_float_candidate(&ir, "v0", write_index);
+        let callees = NamedStub("objc_msgSend$doThing:with:and:");
+        let table = table_for_test(&function, call, &callees).expect("recovered call");
+        let [recovered] = table.calls.as_slice() else {
+            panic!("one call expected");
+        };
+        let actual = places(&function, recovered);
+        assert_eq!(
+            actual.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected_places,
+            "{label}"
+        );
+        assert_eq!(
+            recovered.args.last().and_then(|arg| arg.float),
+            Some(FloatLane::Double),
+            "{label}"
+        );
+        assert_eq!(
+            recovered.args.last().map(|arg| arg.confidence),
+            Some(Confidence::Medium),
+            "{label}"
+        );
+        assert!(recovered.hide_arguments, "{label}");
+        assert!(recovered.show_objc_receiver, "{label}");
+        let printed = print_stub(&ir, &function, &table, "aarch64", &callees);
+        assert!(printed.contains(expected), "{label}: {printed}");
+        if label == "selector register set, not an argument" {
+            assert!(!printed.contains("x21"), "{label}: {printed}");
+        }
+    }
+}
+
+#[test]
+fn explicit_call_arguments_recover_a_system_v_selector_stubs_xmm_argument() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    // rdi is the receiver, rdx the method's integer argument and xmm0 its
+    // floating-point argument; the row 83 float sites list xmm0 at the
+    // call because the function wrote it for the call.
+    let bits = 0x402c_0000_0000_0000u64; // 14.0
+    let ir = program(vec![
+        set("rdi", 1),
+        set("rdx", 9),
+        fmov_double("xmm0", bits),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let profile = profile::with_floats_and_saves(profile::with_explicit_call_arguments(
+        profile::system_float_values(),
+    ));
+    let output = pipeline::native(
+        ir,
+        Some(side("macho", "x86_64")),
+        profile,
+        &BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        },
+        &NamedStub("objc_msgSend$doThing:with:and:"),
+    );
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let [recovered] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(places(function, recovered), ["rdi", "rdx", "xmm0"]);
+    // Simplification folds the 128-bit zero extension of the 64-bit double
+    // into a 128-bit constant, whose scalar lane is no longer recorded.
+    assert_eq!(recovered.args[2].float, Some(FloatLane::Register));
+    assert!(!recovered.hide_arguments);
+    let printed = text(&output);
+    let line = printed
+        .lines()
+        .find(|line| line.contains("objc_msgSend_doThing_with_and("))
+        .unwrap_or_else(|| panic!("no call line in {printed}"));
+    assert!(
+        line.contains("(1, 9, /*xmm0*/ 0x402c000000000000)"),
+        "{printed}"
+    );
+}
+
 /// An ARM32 graph of a verified mode has AAPCS32 from IR schema 61, so its
 /// tail calls are converted under it too; earlier schemas, and a graph
 /// without a mode, name no convention.

@@ -3733,7 +3733,15 @@ fn forwarded_arguments(
 /// value there as an argument; this list skips the selector slot: the
 /// receiver when it is known (set or entry), then each method argument
 /// register the caller set, stopping at the first one it did not set (a gap
-/// or an entry value is not evidence of an argument). `None` when the
+/// or an entry value is not evidence of an argument).
+///
+/// Floating-point arguments are passed in a second register bank (`v0..v7`
+/// on AAPCS64, the `xmm0..xmm7` low lanes on System V AMD64), numbered by
+/// value class rather than by argument position. Each register the caller
+/// set (`Held::Set`) in that bank is appended after the integer arguments,
+/// in register order, as the lane the instruction that wrote it shows
+/// (`FloatLane`). The bank does not depend on the integer arguments: a
+/// register the caller did not set ends the bank. `None` when the
 /// convention is not one of those two or the receiver is not known, leaving
 /// the generic list.
 fn selector_stub_arguments(
@@ -3783,6 +3791,41 @@ fn selector_stub_arguments(
             break;
         }
         args.push(recovered(var, arg));
+    }
+    // Floating-point arguments: the other bank, by value class. The standing
+    // float-convention table names its registers (`xmm0..xmm7`, `v0..v7`).
+    let float_roots: &[&str] = match convention {
+        CallConvention::Aapcs64 => {
+            super::xmm_results::FloatConvention::Aapcs64.argument_registers()
+        }
+        CallConvention::SysvAmd64 => {
+            super::xmm_results::FloatConvention::SysVAmd64.argument_registers()
+        }
+        _ => &[],
+    };
+    for root in float_roots {
+        let Some(var) = register(function, root) else {
+            break;
+        };
+        let Some(arg) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+        else {
+            break;
+        };
+        if float_held(function, arg) != Held::Set {
+            break;
+        }
+        let Some((value, lane)) = float_lane(function, arg.value) else {
+            break;
+        };
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: Some(lane),
+            value,
+            confidence: Confidence::Medium,
+        });
     }
     Some(args)
 }
