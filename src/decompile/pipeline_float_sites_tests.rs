@@ -1223,6 +1223,15 @@ fn x64_direct_send_puts_a_struct_float_parameter_before_an_integer_parameter() {
     assert!(send.args[2].float.is_some());
     assert_eq!(send.args[3].float, None);
     assert!(send.args[4].float.is_some());
+    let printed = output.decompilation.text();
+    let line = printed
+        .lines()
+        .find(|line| line.contains("objc_msgSend("))
+        .unwrap_or_else(|| panic!("no objc_msgSend line in {printed}"));
+    assert!(
+        line.contains("/*xmm1*/") || line.contains("/*double*/"),
+        "{printed}"
+    );
 
     // The earlier profile keeps the register-bank order: the integer
     // arguments follow the selector and the float bank follows them.
