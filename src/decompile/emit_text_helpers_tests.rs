@@ -187,3 +187,24 @@ fn objc_source_layer_keeps_fpcr_on_a_conditional_compare_and_a_rounding_conversi
         }
     }
 }
+
+#[test]
+fn source_layer_names_a_printed_protocol_witness_thunk_as_its_witness() {
+    assert_eq!(
+        super::source_layer_callee_name(
+            "merged_protocol_witness_for_FixtureApp_FixtureProto_run_in_conformance___C_FixtureClass_Swift_Hashable_in___C_Synthesized"
+        ),
+        Some("FixtureProto.run.witness".to_owned())
+    );
+    assert_eq!(
+        super::source_layer_callee_name(
+            "protocol_witness_for_FixtureApp_FixtureProto_run_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp"
+        ),
+        Some("FixtureProto.run.witness".to_owned())
+    );
+    assert_eq!(super::source_layer_callee_name("plain_callee"), None);
+    assert_eq!(
+        super::source_layer_callee_name("merged_protocol_witness_for_NotACase"),
+        None
+    );
+}

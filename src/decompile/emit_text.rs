@@ -4166,6 +4166,16 @@ impl Printer<'_> {
                 );
             }
             (Some(name), _) => {
+                // Under the source layer a Swift protocol witness thunk
+                // printed as its flattened `c_identifier`
+                // (`[merged_]protocol_witness_for_...`) is the protocol
+                // method's witness in Swift.
+                let shown = if self.objc_source_helpers {
+                    source_layer_callee_name(name)
+                } else {
+                    None
+                };
+                let name = shown.as_deref().unwrap_or(name.as_str());
                 self.token_with(line, name, kind, site_origin, basis, entity, None);
                 // The instructions that computed a target the name
                 // replaces are cited by the opening bracket.
@@ -10342,6 +10352,21 @@ fn frame_names_available(
                 || matches!(param.place, ParamPlace::Register(var)
                 if rendered.and_then(|types| types.param_name(var)).is_some_and(frame_name))
         })
+}
+
+/// A callee name as the source layer spells it for a Swift protocol
+/// witness thunk: the printed `c_identifier` of the demangled
+/// `[merged] protocol witness for ... in conformance ...` text maps to
+/// the protocol method's witness (`Hashable.hash.witness`). Other names
+/// and the earlier profiles keep the printed spelling.
+fn source_layer_callee_name(name: &str) -> Option<String> {
+    if !(name.starts_with("protocol_witness_for_")
+        || name.starts_with("merged_protocol_witness_for_"))
+    {
+        return None;
+    }
+    let call = super::swift_runtime::swift_call_name(name)?;
+    (!call.path.is_empty()).then_some(call.path)
 }
 
 #[allow(clippy::too_many_arguments)]
