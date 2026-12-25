@@ -1203,6 +1203,87 @@ pub fn printed_closure_display(display: &str) -> Option<String> {
     printed_closure(display).map(|closure| closure.c_name)
 }
 
+/// The Swift path of a printed enum case constructor identifier: the
+/// [`c_identifier`] of a `WC` witness' demangled text
+/// (`enum case for Dispatch.DispatchQoS.QoSClass.userInitiated(Dispatch.DispatchQoS.QoSClass.Type) -> Dispatch.DispatchQoS.QoSClass`)
+/// flattens to
+/// `enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_Dispatch_DispatchQoS_QoSClass`.
+/// That spelling repeats the enum's type path around the `(Enum.Type)`
+/// parameter and the return type, so the case path can be recovered without
+/// guessing:
+///
+/// * strip `enum_case_for_`;
+/// * the remainder is `N _ Q _Type_ Q`, where `Q` is the identifier-safe
+///   type path including its module column and `N` is `Q` plus `_case`;
+/// * both occurrences of the type path must agree (the text before
+///   `_Type_` ends in `_ Q` and the text after it is `Q`), leaving the case
+///   column `N` without `Q`; the module column (`Dispatch`) is dropped, as
+///   for [`symbol`] on the raw symbol;
+/// * the result is `DispatchQoS.QoSClass.userInitiated`.
+///
+/// Returns `None` for any other text, a malformed or inconsistent
+/// spelling, an overlong input or characters outside ASCII identifiers and
+/// `_`.
+pub fn printed_enum_case_path(display: &str) -> Option<String> {
+    let trimmed = display.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_BYTES {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("enum_case_for_")?;
+    let mut search = 0usize;
+    while let Some(found) = rest[search..].find("_Type_") {
+        let at = search + found;
+        search = at + 1;
+        let before = &rest[..at];
+        let after = &rest[at + "_Type_".len()..];
+        if after.is_empty() || before.len() <= after.len() + 1 || !before.ends_with(after) {
+            continue;
+        }
+        let Some(prefix) = before[..before.len() - after.len()].strip_suffix('_') else {
+            continue;
+        };
+        let Some(case) = prefix
+            .strip_prefix(after)
+            .and_then(|rest| rest.strip_prefix('_'))
+        else {
+            continue;
+        };
+        if case.is_empty() || case.starts_with('_') || case.ends_with('_') {
+            continue;
+        }
+        let columns: Vec<&str> = after
+            .split('_')
+            .filter(|column| !column.is_empty())
+            .collect();
+        if columns.len() < 2 {
+            continue;
+        }
+        let module = columns[0];
+        if !module
+            .trim_start_matches('_')
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+        {
+            continue;
+        }
+        let mut path = columns[1..].join(".");
+        path.push('.');
+        path.push_str(case);
+        if path.len() > MAX_TEXT_BYTES {
+            return None;
+        }
+        return Some(path);
+    }
+    None
+}
+
 /// The readable identifier of a partial apply forwarder from its demangled
 /// display (`partial apply forwarder for closure #2 (...) in
 /// FixtureApp.AppDelegate.(setupPanel in _HASH)() -> ()` becomes
@@ -4507,7 +4588,84 @@ mod tests {
         // mangling prefix; callers reconstruct `_$s` before demangling.
         let printed_mangling = "_s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC";
         assert!(!is_swift_symbol(printed_mangling));
-        assert!(crate::demangle_swift::demangle(printed_mangling).text().is_none());
+        assert!(
+            crate::demangle_swift::demangle(printed_mangling)
+                .text()
+                .is_none()
+        );
+
+        // The stdlib symbol spelling (`Dispatch`, SDK name data) and the
+        // flattened `c_identifier` of its demangled text.
+        let dispatch = "_$s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC";
+        assert_eq!(
+            crate::demangle_swift::demangle(dispatch).text(),
+            Some(
+                "enum case for Dispatch.DispatchQoS.QoSClass.userInitiated(Dispatch.DispatchQoS.QoSClass.Type) -> Dispatch.DispatchQoS.QoSClass"
+            )
+        );
+        let case = symbol_of(dispatch);
+        assert_eq!(case.kind, SwiftNameKind::Function);
+        assert_eq!(case.module, "Dispatch");
+        assert_eq!(case.context, ["DispatchQoS", "QoSClass"]);
+        assert_eq!(case.name, "userInitiated");
+        assert_eq!(case.path, "DispatchQoS.QoSClass.userInitiated");
+        assert_eq!(case.c_name, "DispatchQoS_QoSClass_userInitiated");
+        assert!(case.is_static);
+        assert_eq!(
+            case.result.as_deref(),
+            Some("Dispatch.DispatchQoS.QoSClass")
+        );
+        assert_eq!(
+            function_display_name(dispatch).as_deref(),
+            Some("DispatchQoS_QoSClass_userInitiated")
+        );
+        // The flattened C identifier the decompiler prints: the type path is
+        // repeated around `_Type_`; the readable path drops that repetition
+        // and the module column.
+        let flattened = "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_Dispatch_DispatchQoS_QoSClass";
+        assert_eq!(
+            c_identifier(
+                "enum case for Dispatch.DispatchQoS.QoSClass.userInitiated(Dispatch.DispatchQoS.QoSClass.Type) -> Dispatch.DispatchQoS.QoSClass"
+            ),
+            flattened
+        );
+        assert_eq!(
+            printed_enum_case_path(flattened).as_deref(),
+            Some("DispatchQoS.QoSClass.userInitiated")
+        );
+        let synthetic = "enum_case_for_FixtureApp_FixtureQoS_QoSClass_userInitiated_FixtureApp_FixtureQoS_QoSClass_Type_FixtureApp_FixtureQoS_QoSClass";
+        assert_eq!(
+            printed_enum_case_path(synthetic).as_deref(),
+            Some("FixtureQoS.QoSClass.userInitiated")
+        );
+        // A top-level enum case (no nested type) and underscores in the
+        // enum's name.
+        let flat_enum = "enum_case_for_FixtureApp_FixtureOp_enabled_FixtureApp_FixtureOp_Type_FixtureApp_FixtureOp";
+        assert_eq!(
+            printed_enum_case_path(flat_enum).as_deref(),
+            Some("FixtureOp.enabled")
+        );
+        // The readable fields are not themselves flattened identifiers.
+        assert!(printed_enum_case_path("DispatchQoS_QoSClass_userInitiated").is_none());
+        for bad in [
+            "",
+            "enum_case_for_",
+            "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated",
+            "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_Other_Thing",
+            // The prefix before `_Type_` does not start with the type path.
+            "enum_case_for_Other_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_Dispatch_DispatchQoS_QoSClass",
+            // Lower-case module column.
+            "enum_case_for_dispatch_DispatchQoS_QoSClass_userInitiated_dispatch_DispatchQoS_QoSClass_Type_dispatch_DispatchQoS_QoSClass",
+            // No case column between the two type paths.
+            "enum_case_for_Dispatch_DispatchQoS_QoSClass_Dispatch_DispatchQoS_QoSClass_Type_Dispatch_DispatchQoS_QoSClass",
+            "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_",
+            "DispatchQoS.QoSClass.userInitiated",
+            "enum case for Dispatch.DispatchQoS.QoSClass.userInitiated",
+        ] {
+            assert!(printed_enum_case_path(bad).is_none(), "{bad:?}");
+        }
+        let overlong = format!("{flattened}{}", "A".repeat(MAX_DISPLAY_BYTES));
+        assert!(printed_enum_case_path(&overlong).is_none());
         // Malformed enum case text stays rejected.
         assert!(parse_function_name("enum case for ").is_none());
         assert!(parse_function_name("enum case for FixtureApp.FixtureQoS").is_none());

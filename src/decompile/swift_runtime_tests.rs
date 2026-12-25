@@ -1222,12 +1222,20 @@ fn printed_generic_witness_type_columns_reconstruct() {
     assert_eq!(dictionary.receiver_kind, ReceiverKind::Static);
     assert_eq!(dictionary.member, "conformance");
     assert_eq!(dictionary.module, "Swift");
-    assert_eq!(dictionary.owner.as_deref(), Some("Swift.Dictionary<A, B>"));
-    assert_eq!(dictionary.path, "Dictionary<A, B>.Encodable.conformance");
+    // Generic parameter columns (`A`, `B`) are placeholders, not a
+    // concrete conformance type: the path is the protocol's conformance
+    // and the printed type is stated in the evidence only.
+    assert_eq!(dictionary.owner.as_deref(), Some("Swift.Encodable"));
+    assert_eq!(dictionary.path, "Encodable.conformance");
     assert!(
         dictionary
             .evidence
             .contains("generic type `Dictionary<A, B>`"),
+        "{}",
+        dictionary.evidence
+    );
+    assert!(
+        dictionary.evidence.contains("generic parameter placeholder"),
         "{}",
         dictionary.evidence
     );
@@ -1238,8 +1246,8 @@ fn printed_generic_witness_type_columns_reconstruct() {
     assert_eq!(array.kind, SwiftCallKind::WitnessTableAccessor);
     assert_eq!(array.member, "conformance");
     assert_eq!(array.module, "Swift");
-    assert_eq!(array.owner.as_deref(), Some("Swift.Array<A>"));
-    assert_eq!(array.path, "Array<A>.Encodable.conformance");
+    assert_eq!(array.owner.as_deref(), Some("Swift.Encodable"));
+    assert_eq!(array.path, "Encodable.conformance");
 }
 
 #[test]
@@ -1629,4 +1637,186 @@ fn descriptive_stdlib_generic_owners_with_nested_app_types_reconstruct() {
         pair.path,
         "Dictionary<FixtureApp.Key, FixtureApp.Value>.count"
     );
+}
+
+#[test]
+fn generic_metadata_cast_wrapper_collapses_to_the_type_metatype() {
+    // `(uint64_t)` cast of a metadata reference is rewritten to `UInt64(...)`
+    // and ends at the first `<` of a generic type, leaving `UInt64(Type)<...>`:
+    // the cast wrappers only the type name, not its generic arguments.
+    for (written, expected) in [
+        (
+            "v12 = UInt64(Array)<Array<FixtureApp.Item>>.self",
+            "v12 = Array<Array<FixtureApp.Item>>.self",
+        ),
+        ("v11 = UInt64(Set)<String>.self", "v11 = Set<String>.self"),
+        (
+            "UInt64(Dictionary)<String, Int>.self",
+            "Dictionary<String, Int>.self",
+        ),
+        (
+            "v12 = UInt64(Optional)<Dictionary<String, Array<String>>>.self",
+            "v12 = Optional<Dictionary<String, Array<String>>>.self",
+        ),
+        (
+            "UInt64(Array)<FixtureApp.Outer.Inner>.self",
+            "Array<FixtureApp.Outer.Inner>.self",
+        ),
+    ] {
+        assert_eq!(
+            super::swift_runtime::collapse_generic_metadata_casts(written),
+            expected,
+            "{written}"
+        );
+    }
+
+    // An address cast (`UInt64(0x...)`), a scalar cast of a local (`UInt64(v1)`),
+    // a non-`.self` generic type (`UInt64(Array)<A>`) and a lowercase
+    // placeholder name all stay as written.
+    for untouched in [
+        "v13 = UInt64(0x100046210) /* Array<...>.self */",
+        "return UInt64(v1) + UInt64(Int64(v2) >> 63)",
+        "UInt64(Array)<A>",
+        "UInt64(Array)<A>.count",
+        "UInt64(array)<A>.self",
+        "UInt64(Array)<A.self",
+        "let v9: UInt64 = 0",
+    ] {
+        assert_eq!(
+            super::swift_runtime::collapse_generic_metadata_casts(untouched),
+            untouched,
+            "{untouched}"
+        );
+    }
+
+    // Several occurrences in one line all collapse.
+    assert_eq!(
+        super::swift_runtime::collapse_generic_metadata_casts(
+            "x = UInt64(Set)<String>.self + UInt64(Array)<Int>.self"
+        ),
+        "x = Set<String>.self + Array<Int>.self"
+    );
+}
+
+#[test]
+fn printed_generic_conformance_descriptor_with_placeholder_columns_names_the_protocol() {
+    // Single-letter generic parameter columns (`A`, `B`, `T`) in the printed
+    // conformance descriptor are placeholders of the printed signature, not
+    // a concrete conformance type: the path is the protocol's conformance
+    // alone, and the printed type stays in the evidence.
+    let set = call(
+        "protocol_conformance_descriptor_for_where_A_Swift_Encodable_Swift_Dictionary_A_B_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(set.path, "Encodable.conformance");
+    assert_eq!(set.owner.as_deref(), Some("Swift.Encodable"));
+    assert_eq!(set.module, "Swift");
+    assert!(
+        set.evidence.contains("generic parameter placeholder"),
+        "{}",
+        set.evidence
+    );
+
+    let array = call(
+        "protocol_conformance_descriptor_for_A_where_A_Swift_Encodable_Swift_Array_A_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(array.path, "Encodable.conformance");
+
+    let merged = call(
+        "merged_protocol_conformance_descriptor_for_A_where_A_Swift_Encodable_Swift_Array_A_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(merged.path, "Encodable.conformance");
+    assert!(merged.evidence.contains("merged generic protocol conformance descriptor"));
+
+    // A generic conformance whose type columns are concrete keeps its
+    // type path.
+    let concrete = call(
+        "protocol_conformance_descriptor_for_where_A_Swift_Encodable_Swift_Array_Swift_String_Swift_Encodable_in_Swift",
+    );
+    assert_eq!(concrete.path, "Array<String>.Encodable.conformance");
+    assert_eq!(concrete.owner.as_deref(), Some("Swift.Array<String>"));
+    assert!(!concrete.evidence.contains("placeholder"));
+}
+
+#[test]
+fn enum_case_and_printed_closure_identifiers_decode_to_readable_paths() {
+    // The `c_identifier` of a `WC` enum case constructor's demangled text.
+    let case = call(
+        "enum_case_for_FixtureApp_FixtureQoS_QoSClass_userInitiated_FixtureApp_FixtureQoS_QoSClass_Type_FixtureApp_FixtureQoS_QoSClass",
+    );
+    assert_eq!(case.kind, SwiftCallKind::Function);
+    assert_eq!(case.receiver_kind, ReceiverKind::Static);
+    assert!(case.is_static);
+    assert_eq!(case.path, "FixtureQoS.QoSClass.userInitiated");
+    assert_eq!(case.call_display, "FixtureQoS.QoSClass.userInitiated");
+    assert_eq!(case.owner.as_deref(), Some("FixtureQoS.QoSClass"));
+    assert_eq!(case.member, "userInitiated");
+    // The printed identifier drops the module column.
+    assert_eq!(case.module, "");
+    assert!(case.labels.is_empty());
+    assert!(
+        case.evidence.contains("printed enum case constructor identifier"),
+        "{}",
+        case.evidence
+    );
+
+    // A printed partial apply forwarder (`partial_apply_forwarder_for_closure_1_in_...`)
+    // and a printed closure (`closure_1_in_...`) identifier.
+    let forwarder = call(
+        "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_setupPanel_in__0123456789ABCDEF0123456789ABCDEF",
+    );
+    assert_eq!(forwarder.kind, SwiftCallKind::Thunk);
+    assert!(forwarder.is_thunk);
+    assert_eq!(
+        forwarder.path,
+        "AppDelegate.setupPanel.closure1.forwarder"
+    );
+    assert_eq!(forwarder.owner.as_deref(), Some("AppDelegate.setupPanel"));
+    assert_eq!(forwarder.member, "closure1.forwarder");
+    assert_eq!(forwarder.module, "FixtureApp");
+    assert!(forwarder.evidence.contains("partial apply forwarder for closure #1"));
+
+    let closure = call("closure_2_in_FixtureApp_topLevel");
+    assert_eq!(closure.kind, SwiftCallKind::Function);
+    assert!(!closure.is_thunk);
+    assert_eq!(closure.path, "topLevel.closure2");
+    assert_eq!(closure.module, "FixtureApp");
+    assert!(closure.owner.is_none());
+    assert_eq!(closure.receiver_kind, ReceiverKind::StdlibFunction);
+
+    // Malformed spellings stay unclaimed.
+    assert!(swift_call_name("enum_case_for_").is_none());
+    assert!(swift_call_name("enum_case_for_FixtureApp_FixtureQoS").is_none());
+    assert!(swift_call_name("closure_0_in_FixtureApp_topLevel").is_none());
+}
+
+#[test]
+fn demangled_generic_conformance_text_with_placeholder_names_only_the_protocol() {
+    // The demangled text of a generic conformance descriptor whose own type
+    // is generic over `A` (`<A where A: Swift.Decodable> Swift.Set<A> : ...`):
+    // the type is not concrete, so the path is the protocol's conformance
+    // and the generic type is stated in the evidence.
+    let text = "protocol conformance descriptor for <A where A: Swift.Encodable> Swift.Set<A> : Swift.Encodable in Swift";
+    let decoded = super::swift_runtime::witness_text_call(text, text, text)
+        .expect("generic conformance text");
+    assert_eq!(decoded.path, "Encodable.conformance");
+    assert_eq!(decoded.owner.as_deref(), Some("Encodable"));
+    assert!(
+        decoded
+            .evidence
+            .contains("generic parameter placeholder"),
+        "{}",
+        decoded.evidence
+    );
+
+    let nested = "protocol conformance descriptor for <A where A: Swift.Encodable> Swift.Array<Swift.Array<A>> : Swift.Encodable in Swift";
+    let decoded = super::swift_runtime::witness_text_call(nested, nested, nested)
+        .expect("nested generic conformance text");
+    assert_eq!(decoded.path, "Encodable.conformance");
+
+    // A concrete generic type keeps its type path.
+    let concrete = "protocol conformance descriptor for <A where A: Swift.Encodable> Swift.Array<Swift.String> : Swift.Encodable in Swift";
+    let decoded = super::swift_runtime::witness_text_call(concrete, concrete, concrete)
+        .expect("concrete conformance text");
+    assert_eq!(decoded.path, "Array<String>.Encodable.conformance");
+    assert!(!decoded.evidence.contains("placeholder"));
 }

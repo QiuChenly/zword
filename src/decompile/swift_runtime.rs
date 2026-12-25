@@ -1383,6 +1383,90 @@ pub fn rewrite_empty_collection_operands(text: &str) -> String {
     out
 }
 
+/// Remove a scalar address cast split off a generic metatype expression:
+/// `UInt64(Array)<Array<FixtureApp.Item>>.self` → `Array<Array<FixtureApp.Item>>.self`
+/// (`UInt64(Set)<String>.self`, `UInt64(Dictionary)<String, Int>.self`, ...).
+///
+/// A `(uint64_t)` cast of a type-metadata expression is rewritten to
+/// `UInt64(...)`, and when the type is a generic type path the cast's
+/// operand ends at the first `<`, leaving `UInt64(Name)<arguments>` behind.
+/// The `UInt64(Name)` part is exactly the cast of the metatype `Name`; the
+/// generic arguments that follow belong to the type. Only the exact
+/// `UInt64(<TypeName>)<balanced arguments>` shape followed by `.self` is
+/// rewritten: `TypeName` is an ASCII identifier starting with an uppercase
+/// letter, the `<...>` is bracket-balanced, and nothing else is changed.
+/// Text longer than the bound stays as given.
+pub fn collapse_generic_metadata_casts(text: &str) -> String {
+    const MARKER: &str = "UInt64(";
+    if text.len() > MAX_INPUT || !text.contains(MARKER) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(offset) = text[cursor..].find(MARKER) {
+        let start = cursor + offset;
+        let open = start + MARKER.len();
+        // `matching_close` takes the index of the open `(` in the whole
+        // text and returns the index of the matching `)`; one past it is
+        // the end of the cast.
+        let Some(close_index) = matching_close(text, open - 1) else {
+            break;
+        };
+        let close = close_index + 1;
+        let cast_name = text[open..close_index].trim();
+        let after = &text[close..];
+        let is_upper_ident = !cast_name.is_empty()
+            && cast_name
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+            && cast_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if is_upper_ident
+            && after.starts_with('<')
+            && let Some(arguments_len) = matching_angle_close(after)
+            && after[arguments_len..].starts_with(".self")
+            && !after[arguments_len + ".self".len()..]
+                .starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            out.push_str(&text[cursor..start]);
+            out.push_str(cast_name);
+            out.push_str(&after[..arguments_len]);
+            cursor = close + arguments_len;
+            continue;
+        }
+        out.push_str(&text[cursor..close]);
+        cursor = close;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// The byte length of the bracket-balanced `<...>` run that opens at
+/// `text[0]`, including both brackets; `None` when it is not balanced.
+fn matching_angle_close(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            b'>' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            b'(' | b')' | b'{' | b'}' | b';' | b'\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Look up an exact runtime entry, allowing Mach-O's extra leading
 /// underscore.
 fn runtime_entry(input: &str) -> Option<&'static RuntimeEntry> {
@@ -2182,13 +2266,31 @@ fn generic_conformance_descriptor(
     }
     let type_columns = &columns[start..type_end];
     let type_display = reconstruct_std_type_columns(type_columns)?;
-    let path = format!("{type_display}.{protocol_display}.conformance");
     let module = module_in.to_owned();
-    let owner = format!("{module_in}.{type_display}");
-    let evidence = format!(
-        "printed {}protocol conformance descriptor `{name}`: generic type `{type_display}` in `{module_in}`, protocol `{protocol_display}` ({module_in}.{protocol_display})",
-        if merged { "merged " } else { "" }
-    );
+    // A generic parameter column (`A`, `B`, `T`) is a placeholder of the
+    // printed signature, not a type the conformance names: the conformance
+    // record is without a concrete type, so the path is the protocol's
+    // conformance alone and the evidence states the printed type.
+    let has_placeholder = type_columns.iter().any(|column| is_generic_parameter_column(column));
+    let (path, owner, evidence) = if has_placeholder {
+        (
+            format!("{protocol_display}.conformance"),
+            format!("{module_in}.{protocol_display}"),
+            format!(
+                "printed {}generic protocol conformance descriptor `{name}`: generic type `{type_display}` in `{module_in}` (generic parameter placeholder, type not concrete), protocol `{protocol_display}` ({module_in}.{protocol_display})",
+                if merged { "merged " } else { "" }
+            ),
+        )
+    } else {
+        (
+            format!("{type_display}.{protocol_display}.conformance"),
+            format!("{module_in}.{type_display}"),
+            format!(
+                "printed {}protocol conformance descriptor `{name}`: generic type `{type_display}` in `{module_in}`, protocol `{protocol_display}` ({module_in}.{protocol_display})",
+                if merged { "merged " } else { "" }
+            ),
+        )
+    };
     Some(SwiftCallName {
         receiver_kind: ReceiverKind::Static,
         call_display: path.clone(),
@@ -2204,6 +2306,15 @@ fn generic_conformance_descriptor(
         is_thunk: false,
         demangled: None,
     })
+}
+
+/// Whether `column` is a printed generic parameter placeholder: a single
+/// upper-case letter (`A`, `T`) or a dotted parameter (`A.Element`).
+fn is_generic_parameter_column(column: &str) -> bool {
+    column
+        .split('.')
+        .next()
+        .is_some_and(|head| head.len() == 1 && head.starts_with(|ch: char| ch.is_ascii_uppercase()))
 }
 
 /// The column count of a standard-library generic container.
@@ -2509,6 +2620,103 @@ fn conformance_text(type_part: &str, conformance_part: &str) -> Option<String> {
     printed_type_path(&cleaned.join("_"))
 }
 
+/// Decode a printed enum case constructor identifier: the `c_identifier`
+/// of a `WC` witness' demangled text,
+/// `enum_case_for_FixtureApp_FixtureQoS_QoSClass_userInitiated_FixtureApp_FixtureQoS_QoSClass_Type_FixtureApp_FixtureQoS_QoSClass`
+/// → `FixtureQoS.QoSClass.userInitiated` (a static enum case reference;
+/// the name layer's `printed_enum_case_path` recovers the path from the
+/// repeated type columns). Labels stay unknown.
+fn printed_enum_case_call(name: &str) -> Option<SwiftCallName> {
+    if !name.starts_with("enum_case_for_") {
+        return None;
+    }
+    let path = swift_names::printed_enum_case_path(name)?;
+    let (owner, member) = path.rsplit_once('.')?;
+    let owner = owner.to_owned();
+    let member = member.to_owned();
+    let evidence = format!(
+        "printed enum case constructor identifier `{name}` (c_identifier of `enum case for ...` demangled text): case `{owner}.{member}`"
+    );
+    // The printed identifier dropped the module column; the readable path
+    // starts at the outer type (`FixtureQoS.QoSClass.userInitiated`).
+    Some(SwiftCallName {
+        receiver_kind: ReceiverKind::Static,
+        call_display: path.clone(),
+        path,
+        evidence,
+        module: String::new(),
+        extension_module: None,
+        owner: Some(owner),
+        member,
+        labels: Vec::new(),
+        kind: SwiftCallKind::Function,
+        is_static: true,
+        is_thunk: false,
+        demangled: None,
+    })
+}
+
+/// Decode a printed closure or partial apply forwarder identifier
+/// (`partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_setupPanel_in__HASH`,
+/// `closure_1_in_FixtureApp_topLevel`) through the name layer's
+/// `printed_closure`: `AppDelegate.setupPanel.closure1.forwarder`,
+/// `topLevel.closure1`. A forwarder is a thunk; a closure body is an
+/// instance-like function value.
+fn printed_closure_call(name: &str) -> Option<SwiftCallName> {
+    let looks_like_closure = name.strip_prefix('_').unwrap_or(name);
+    if !(looks_like_closure.starts_with("closure_")
+        || looks_like_closure.starts_with("partial_apply_forwarder_for_closure_")
+        || looks_like_closure.starts_with("partial_apply_ObjC_forwarder_for_closure_")
+        || looks_like_closure.starts_with("partial_apply_objc_forwarder_for_closure_"))
+    {
+        return None;
+    }
+    let closure = swift_names::printed_closure(name)?;
+    let mut owner_parts = closure.context.clone();
+    owner_parts.push(closure.method.clone());
+    let owner = (closure.context.iter().any(|part| !part.is_empty()))
+        .then(|| owner_parts.join("."));
+    let member = if closure.forwarder {
+        format!("closure{}.forwarder", closure.number)
+    } else {
+        format!("closure{}", closure.number)
+    };
+    let evidence = format!(
+        "printed {}{} identifier `{name}` (c_identifier of demangled text): `{}{}`",
+        if closure.forwarder {
+            "partial apply forwarder for closure"
+        } else {
+            "closure"
+        },
+        format!(" #{}", closure.number),
+        closure.path,
+        if closure.forwarder { " (thunk)" } else { "" }
+    );
+    Some(SwiftCallName {
+        receiver_kind: if owner.is_some() {
+            ReceiverKind::Instance
+        } else {
+            ReceiverKind::StdlibFunction
+        },
+        path: closure.path.clone(),
+        call_display: closure.path.clone(),
+        evidence,
+        module: closure.module.clone(),
+        extension_module: None,
+        owner,
+        member,
+        labels: Vec::new(),
+        kind: if closure.forwarder {
+            SwiftCallKind::Thunk
+        } else {
+            SwiftCallKind::Function
+        },
+        is_static: false,
+        is_thunk: closure.forwarder,
+        demangled: None,
+    })
+}
+
 /// One alphanumeric run of a printed descriptive identifier and the number
 /// of underscores immediately before it.
 struct DescrPart<'a> {
@@ -2690,6 +2898,12 @@ fn descriptive_labels(module: &str, owner: &str, member: &str) -> Option<&'stati
 fn descriptive_call_name(name: &str) -> Option<SwiftCallName> {
     if name.len() > MAX_DESCRIPTIVE {
         return None;
+    }
+    if let Some(call) = printed_enum_case_call(name) {
+        return Some(call);
+    }
+    if let Some(call) = printed_closure_call(name) {
+        return Some(call);
     }
     let mut rest = name;
     let mut is_static = false;
@@ -3212,7 +3426,13 @@ pub(crate) fn witness_text_call(text: &str, raw: &str, shown: &str) -> Option<Sw
     let owner = witness_type_display(&owner_text);
     let module = module_of_witness_type(type_text);
     let conformance_parts = conformance.and_then(conformance_protocol_name);
-    let (path, member, detail) = if matches!(record, WitnessText::Conformance) {
+    // A conformance descriptor whose own type carries a generic parameter
+    // placeholder (`Swift.Array<A>`) does not name a concrete conformance:
+    // the path is the protocol's conformance alone and the printed type is
+    // stated in the evidence.
+    let generic_placeholder = matches!(record, WitnessText::Conformance)
+        && type_text_has_generic_placeholder(owner_text.as_str());
+    let (path, owner_field, member, detail) = if matches!(record, WitnessText::Conformance) {
         let (protocol, declaring) = conformance_parts?;
         let detail = format!(
             ", protocol `{protocol}`{}",
@@ -3220,11 +3440,23 @@ pub(crate) fn witness_text_call(text: &str, raw: &str, shown: &str) -> Option<Sw
                 .map(|module| format!(" in `{module}`"))
                 .unwrap_or_default()
         );
-        (
-            format!("{owner}.{protocol}.conformance"),
-            "conformance",
-            Some(detail),
-        )
+        if generic_placeholder {
+            (
+                format!("{protocol}.conformance"),
+                protocol.clone(),
+                "conformance",
+                Some(format!(
+                    "{detail}; generic type `{owner}` is a generic parameter placeholder, not a concrete conformance"
+                )),
+            )
+        } else {
+            (
+                format!("{owner}.{protocol}.conformance"),
+                owner.clone(),
+                "conformance",
+                Some(detail),
+            )
+        }
     } else {
         let detail = conformance_parts.map(|(protocol, declaring)| {
             format!(
@@ -3234,7 +3466,12 @@ pub(crate) fn witness_text_call(text: &str, raw: &str, shown: &str) -> Option<Sw
                     .unwrap_or_default()
             )
         });
-        (format!("{owner}.witnessTable"), "witnessTable", detail)
+        (
+            format!("{owner}.witnessTable"),
+            owner.clone(),
+            "witnessTable",
+            detail,
+        )
     };
     let mut evidence = format!(
         "raw Swift symbol `{shown}`: demangled to `{text}` ({}witness {})",
@@ -3259,7 +3496,7 @@ pub(crate) fn witness_text_call(text: &str, raw: &str, shown: &str) -> Option<Sw
         evidence,
         module,
         extension_module: None,
-        owner: Some(owner),
+        owner: Some(owner_field),
         member: member.to_owned(),
         labels: Vec::new(),
         kind: SwiftCallKind::WitnessTableAccessor,
@@ -3288,6 +3525,81 @@ fn conformance_protocol_name(text: &str) -> Option<(String, Option<String>)> {
     let display = witness_type_display(&strip_objc_module(protocol_text));
     let declaring = declaring.filter(|module| is_printed_column(module)).map(str::to_owned);
     Some((display, declaring))
+}
+
+/// Whether a demangled type text spells one of its generic arguments with
+/// a single-letter generic parameter placeholder (`Swift.Array<A>`,
+/// `Swift.Array<Swift.Array<A>>`). A concrete instantiation uses type names
+/// (`Swift.Array<Swift.String>`, `[FixtureApp.Entry]`).
+fn type_text_has_generic_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    // Collection sugar `[A]` / `[A : B]` / `[Key : A]`: each top-level
+    // element is a generic argument.
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        let mut segments: Vec<&str> = Vec::new();
+        for (index, ch) in inner.char_indices() {
+            match ch {
+                '<' | '[' | '(' => depth += 1,
+                '>' | ']' | ')' => depth = depth.saturating_sub(1),
+                ':' | ',' if depth == 0 => {
+                    segments.push(&inner[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        segments.push(&inner[start..]);
+        if segments
+            .iter()
+            .any(|segment| is_generic_parameter_column(segment.trim()))
+        {
+            return true;
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut depth = 1usize;
+        let mut cursor = start;
+        let mut argument_start = start;
+        while cursor < bytes.len() && depth > 0 {
+            match bytes[cursor] {
+                b'<' => depth += 1,
+                b'>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let argument = text[argument_start..cursor].trim();
+                        if is_generic_parameter_column(argument) {
+                            return true;
+                        }
+                    }
+                }
+                b',' if depth == 1 => {
+                    let argument = text[argument_start..cursor].trim();
+                    if is_generic_parameter_column(argument) {
+                        return true;
+                    }
+                    argument_start = cursor + 1;
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if depth > 0 {
+            return false;
+        }
+        // Continue inside the group so nested arguments
+        // (`Swift.Array<Swift.Array<A>>`) are scanned too.
+        index += 1;
+    }
+    false
 }
 
 /// Display path of a type named in a demangled witness/conformance record:
