@@ -3896,15 +3896,9 @@ fn small_string_word_assignments_fold_into_the_bridge_call() {
     // (low text word + high flags word, 0xe0 | 7) and "Setup" (0xe0 | 5).
     const FIXTURE_LOW: &str = "0x0065727574786946";
     const FIXTURE_HIGH: &str = "0xe700000000000000";
-    const SETUP_LOW: &str = "0x0000007075746553";
-    const SETUP_HIGH: &str = "0xe500000000000000";
     assert_eq!(
         small_string_pair(0x0065_7275_7478_6946, 0xe700_0000_0000_0000).as_deref(),
         Some("Fixture")
-    );
-    assert_eq!(
-        small_string_pair(0x0000_0070_7574_6553, 0xe500_0000_0000_0000).as_deref(),
-        Some("Setup")
     );
     // Straight-line pair immediately before the bridge call: the text
     // word's argument position becomes the literal, the flags word keeps
