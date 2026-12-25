@@ -1372,6 +1372,7 @@ fn rewrite_all(
     }
     flush_opaque(&mut out, &mut opaque_run, origins);
     fold_allocated_initializers(&mut out, origins);
+    inline_self_offset_stores(&mut out, origins);
     drop_dead_selector_bindings(&mut out, origins);
     Some(out)
 }
@@ -1697,6 +1698,127 @@ fn fold_allocated_initializers(lines: &mut Vec<SourceLine>, origins: &mut Origin
         index += 1;
         keep
     });
+}
+
+/// The binding of a Swift field offset kept in a local (`let v9 =
+/// self.didDrag`): the x86-64 emitter hoists the offset load of a stored
+/// property used through `(self + offset)` into a temporary, which the
+/// rewrite spells `self.<field>`. Returns `(variable, field)`.
+fn self_offset_binding(line: &SourceLine) -> Option<(String, String)> {
+    let trimmed = line.text.trim();
+    let rest = trimmed.strip_prefix("let ")?;
+    let (name, rhs) = rest.split_once(" = ")?;
+    let name = name.trim();
+    let rhs = rhs.trim().trim_end_matches(';').trim_end();
+    if !is_decl_name(name) {
+        return None;
+    }
+    let field = rhs.strip_prefix("self.")?;
+    if field.is_empty()
+        || !field.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !field.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+    {
+        return None;
+    }
+    Some((name.to_owned(), field.to_owned()))
+}
+
+/// Fold a hoisted field-offset temporary back into the field it names:
+/// `let v9 = self.didDrag` followed by `(self + v9).pointee = 0` (the
+/// x86-64 emitter keeps the offset in a local) is the store `self.didDrag = 0`
+/// the AArch64 slice prints directly. Every `(self + vN).pointee` use of a
+/// local bound once by `let vN = self.<field>` (and not assigned anywhere
+/// else) becomes `self.<field>`; the binding is dropped when nothing else
+/// names it, its origins moving to the next kept line.
+fn inline_self_offset_stores(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    let mut bindings: Vec<(String, String, usize)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((name, field)) = self_offset_binding(line) {
+            bindings.push((name, field, index));
+        }
+    }
+    if bindings.is_empty() {
+        return;
+    }
+    let mut removed: BTreeSet<usize> = BTreeSet::new();
+    for (name, field, definition) in &bindings {
+        // The local is bound exactly once: a second binding or any
+        // assignment to the name means the value is reused for something
+        // else (`var v1 = self.totalPages` then `v1 = ...`).
+        let rebound = bindings.iter().filter(|(other, _, _)| other == name).count() > 1
+            || lines.iter().enumerate().any(|(index, line)| {
+                index != *definition && is_assignment_to(&line.text, name)
+            });
+        if rebound {
+            continue;
+        }
+        let needle = format!("(self + {name}).pointee");
+        let replacement = format!("self.{field}");
+        let mut used = false;
+        for (index, line) in lines.iter_mut().enumerate() {
+            if index == *definition
+                || removed.contains(&index)
+                || !line.text.contains(needle.as_str())
+            {
+                continue;
+            }
+            let new_text = line.text.replace(needle.as_str(), &replacement);
+            *line = build_line(line, &new_text, origins);
+            used = true;
+        }
+        if !used {
+            continue;
+        }
+        let still_used = lines.iter().enumerate().any(|(index, line)| {
+            index != *definition && !removed.contains(&index) && contains_word(&line.text, name)
+        });
+        if !still_used {
+            removed.insert(*definition);
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    let header_index = lines.iter().position(|line| is_function_header(&line.text));
+    let mut pending: Vec<OriginId> = Vec::new();
+    let mut kept: Vec<SourceLine> = Vec::with_capacity(lines.len());
+    for (index, line) in std::mem::take(lines).into_iter().enumerate() {
+        if removed.contains(&index) {
+            pending.extend(line_origins(&line));
+            continue;
+        }
+        let mut line = line;
+        if Some(index) != header_index {
+            attach_pending(&mut line, &mut pending, origins);
+        }
+        kept.push(line);
+    }
+    if !pending.is_empty() {
+        let origin = fold(origins, &pending);
+        if let Some(target) = kept.iter_mut().rev().find(|line| !line.tokens.is_empty()) {
+            target.tokens.push(empty_token(origin));
+        }
+    }
+    *lines = kept;
+}
+
+/// Whether `text` is a statement assigning to `name` (`name = ...`,
+/// `name.f = ...`, `name[x] = ...`): a top-level assignment whose target
+/// starts with `name`. A `let`/`var` declaration, a comparison or a read
+/// is not an assignment.
+fn is_assignment_to(text: &str, name: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with("let ") || trimmed.starts_with("var ") {
+        return false;
+    }
+    let Some((lhs, _)) = split_top_level_assign(trimmed) else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    let Some(rest) = lhs.strip_prefix(name) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(['.', '['])
 }
 
 /// Whether `word` appears in `text` as a whole C identifier.
@@ -2723,6 +2845,10 @@ fn rewrite_expression(text: &str, facts: &Facts<'_>) -> String {
     let out = collapse_string_bridges(&out);
     let out = collapse_initializer_calls(&out);
     let out = collapse_metadata_casts(&out);
+    // A cast split off a generic metatype expression
+    // (`UInt64(Array)<Array<...>>.self`): the cast wraps the type name only,
+    // the generic arguments belong to the type.
+    let out = super::swift_runtime::collapse_generic_metadata_casts(&out);
     // A remaining retain/release wrapper around a value inside an
     // expression (`Self.foo(Swift.retain(v1))`, `Swift.retain(v1)` alone):
     // the pass-through wrappers hide ownership, so the value is shown.
@@ -2856,10 +2982,10 @@ fn wrap_float_lane_literals(text: &str) -> String {
         };
         let comment = &rest[start..start + 2 + close + 2];
         let inner = rest[start + 2..start + 2 + close].trim();
-        let lane = inner == "float" || inner == "double" || is_fp_register(inner);
-        out.push_str(&rest[..start + comment.len()]);
+        out.push_str(&rest[..start]);
         rest = &rest[start + comment.len()..];
-        if !lane {
+        if !is_double_lane(inner) {
+            out.push_str(comment);
             continue;
         }
         // The lane comment applies to the argument that follows it up to
@@ -2884,28 +3010,50 @@ fn wrap_float_lane_literals(text: &str) -> String {
             }
         }
         let operand = &rest[..end];
-        let wrapped = wrap_float_ternary(operand);
-        out.push_str(&wrapped);
+        let wrapped = if has_double_bit_pattern(operand) {
+            wrap_float_ternary(operand)
+        } else {
+            None
+        };
+        match wrapped {
+            Some(wrapped) => {
+                // The lane label is an emitter annotation; a Swift
+                // floating literal needs no label.
+                out.push_str(&wrapped);
+            }
+            None => {
+                out.push_str(comment);
+                out.push_str(operand);
+            }
+        }
         rest = &rest[end..];
     }
     out.push_str(rest);
     out
 }
 
-/// Whether `name` is a floating-point register lane the emitter labels an
-/// argument with (`xmm0`..`xmm15`, `d0`..`d31`, `s0`..`s31` — the AArch64
-/// vector lanes).
-fn is_fp_register(name: &str) -> bool {
-    let digits = |rest: &str, max: usize| {
+/// Whether the emitter's lane label names a 64-bit double lane: the
+/// `double` scalar width, the x86-64 `xmm0`..`xmm15` argument registers,
+/// the AArch64 `v0`..`v31` argument registers and `d0`..`d31` (64-bit
+/// lane spellings). A 32-bit float lane (`float`, `s0`..`s31`) is not a
+/// double and is left as printed.
+fn is_double_lane(name: &str) -> bool {
+    let digits = |rest: &str, width: usize| {
         !rest.is_empty()
-            && rest.len() <= max
+            && rest.len() <= width
             && rest.bytes().all(|b| b.is_ascii_digit())
             && rest.parse::<u32>().is_ok_and(|n| n < 32)
     };
+    if name == "double" {
+        return true;
+    }
     if let Some(rest) = name.strip_prefix("xmm") {
         return digits(rest, 2);
     }
-    if let Some(rest) = name.strip_prefix('d').or_else(|| name.strip_prefix('s')) {
+    if let Some(rest) = name.strip_prefix('v') {
+        return digits(rest, 2);
+    }
+    if let Some(rest) = name.strip_prefix('d') {
         return digits(rest, 2);
     }
     false
@@ -2915,13 +3063,13 @@ fn is_fp_register(name: &str) -> bool {
 /// top-level `?`/`:` branch that is a bare `0x...` literal becomes
 /// `Double(bitPattern: 0x...)`. A non-conditional operand with a leading
 /// hex literal is wrapped whole. Anything else is returned unchanged.
-fn wrap_float_ternary(operand: &str) -> String {
+fn wrap_float_ternary(operand: &str) -> Option<String> {
     let trimmed = operand.trim();
     let leading = operand.len() - operand.trim_start().len();
     let prefix = &operand[..leading];
     let (trimmed, trailing) = trimmed.split_at(trimmed.trim_end().len());
     if is_hex_u64_literal(trimmed) {
-        return format!("{prefix}Double(bitPattern: {trimmed}){trailing}");
+        return Some(format!("{prefix}Double(bitPattern: {trimmed}){trailing}"));
     }
     // Find the top-level `?` and `:` of a conditional.
     let bytes = trimmed.as_bytes();
@@ -2937,25 +3085,58 @@ fn wrap_float_ternary(operand: &str) -> String {
             _ => {}
         }
     }
-    let (Some(question), Some(colon)) = (question, colon) else {
-        return operand.to_owned();
-    };
+    let (question, colon) = (question?, colon?);
     let head = &trimmed[..question];
     let then_branch = trimmed[question + 1..colon].trim();
     let else_branch = trimmed[colon + 1..].trim();
-    let (Some(then_wrapped), Some(else_wrapped)) = (
-        wrap_float_branch(then_branch),
-        wrap_float_branch(else_branch),
-    ) else {
-        return operand.to_owned();
+    let then_wrapped = wrap_float_branch(then_branch)?;
+    let else_wrapped = wrap_float_branch(else_branch)?;
+    Some(format!("{prefix}{head}? {then_wrapped} : {else_wrapped}{trailing}"))
+}
+
+/// Whether the lane-marked operand carries a 64-bit double bit pattern: a
+/// hex literal of more than eight hex digits (`0x3ff0000000000000`), also
+/// on both branches of a conditional (`cond ? 0x... : 0x...`). A 32-bit
+/// `Float` pattern (eight digits or fewer) is not a double and stays as
+/// printed.
+fn has_double_bit_pattern(operand: &str) -> bool {
+    let trimmed = operand.trim();
+    if is_hex_u64_literal(trimmed) {
+        return is_double_bit_pattern(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut question = None;
+    let mut colon = None;
+    for (index, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'?' if depth == 0 && question.is_none() => question = Some(index),
+            b':' if depth == 0 && question.is_some() && colon.is_none() => colon = Some(index),
+            _ => {}
+        }
+    }
+    let (Some(question), Some(colon)) = (question, colon) else {
+        return false;
     };
-    format!("{prefix}{head}? {then_wrapped} : {else_wrapped}{trailing}")
+    is_double_bit_pattern(trimmed[question + 1..colon].trim())
+        && is_double_bit_pattern(trimmed[colon + 1..].trim())
 }
 
 /// A conditional branch as a floating-point literal when it is a bare
 /// 64-bit hex constant (`0x...`), else `None`.
 fn wrap_float_branch(branch: &str) -> Option<String> {
     is_hex_u64_literal(branch).then(|| format!("Double(bitPattern: {branch})"))
+}
+
+/// Whether `literal` is a hex pattern of the 64-bit double width: more
+/// than eight hex digits (a 32-bit `Float` pattern has at most eight).
+fn is_double_bit_pattern(literal: &str) -> bool {
+    let Some(hex) = literal.trim().strip_prefix("0x").or_else(|| literal.trim().strip_prefix("0X")) else {
+        return false;
+    };
+    hex.len() > 8 && is_hex_u64_literal(literal)
 }
 
 /// Remove C pointer-type casts `(struct s_1_2 *)` and `(uint64_t *)`: the
@@ -4504,6 +4685,12 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     if name.is_empty() || name.len() > 400 || depth > 4 {
         return None;
     }
+    // A printed enum case constructor identifier
+    // (`enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_...`):
+    // the case's readable path, as the name layer reads it.
+    if let Some(spelled) = swift_names::printed_enum_case_path(name) {
+        return Some(spelled);
+    }
     if let Some(spelled) = resolve_global(name, facts, depth) {
         return Some(spelled);
     }
@@ -4989,6 +5176,11 @@ fn swift_path(symbol: &SwiftSymbol) -> String {
 /// Anything the tables do not decode returns `None`, and the printed name
 /// stays visible.
 fn mangled_value_spelling(name: &str) -> Option<String> {
+    // A printed enum case constructor identifier (the flattened
+    // `c_identifier` of `enum case for ...`): the case's readable path.
+    if let Some(spelled) = swift_names::printed_enum_case_path(name) {
+        return Some(spelled);
+    }
     if !name.starts_with("_s") || name.len() < 8 || name.len() > 400 {
         return None;
     }
@@ -5007,18 +5199,24 @@ fn mangled_value_spelling(name: &str) -> Option<String> {
         || name.contains("_WZTv_")
         || name.contains("_WZTv")
     {
-        if let Some(global) = swift_names::global(&raw) {
-            return Some(swift_global_spelling(&global));
+        // A one-time initialization slot (`...shared_Wz`): the stored
+        // member is the slot's Swift path (`Type.member`). The length-
+        // prefixed column reader is tried first; the name layer's
+        // `Type.member.onceToken` record is the fallback.
+        if let Some(storage) = swift_static_storage(&raw) {
+            return Some(storage);
         }
         if let Some(symbol) = swift_names::symbol(&raw)
-            && symbol.kind == SwiftNameKind::Global
+            && symbol.kind == SwiftNameKind::Metadata
         {
-            let member = symbol.path.rsplit('.').next().unwrap_or(&symbol.path);
-            if !member.is_empty() && symbol.path.contains('.') {
-                let owner = symbol.path.rsplit_once('.').map(|(owner, _)| owner)?;
+            let stem = symbol
+                .path
+                .strip_suffix(".onceToken")
+                .or_else(|| symbol.path.strip_suffix(".onceInitializer"))?;
+            if let Some((owner, member)) = stem.rsplit_once('.') {
                 return Some(format!("{}.{member}", short_type_path(owner)));
             }
-            return (!member.is_empty()).then(|| member.to_owned());
+            return Some(stem.to_owned());
         }
     }
     None

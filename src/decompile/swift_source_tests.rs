@@ -1969,4 +1969,317 @@ fn arm64_selector_stub_unknown_selector_stays_readable() {
     );
 }
 
+#[test]
+fn mangled_value_arguments_spell_their_swift_path() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // An enum case's constructor witness (`...FWC`, an application-module
+    // synthetic name) used as a call argument: the enum's case reference.
+    assert_eq!(
+        rewrite_expression("_s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC", &facts),
+        "DispatchQoS.QoSClass.userInitiated"
+    );
+    // An application module keeps its type path without the module column.
+    assert_eq!(
+        rewrite_expression("_s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC", &facts),
+        "FixtureQoS.QoSClass.userInitiated"
+    );
+    // The `_$s` spelling was reconstructed from the printed `_s` name.
+    assert_eq!(
+        rewrite_expression(
+            "(v6.field_68)(v7, _s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC, v5)",
+            &facts
+        ),
+        "(v6.field_68)(v7, DispatchQoS.QoSClass.userInitiated, v5)"
+    );
+    // An application global slot (`..._Wz`) is the global's Swift path.
+    assert_eq!(
+        rewrite_expression("_s10FixtureApp13HotKeyManagerC6shared_Wz", &facts),
+        "HotKeyManager.shared"
+    );
+    // A mangled name the tables cannot read stays as printed.
+    assert_eq!(
+        rewrite_expression("_s8Bogus_Q_ZZZQ", &facts),
+        "_s8Bogus_Q_ZZZQ"
+    );
+    // Non-mangled identifiers are not touched.
+    assert_eq!(rewrite_expression("someGlobal", &facts), "someGlobal");
+    // A flattened printed enum case constructor identifier (the
+    // `c_identifier` of `enum case for ...`): the name layer reads the
+    // case path and the argument is spelled with it.
+    let flat = "enum_case_for_FixtureApp_FixtureQoS_QoSClass_userInitiated_FixtureApp_FixtureQoS_QoSClass_Type_FixtureApp_FixtureQoS_QoSClass";
+    assert_eq!(
+        rewrite_expression(flat, &facts),
+        "FixtureQoS.QoSClass.userInitiated"
+    );
+    assert_eq!(
+        rewrite_expression(
+            &format!("(v6.field_68)(v7, {flat}, v5)"),
+            &facts
+        ),
+        "(v6.field_68)(v7, FixtureQoS.QoSClass.userInitiated, v5)"
+    );
+    // A malformed flattened identifier stays as printed.
+    assert_eq!(
+        rewrite_expression("enum_case_for_NotACase", &facts),
+        "enum_case_for_NotACase"
+    );
+}
 
+#[test]
+fn pure_expression_statements_and_self_assignments_are_dropped() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let o = |instruction: u32| instruction + 1;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod(struct s_1000_2 *rdi) {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        // A bare metatype reference: no effect.
+        source_line(
+            "    OS_dispatch_queue.self;",
+            &[("OS_dispatch_queue", TokenKind::Type, o(1))],
+        ),
+        // A bare static member (enum case) reference: no effect.
+        source_line(
+            "    DispatchQoS.unspecified;",
+            &[("DispatchQoS", TokenKind::Type, o(2))],
+        ),
+        // A self-assignment writes nothing.
+        source_line(
+            "    var_50.field_0 = var_50.field_0;",
+            &[("var_50", TokenKind::Local, o(3))],
+        ),
+        // A call, a variable member reference and an assignment to a
+        // different value are kept.
+        source_line("    Self.refresh();", &[("Self", TokenKind::Type, o(4))]),
+        source_line("    v1.description;", &[("v1", TokenKind::Local, o(5))]),
+        source_line(
+            "    var_50.field_0 = 0x10;",
+            &[("field_0", TokenKind::Field, o(6))],
+        ),
+        source_line("}", &[]),
+    ];
+    let texts = rewrite_lines(lines, &facts, 7);
+    assert!(
+        !texts.iter().any(|text| text.contains("OS_dispatch_queue.self")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("DispatchQoS.unspecified")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "var_50.field_0 = var_50.field_0"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "Self.refresh()"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "v1.description"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "var_50.field_0 = 0x10"),
+        "{texts:?}"
+    );
+    // The dropped lines' instructions stay cited by the kept lines.
+    let mut origins = OriginTable::new();
+    for instruction in 0..3 {
+        origins.single(instruction);
+    }
+    let raw_lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            "    OS_dispatch_queue.self;",
+            &[("OS_dispatch_queue", TokenKind::Type, o(1))],
+        ),
+        source_line("}", &[("}", TokenKind::Punct, o(2))]),
+    ];
+    let out = rewrite_all(&raw_lines, 0, &facts, &mut origins, 3).expect("rewritten");
+    let mut cited = vec![false; 3];
+    for token in out.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for (instruction, hit) in cited.iter().enumerate() {
+        assert!(*hit, "instruction {instruction} uncited");
+    }
+}
+
+#[test]
+fn floating_point_lane_literals_become_double_literals() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // The emitter's lane label on a call argument (`/*xmm0*/ 0x...`) marks
+    // the bits as a double: `swift_expr` prints the finite value and the
+    // emitter label is dropped.
+    assert_eq!(
+        rewrite_expression(
+            "Self.animateIconScale(/*xmm0*/ 0x3ff0000000000000, /*xmm1*/ 0x3fc1eb851eb851ec)",
+            &facts
+        ),
+        "Self.animateIconScale(1.0, 0.14)"
+    );
+    // A ternary in a lane-marked argument wraps both branches.
+    assert_eq!(
+        rewrite_expression(
+            "Self.animateIconScale(/*xmm0*/ v4 != 0 ? 0x3ff0000000000000 : 0x3fc1eb851eb851ec, /*xmm1*/ 0xbff0000000000000)",
+            &facts
+        ),
+        "Self.animateIconScale(v4 != 0 ? 1.0 : 0.14, -1.0)"
+    );
+    // An AArch64 `v` register lane label is a double lane too.
+    assert_eq!(
+        rewrite_expression("Self.fade(/*v0*/ 0x4000000000000000)", &facts),
+        "Self.fade(2.0)"
+    );
+    // Without a lane label the integer bits stay as printed: the value
+    // is not claimed floating-point.
+    assert_eq!(
+        rewrite_expression("Self.address(0x3ff0000000000000)", &facts),
+        "Self.address(0x3ff0000000000000)"
+    );
+    // A non-lane comment does not trigger wrapping.
+    assert_eq!(
+        rewrite_expression("Self.address(/* src */ 0x3ff0000000000000)", &facts),
+        "Self.address(/* src */ 0x3ff0000000000000)"
+    );
+    // A 32-bit float lane (`/*float*/`) is not a double: the bits stay
+    // with their emitter label.
+    assert_eq!(
+        rewrite_expression("Self.scale(/*float*/ 0x3f800000)", &facts),
+        "Self.scale(/*float*/ 0x3f800000)"
+    );
+    // A lane-marked non-literal argument keeps its label and value; the
+    // literal neighbour still converts.
+    assert_eq!(
+        rewrite_expression(
+            "Self.animateIconScale(/*xmm0*/ v4, /*xmm1*/ 0x3fc1eb851eb851ec)",
+            &facts
+        ),
+        "Self.animateIconScale(/*xmm0*/ v4, 0.14)"
+    );
+}
+
+#[test]
+fn hoisted_self_offset_store_is_inlined() {
+    // x86-64 keeps a stored-property offset in a local
+    // (`let v9 = self.didDrag`, rewritten from the offset symbol load) and
+    // stores through `(self + v9).pointee`; the AArch64 slice prints
+    // `self.didDrag = 0` directly. The hoisted offset folds back into the
+    // field and the unused binding drops with its origins kept.
+    let o = |instruction: u32| instruction + 1;
+    let mut origins = OriginTable::new();
+    for instruction in 0..6 {
+        origins.single(instruction);
+    }
+    let mut lines = vec![
+        source_line("func AppDelegate.demoMethod() {", &[("func", TokenKind::Keyword, o(0))]),
+        source_line(
+            "    let v9 = self.didDrag",
+            &[("v9", TokenKind::Local, o(1))],
+        ),
+        source_line(
+            "    (self + v9).pointee = 0",
+            &[("v9", TokenKind::Local, o(2))],
+        ),
+        source_line("    let v3 = self.lastScrollPageTime", &[("v3", TokenKind::Local, o(3))]),
+        source_line(
+            "    let v4 = __float_bits(/*xmm0*/ v2, src=(self + v3).pointee)",
+            &[("v3", TokenKind::Local, o(4))],
+        ),
+        source_line("}", &[("}", TokenKind::Punct, o(5))]),
+    ];
+    inline_self_offset_stores(&mut lines, &mut origins);
+    let texts: Vec<String> = lines.iter().map(|line| line.text.trim().to_owned()).collect();
+    assert!(texts.iter().any(|text| text == "self.didDrag = 0"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("v9")), "{texts:?}");
+    // The read through the same hoisted offset is the field too; the
+    // binding drops once nothing names it.
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "let v4 = __float_bits(/*xmm0*/ v2, src=self.lastScrollPageTime)"),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|text| text.contains("v3")), "{texts:?}");
+    // Every instruction of the dropped definitions stays cited.
+    let mut cited = vec![false; 6];
+    for token in lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for (instruction, hit) in cited.iter().enumerate() {
+        assert!(*hit, "instruction {instruction} uncited: {texts:?}");
+    }
+
+    // A locally reassigned offset (`var v1 = self.totalPages` then
+    // `v1 = ...`) is not a hoisted offset constant: its uses stay.
+    let mut origins = OriginTable::new();
+    for instruction in 0..3 {
+        origins.single(instruction);
+    }
+    let mut lines = vec![
+        source_line("func AppDelegate.demoMethod() {", &[("func", TokenKind::Keyword, o(0))]),
+        source_line("    var v1 = self.totalPages", &[]),
+        source_line("    if Int64((self + v1).pointee) < 2 { return }", &[]),
+    ];
+    inline_self_offset_stores(&mut lines, &mut origins);
+    let texts: Vec<String> = lines.iter().map(|line| line.text.trim().to_owned()).collect();
+    assert!(
+        texts.iter().any(|text| text == "if Int64((self + v1).pointee) < 2 { return }"),
+        "{texts:?}"
+    );
+    // A binding still named by another line after the fold is kept.
+    let mut origins = OriginTable::new();
+    for instruction in 0..4 {
+        origins.single(instruction);
+    }
+    let mut lines = vec![
+        source_line("func AppDelegate.demoMethod() {", &[("func", TokenKind::Keyword, o(0))]),
+        source_line("    let v3 = self.lastScrollPageTime", &[]),
+        source_line("    (self + v3).pointee = var_28", &[]),
+        source_line("    let v4 = v3", &[]),
+    ];
+    inline_self_offset_stores(&mut lines, &mut origins);
+    let texts: Vec<String> = lines.iter().map(|line| line.text.trim().to_owned()).collect();
+    assert!(texts.iter().any(|text| text == "self.lastScrollPageTime = var_28"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "let v3 = self.lastScrollPageTime"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "let v4 = v3"), "{texts:?}");
+}
+
+#[test]
+fn generic_metadata_cast_wrapper_collapses_in_rewritten_expressions() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // The cast wraps the type name only (`UInt64(Array)`), the generic
+    // arguments follow: the whole metatype stays.
+    assert_eq!(
+        rewrite_expression("UInt64(Array)<Array<FixtureApp.Item>>.self", &facts),
+        "Array<Array<FixtureApp.Item>>.self"
+    );
+    assert_eq!(
+        rewrite_expression("v12 = UInt64(Array)<Array<FixtureApp.Item>>.self", &facts),
+        "v12 = Array<Array<FixtureApp.Item>>.self"
+    );
+    assert_eq!(
+        rewrite_expression("UInt64(Set)<String>.self", &facts),
+        "Set<String>.self"
+    );
+    assert_eq!(
+        rewrite_expression("UInt64(Dictionary)<String, Int>.self", &facts),
+        "Dictionary<String, Int>.self"
+    );
+    // A cast that is not a metatype stays as printed.
+    assert_eq!(
+        rewrite_expression("UInt64(v1) + 1", &facts),
+        "UInt64(v1) + 1"
+    );
+}
