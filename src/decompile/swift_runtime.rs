@@ -4285,6 +4285,37 @@ struct LiteCall {
 }
 
 fn light_call_parse(text: &str) -> Option<LiteCall> {
+    // A specialization prefix (`generic specialization <...> of ...`,
+    // `function signature specialization <...> of ...`): the parameters are
+    // not part of the name; parse the specialized entity after ` of `.
+    if text.starts_with("generic specialization <")
+        || text.starts_with("function signature specialization <")
+    {
+        let open = text.find('<')?;
+        let mut depth = 1usize;
+        let mut close = None;
+        for (offset, ch) in text[open + 1..].char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + 1 + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        let after = text[close + 1..].trim_start().strip_prefix("of ")?;
+        return light_call_parse(after.trim_start());
+    }
+    if let Some(after) = text.strip_prefix("(extension in ")
+        && let Some(close) = after.find("):")
+    {
+        return light_call_parse(after[close + 2..].trim_start());
+    }
     if let Some((entity, _result)) = text.split_once(" : ") {
         let parts = split_qualified_entity(entity)?;
         let last = parts.last()?.clone();
@@ -4472,7 +4503,7 @@ fn call_from_demangled_text(
     base_note: Option<&str>,
 ) -> Option<SwiftCallName> {
     let text = strip_unmangled_suffix(text.trim());
-    let (flags, rest) = preprocess_demangled(text)?;
+    let (mut flags, rest) = preprocess_demangled(text)?;
     if !has_callable_shape(&rest) {
         return None;
     }
@@ -4498,6 +4529,12 @@ fn call_from_demangled_text(
         ) {
             return Some(call);
         }
+    }
+    // A retroactive extension prefix (`(extension in Swift):...`) may sit
+    // after a specialization prefix; the light parser drops both and the
+    // extension module is kept in the flags.
+    if flags.extension_module.is_none() {
+        flags.extension_module = extension_in_text(text);
     }
     let lite = light_call_parse(&rest)?;
     let (module, context) = split_module_and_context(lite.context);
@@ -4584,6 +4621,22 @@ fn split_extension_module(module: &str) -> (Option<String>, String) {
     (None, module.to_owned())
 }
 
+/// The module of a retroactive extension prefix in demangled text
+/// (`(extension in Foundation):...`), without the surrounding punctuation.
+fn extension_in_text(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("(extension in ").or_else(|| {
+        text.find(" of (extension in ")
+            .map(|at| &text[at + " of (extension in ".len()..])
+    })?;
+    let close = rest.find("):")?;
+    let module = rest[..close].trim();
+    (!module.is_empty()
+        && module
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+    .then(|| module.to_owned())
+}
+
 /// Convert a name-layer [`SwiftSymbol`] into a [`SwiftCallName`].
 fn convert_symbol_with_evidence(
     symbol: SwiftSymbol,
@@ -4597,6 +4650,9 @@ fn convert_symbol_with_evidence(
     let (mut extension_module, module) = split_extension_module(&symbol.module);
     if extension_module.is_none() {
         extension_module = flags.and_then(|flags| flags.extension_module.clone());
+    }
+    if extension_module.is_none() {
+        extension_module = demangled.and_then(extension_in_text);
     }
     let mut evidence = evidence_override.unwrap_or_else(|| match demangled {
         Some(text) => format!("raw Swift symbol `{shown}`: demangled to `{text}`"),

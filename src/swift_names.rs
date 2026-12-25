@@ -869,7 +869,7 @@ pub fn parse_function_name(text: &str) -> Option<SwiftSymbol> {
         return None;
     }
     let symbol = parse_entity_text(text)
-        .filter(|symbol| symbol.kind == SwiftNameKind::Accessor)
+        .filter(|symbol| matches!(symbol.kind, SwiftNameKind::Accessor | SwiftNameKind::Thunk))
         .or_else(|| parse_function_text(text))?;
     matches!(
         symbol.kind,
@@ -975,6 +975,14 @@ pub fn symbol(raw_symbol: &str) -> Option<SwiftSymbol> {
 ///   path (`Panel.methodLookup`);
 /// * witness tables and conformance descriptors: `<Type>.witnessTable`,
 ///   `<Type>.<Protocol>.conformance`;
+/// * property accessors: the module-less path (`PanelSettings.title.setter`);
+///   accessor and function thunks: their target path (`Panel.showPanel()`,
+///   `JSONEncoder.outputFormatting.setter`, `Panel.canBecomeKey.getter`),
+///   with `.methodDescriptor` for method descriptors
+///   (`Panel.showPanel.methodDescriptor`);
+/// * generic conformance descriptors: `<Type>.<Protocol>.conformance` with
+///   the generic signature dropped (`Dictionary.Encodable.conformance`,
+///   `Array.Encodable.conformance`);
 /// * globals and field offsets: `Module.member`, `Type.field`;
 /// * Objective-C methods and runtime class names keep their readable form
 ///   (`NSApplication.setDelegate`, `FixtureApp.Panel`).
@@ -1001,15 +1009,16 @@ pub fn display_name(raw_symbol: &str) -> Option<String> {
         SwiftNameKind::Global => symbol.display,
         SwiftNameKind::FieldOffset => symbol.display,
         SwiftNameKind::Class | SwiftNameKind::ObjCMethod => symbol.display,
+        SwiftNameKind::Accessor => symbol.path,
         SwiftNameKind::TypeMetadataAccessor
         | SwiftNameKind::TypeDescriptor
         | SwiftNameKind::Metadata => metadata_display_name(&symbol),
+        SwiftNameKind::Thunk if symbol.path.ends_with(".methodDescriptor") => symbol.path,
         SwiftNameKind::Function
-        | SwiftNameKind::Accessor
+        | SwiftNameKind::Thunk
         | SwiftNameKind::Initializer
         | SwiftNameKind::Deinitializer
-        | SwiftNameKind::Closure
-        | SwiftNameKind::Thunk => symbol.display,
+        | SwiftNameKind::Closure => symbol.display,
     };
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_NAME_BYTES {
@@ -1741,10 +1750,37 @@ fn parse_symbol_text(text: &str) -> Option<SwiftSymbol> {
 /// text (after the normal module prefix and any `static`). Returns `None`
 /// when the text is a function or a descriptor.
 fn parse_entity_text(text: &str) -> Option<SwiftSymbol> {
-    let (is_static, text) = match text.strip_prefix("static ") {
-        Some(rest) => (true, rest.trim()),
-        None => (false, text),
-    };
+    let mut text = text.trim();
+    let mut is_static = false;
+    let mut method_descriptor = false;
+    let mut thunk = false;
+    let mut merged = false;
+    loop {
+        if let Some(rest) = text.strip_prefix("static ") {
+            is_static = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("method descriptor for ") {
+            method_descriptor = true;
+            thunk = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("dispatch thunk of ") {
+            thunk = true;
+            text = rest.trim();
+        } else if let Some(rest) = text
+            .strip_prefix("@objc ")
+            .or_else(|| text.strip_prefix("@nonobjc "))
+            .or_else(|| text.strip_prefix("dynamic "))
+            .or_else(|| text.strip_prefix("super "))
+        {
+            thunk = true;
+            text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("merged ") {
+            merged = true;
+            text = rest.trim();
+        } else {
+            break;
+        }
+    }
     let (entity, declared) = text.split_once(" : ")?;
     let declared = strip_objc_module(declared.trim());
     if declared.is_empty() || declared.len() > MAX_TEXT_BYTES {
@@ -1777,7 +1813,12 @@ fn parse_entity_text(text: &str) -> Option<SwiftSymbol> {
                 | "nativeOwningAddressor"
         )
     );
-    let name = if accessor && cleaned.len() >= 2 {
+    if (thunk || merged) && !accessor {
+        // A thunk or method descriptor always names a function or an
+        // accessor, never a global variable.
+        return None;
+    }
+    let mut name = if accessor && cleaned.len() >= 2 {
         format!(
             "{}.{}",
             cleaned[cleaned.len() - 2],
@@ -1791,23 +1832,33 @@ fn parse_entity_text(text: &str) -> Option<SwiftSymbol> {
     } else {
         cleaned[..cleaned.len() - 1].to_vec()
     };
-    let path = if context.is_empty() {
+    let mut path = if context.is_empty() {
         name.clone()
     } else {
         format!("{}.{}", context.join("."), name)
     };
-    let c_name = c_identifier(&format!("{module}.{path}"));
-    let display = format!("{module}.{path}");
-    Some(SwiftSymbol {
-        kind: if accessor {
-            SwiftNameKind::Accessor
+    let (kind, display) = if accessor {
+        if method_descriptor {
+            name.push_str(".methodDescriptor");
+            path.push_str(".methodDescriptor");
+            (SwiftNameKind::Thunk, path.clone())
+        } else if thunk || merged {
+            // `dispatch thunk of T.prop.setter : U`, `@objc T.prop.getter : U`:
+            // the accessor's readable path, module-less.
+            (SwiftNameKind::Thunk, path.clone())
         } else {
-            SwiftNameKind::Global
-        },
+            (SwiftNameKind::Accessor, format!("{module}.{path}"))
+        }
+    } else {
+        (SwiftNameKind::Global, format!("{module}.{path}"))
+    };
+    let c_name = c_identifier(&format!("{module}.{path}"));
+    Some(SwiftSymbol {
+        kind,
         module,
         context,
         name,
-        path: path.clone(),
+        path,
         display,
         c_name,
         parameters: Vec::new(),
@@ -1819,6 +1870,27 @@ fn parse_entity_text(text: &str) -> Option<SwiftSymbol> {
 
 /// Parse a callable function, method, initializer, closure or thunk from
 /// demangled text.
+/// Byte offset of the `>` matching the `<` that opened `text` (the text
+/// starts right after that `<`). Nested `<...>` groups (a generic type
+/// among the specialization arguments, `Swift.Array<Swift.String>`) are
+/// skipped.
+fn matching_angle(text: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
     let mut text = text.trim();
     if text.is_empty() || text.len() > MAX_TEXT_BYTES {
@@ -1829,6 +1901,7 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
     let mut method_descriptor = false;
     let mut merged = false;
     let mut thunk = false;
+    let mut specialized = false;
     let mut enum_case = false;
     let mut closure_prefix = None;
     loop {
@@ -1865,14 +1938,25 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
             method_descriptor = true;
             thunk = true;
             text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("generic specialization <") {
+            // `generic specialization <Swift.String> of Module.Type.method(...)`:
+            // the specialization arguments are not part of the name; the
+            // base entity is the callable with the `.specialized` suffix.
+            let close = matching_angle(rest)?;
+            let after = rest[close + 1..].trim_start();
+            let after = after.strip_prefix("of ")?;
+            specialized = true;
+            thunk = true;
+            text = after.trim();
         } else if let Some(rest) = text.strip_prefix("function signature specialization <") {
             // `function signature specialization <Arg[0] = Dead> of
             // Module.Type.method(...)`: the specialization attributes are
             // not part of the name. The `of ` after the closing `>` must
             // follow; a malformed prefix returns `None`.
-            let close = rest.find('>')?;
+            let close = matching_angle(rest)?;
             let after = rest[close + 1..].trim_start();
             let after = after.strip_prefix("of ")?;
+            specialized = true;
             thunk = true;
             text = after.trim();
         } else if let Some(rest) = text.strip_prefix("outlined ") {
@@ -1942,6 +2026,8 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
         ".methodDescriptor"
     } else if merged {
         ".merged"
+    } else if specialized {
+        ".specialized"
     } else {
         ""
     };
@@ -2031,7 +2117,11 @@ fn mangled_module(raw: &str) -> Option<String> {
         .trim_start_matches('_')
         .strip_prefix('$')?
         .strip_prefix('s')
-        .or_else(|| raw.trim_start_matches('_').strip_prefix('$')?.strip_prefix('S'))?;
+        .or_else(|| {
+            raw.trim_start_matches('_')
+                .strip_prefix('$')?
+                .strip_prefix('S')
+        })?;
     let digits = body.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
         return None;
@@ -2849,6 +2939,20 @@ fn label_signature(parameters: &[SwiftParameter]) -> String {
     format!("({})", labels.join(""))
 }
 
+/// Strip a leading generic signature `<...>` from demangled metadata text
+/// (`<A where A: Swift.Encodable> Swift.Array<A>` →
+/// `Swift.Array<A>`). Text that does not start with a balanced `<...>` is
+/// returned trimmed and unchanged.
+fn strip_generic_signature_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('<')
+        && let Some(close) = matching_close(trimmed, 0)
+    {
+        return trimmed[close + 1..].trim_start();
+    }
+    trimmed
+}
+
 /// Parse metadata and descriptor records that demangle to an English
 /// sentence (`type metadata accessor for ...`, `nominal type descriptor for
 /// ...`, `direct field offset for ...`, protocol witnesses, ...).
@@ -2996,7 +3100,15 @@ fn parse_metadata_text(text: &str) -> Option<SwiftSymbol> {
             split_top_level_sep(rest, " in conformance ").map_or(rest, |(head, _)| head);
         return metadata_symbol(type_text, "protocolWitnessTable", SwiftNameKind::Metadata);
     }
-    if let Some(rest) = text.strip_prefix("protocol conformance descriptor for ") {
+    if let Some(rest) = text
+        .strip_prefix("protocol conformance descriptor for ")
+        .or_else(|| text.strip_prefix("protocol conformance descriptor runtime record for "))
+    {
+        // A generic conformance opens with its signature
+        // (`<A where A: Swift.Encodable> Swift.Array<A>` or
+        // `< where A: Swift.Encodable, B: Swift.Encodable> Swift.Dictionary<A, B>`);
+        // the signature is not part of the type path.
+        let rest = strip_generic_signature_prefix(rest);
         let type_text = split_top_level_sep(rest, " : ").map_or(rest, |(head, _)| head);
         let mut symbol =
             metadata_symbol(type_text, "protocolConformance", SwiftNameKind::Metadata)?;
@@ -3195,7 +3307,12 @@ fn type_text_has_generic_placeholder(text: &str) -> bool {
                 end += 1;
             }
             let argument = &text[start..end];
-            if argument.len() == 1 && argument.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+            if argument.len() == 1
+                && argument
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_uppercase())
+            {
                 return true;
             }
         }
@@ -5377,7 +5494,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn witnesses_value_witnesses_closures_and_display_names_are_readable() {
         // Synthetic symbols compiled with the system Swift toolchain
         // (FixtureApp) and checked with `swift-demangle`.
@@ -5578,8 +5694,8 @@ mod tests {
         )
         .expect("specialized function");
         assert_eq!(specialized.kind, SwiftNameKind::Thunk);
-        assert_eq!(specialized.path, "FixtureBox.init");
-        assert_eq!(specialized.c_name, "FixtureBox_init");
+        assert_eq!(specialized.path, "FixtureBox.init.specialized");
+        assert_eq!(specialized.c_name, "FixtureBox_init_specialized");
         assert!(!specialized.display.contains('<'));
         assert!(!specialized.display.contains("specialization"));
         let outlined = parse_symbol_text("outlined init with take of Foundation.URL?")
@@ -5745,6 +5861,189 @@ mod tests {
         // Overlong input never produces an overlong display.
         let long = format!("$s10FixtureApp4free1xS2i_tF{}", "A".repeat(5_000));
         assert!(display_name(&long).is_none());
+    }
+
+    #[test]
+    fn conformance_descriptors_and_thunk_entity_names_are_readable() {
+        // (a) Protocol conformance descriptors, including generic
+        // conformances with a `where` clause.
+        let array_enc = "protocol conformance descriptor for <A where A: Swift.Encodable> Swift.Array<A> : Swift.Encodable in Swift";
+        let array = parse_symbol_text(array_enc).expect("generic Array conformance");
+        assert_eq!(array.kind, SwiftNameKind::Metadata);
+        assert_eq!(array.module, "Swift");
+        assert_eq!(array.path, "Array.protocolConformance");
+        assert_eq!(array.signature, "conformance Swift.Encodable");
+        assert_eq!(
+            display_name(array_enc).as_deref(),
+            Some("Array.Encodable.conformance")
+        );
+        let dict_enc = "protocol conformance descriptor for < where A: Swift.Encodable, B: Swift.Encodable> Swift.Dictionary<A, B> : Swift.Encodable in Swift";
+        let dictionary = parse_symbol_text(dict_enc).expect("generic Dictionary conformance");
+        assert_eq!(dictionary.kind, SwiftNameKind::Metadata);
+        assert_eq!(dictionary.path, "Dictionary.protocolConformance");
+        assert_eq!(
+            display_name(dict_enc).as_deref(),
+            Some("Dictionary.Encodable.conformance")
+        );
+        // Raw generic conformance descriptor symbols (`...Mc`).
+        let raw_array = symbol_of("_$sSayxGSEsSERzlMc");
+        assert_eq!(raw_array.path, "Array.protocolConformance");
+        assert_eq!(
+            display_name("_$sSayxGSEsSERzlMc").as_deref(),
+            Some("Array.Encodable.conformance")
+        );
+        let raw_dictionary = symbol_of("_$sSDyxq_GSEsSERzSER_rlMc");
+        assert_eq!(raw_dictionary.path, "Dictionary.protocolConformance");
+        assert_eq!(
+            display_name("_$sSDyxq_GSEsSERzSER_rlMc").as_deref(),
+            Some("Dictionary.Encodable.conformance")
+        );
+        // `merged` keeps the record.
+        let merged = parse_symbol_text(
+            "merged protocol conformance descriptor for <A where A: Swift.Encodable> Swift.Array<A> : Swift.Encodable in Swift",
+        )
+        .expect("merged generic conformance");
+        assert_eq!(merged.path, "Array.protocolConformance");
+        // A non-generic conformance descriptor and its runtime record.
+        let plain = "protocol conformance descriptor for FixtureApp.FixtureHash : Swift.Hashable in FixtureApp";
+        assert_eq!(
+            display_name(plain).as_deref(),
+            Some("FixtureHash.Hashable.conformance")
+        );
+        let runtime_record = "protocol conformance descriptor runtime record for FixtureApp.FixtureHash : Swift.Hashable in FixtureApp";
+        assert_eq!(
+            display_name(runtime_record).as_deref(),
+            Some("FixtureHash.Hashable.conformance")
+        );
+        assert_eq!(
+            display_name("$s10FixtureApp0A4HashVSHAAHc").as_deref(),
+            Some("FixtureHash.Hashable.conformance")
+        );
+        // Malformed conformance text stays rejected.
+        assert!(parse_symbol_text("protocol conformance descriptor for ").is_none());
+        assert!(
+            parse_symbol_text("protocol conformance descriptor for <A where A: Swift.Encodable Swift.Array<A> : Swift.Encodable in Swift")
+                .is_none()
+        );
+
+        // (b) Method descriptors: functions keep `.methodDescriptor` without
+        // the call parentheses; accessor descriptors keep the accessor tag.
+        let descriptor = function_of("_$s10FixtureApp5PanelC9showPanelyyFTq");
+        assert_eq!(descriptor.kind, SwiftNameKind::Thunk);
+        assert_eq!(descriptor.path, "Panel.showPanel.methodDescriptor");
+        assert_eq!(
+            display_name("_$s10FixtureApp5PanelC9showPanelyyFTq").as_deref(),
+            Some("Panel.showPanel.methodDescriptor")
+        );
+        let getter_descriptor = symbol_of("_$s10FixtureApp5PanelC12canBecomeKeySbvgTq");
+        assert_eq!(getter_descriptor.kind, SwiftNameKind::Thunk);
+        assert_eq!(
+            getter_descriptor.path,
+            "Panel.canBecomeKey.getter.methodDescriptor"
+        );
+        assert_eq!(
+            getter_descriptor.display,
+            "Panel.canBecomeKey.getter.methodDescriptor"
+        );
+        assert_eq!(
+            display_name("_$s10FixtureApp5PanelC12canBecomeKeySbvgTq").as_deref(),
+            Some("Panel.canBecomeKey.getter.methodDescriptor")
+        );
+        let hash_descriptor = symbol_of("_$sSH9hashValueSivgTq");
+        assert_eq!(hash_descriptor.kind, SwiftNameKind::Thunk);
+        assert_eq!(hash_descriptor.module, "Swift");
+        assert_eq!(
+            hash_descriptor.path,
+            "Hashable.hashValue.getter.methodDescriptor"
+        );
+        assert_eq!(
+            display_name("_$sSH9hashValueSivgTq").as_deref(),
+            Some("Hashable.hashValue.getter.methodDescriptor")
+        );
+
+        // (c) Dispatch thunks of property accessors and methods.
+        let setter = symbol_of("_$s10Foundation11JSONEncoderC16outputFormattingAC06OutputD0VvsTj");
+        assert_eq!(setter.kind, SwiftNameKind::Thunk);
+        assert_eq!(setter.module, "Foundation");
+        assert_eq!(setter.context, ["JSONEncoder"]);
+        assert_eq!(setter.name, "outputFormatting.setter");
+        assert_eq!(setter.path, "JSONEncoder.outputFormatting.setter");
+        assert_eq!(setter.display, "JSONEncoder.outputFormatting.setter");
+        assert_eq!(
+            setter.result.as_deref(),
+            Some("Foundation.JSONEncoder.OutputFormatting")
+        );
+        assert_eq!(
+            display_name("_$s10Foundation11JSONEncoderC16outputFormattingAC06OutputD0VvsTj")
+                .as_deref(),
+            Some("JSONEncoder.outputFormatting.setter")
+        );
+        let dispatch_text = "dispatch thunk of Foundation.JSONEncoder.outputFormatting.setter : Foundation.JSONEncoder.OutputFormatting";
+        assert_eq!(
+            display_name(dispatch_text).as_deref(),
+            Some("JSONEncoder.outputFormatting.setter")
+        );
+        assert_eq!(
+            symbol_of("_$s10FixtureApp5PanelC9showPanelyyFTj").path,
+            "Panel.showPanel"
+        );
+        assert_eq!(
+            display_name("_$s10FixtureApp5PanelC9showPanelyyFTj").as_deref(),
+            Some("Panel.showPanel()")
+        );
+        // A plain accessor displays module-less.
+        assert_eq!(
+            display_name("$s10FixtureApp13PanelSettingsC5titleSSvs").as_deref(),
+            Some("PanelSettings.title.setter")
+        );
+        assert_eq!(
+            display_name("$s10Foundation11JSONEncoderC16outputFormattingAC06OutputD0Vvs")
+                .as_deref(),
+            Some("JSONEncoder.outputFormatting.setter")
+        );
+        // A thunk prefix on a global is not an accessor or a function.
+        assert!(parse_symbol_text("dispatch thunk of FixtureApp.app : FixtureApp.Item").is_none());
+        assert!(
+            parse_symbol_text("method descriptor for FixtureApp.app : FixtureApp.Item").is_none()
+        );
+
+        // (d) `@objc` thunks of property accessors and methods.
+        let objc = symbol_of("_$s10FixtureApp5PanelC12canBecomeKeySbvgTo");
+        assert_eq!(objc.kind, SwiftNameKind::Thunk);
+        assert_eq!(objc.module, "FixtureApp");
+        assert_eq!(objc.context, ["Panel"]);
+        assert_eq!(objc.name, "canBecomeKey.getter");
+        assert_eq!(objc.path, "Panel.canBecomeKey.getter");
+        assert_eq!(objc.display, "Panel.canBecomeKey.getter");
+        assert_eq!(
+            display_name("_$s10FixtureApp5PanelC12canBecomeKeySbvgTo").as_deref(),
+            Some("Panel.canBecomeKey.getter")
+        );
+        let objc_text = "@objc FixtureApp.Panel.canBecomeKey.getter : Swift.Bool";
+        assert_eq!(
+            display_name(objc_text).as_deref(),
+            Some("Panel.canBecomeKey.getter")
+        );
+        assert_eq!(
+            display_name("_$s10FixtureApp5PanelC9showPanelyyFTo").as_deref(),
+            Some("Panel.showPanel()")
+        );
+        // The printed callable path parses accessor thunks too.
+        assert_eq!(
+            parse_function_name(dispatch_text).map(|symbol| symbol.path),
+            Some("JSONEncoder.outputFormatting.setter".to_owned())
+        );
+        assert_eq!(
+            parse_function_name(objc_text).map(|symbol| symbol.path),
+            Some("Panel.canBecomeKey.getter".to_owned())
+        );
+        assert_eq!(
+            parse_function_name(
+                "method descriptor for Swift.Hashable.hashValue.getter : Swift.Int"
+            )
+            .map(|symbol| symbol.path),
+            Some("Hashable.hashValue.getter.methodDescriptor".to_owned())
+        );
     }
 
     #[test]

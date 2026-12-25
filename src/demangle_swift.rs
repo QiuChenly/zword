@@ -462,6 +462,17 @@ enum K {
     Wrapper,
     /// A function attribute (`@objc`, `dynamic`, dispatch thunk, ...).
     Attribute,
+    /// `Tg`: generic specialization, children are the specialized entity
+    /// and one `Type` per specialized argument.
+    GenericSpecialization,
+    /// `Tt` + index: dropped specialization argument; prints nothing.
+    SpecializationDropped,
+    /// `Tf`: function signature specialization; children are the specialized
+    /// entity and one `SpecializationParam` per specialized argument.
+    FunctionSignatureSpecialization,
+    /// One `Tf` parameter: text is the printed description
+    /// (`Arg[0] = Owned To Guaranteed`, `Return = ...`).
+    SpecializationParam,
     SymbolicName(DescriptorKind),
 }
 
@@ -511,6 +522,21 @@ fn is_context(node: &Node) -> bool {
 
 fn is_entity(node: &Node) -> bool {
     node.kind == K::Type || is_context(node) && node.kind != K::Module
+}
+
+/// A generic or function signature specialization (`Tg`, `Tf`): a
+/// specialized entity printed before ` of `.
+fn is_specialization(node: &Node) -> bool {
+    matches!(
+        node.kind,
+        K::GenericSpecialization | K::FunctionSignatureSpecialization
+    )
+}
+
+/// An entity a specialization (`Tg`) can wrap: a context or an entity node,
+/// as the reference demangler's `isEntity`.
+fn is_specializable(node: &Node) -> bool {
+    is_entity(node) || is_specialization(node)
 }
 
 /// A metadata or witness node built by `Mc`, `WP`, `Wa`, `WG`, `WI` or `Wp`:
@@ -670,6 +696,11 @@ impl<'a> Machine<'a> {
         for attribute in attributes.iter().rev() {
             out.push_str(attribute.text.as_deref().unwrap_or(""));
         }
+        // A specialization (`Tg`/`Tf`) leaves the original entity below
+        // its node: keep only the outermost specialization.
+        if self.stack.len() == 2 && is_specialization(&self.stack[1]) {
+            self.stack.remove(0);
+        }
         let mut printer = Printer::default();
         if self.stack.len() == 1 {
             let entity = self.pop().ok_or("nothing decoded")?;
@@ -759,6 +790,29 @@ impl<'a> Machine<'a> {
             }
             b'S' => self.standard_substitution(),
             b'T' => self.thunk(),
+            // Runtime records (`Hc`, `Hr`, `Hn`, `Ho`, `HF`): descriptors
+            // emitted into the runtime instead of static metadata.
+            b'H' => match self.next() {
+                Some(b'c') => {
+                    let conformance = self.pop_conformance()?;
+                    self.wrapper("protocol conformance descriptor runtime record for ", conformance)
+                }
+                Some(b'n') => {
+                    let ty = self.pop_kind(K::Type).ok_or("nominal record without type")?;
+                    self.wrapper("nominal type descriptor runtime record for ", ty)
+                }
+                Some(b'r') => {
+                    let protocol = self.pop_protocol()?;
+                    self.wrapper("protocol descriptor runtime record for ", protocol)
+                }
+                Some(b'o') => {
+                    let node = self.pop().ok_or("opaque runtime record without child")?;
+                    self.wrapper("opaque type descriptor runtime record for ", node)
+                }
+                Some(b'F') => self.node(K::Wrapper, Some("accessible function runtime record for "), vec![]),
+                Some(other) => Err(format!("unknown H production {:?}", other as char)),
+                None => Err("unterminated H".into()),
+            },
             b'W' => self.witness(),
             b'X' => self.special_type(),
             b'Y' => match self.next() {
@@ -785,6 +839,23 @@ impl<'a> Machine<'a> {
             b'c' => self.function_type(K::FunctionType),
             b'd' => self.node(K::VariadicMarker, None, vec![]),
             b'f' => self.function_entity(),
+            // `retroactive-conformance ::= any-protocol-conformance 'g' INDEX`
+            // wraps a conformance when a conformance is on top of the stack;
+            // a standalone `Tg` is consumed by `thunk` after the `T`, so a
+            // `g` arriving here is never a generic specialization pass id.
+            b'g' => {
+                if self.stack.last().is_some_and(|node| node.kind == K::Conformance) {
+                    let index = self.index()?;
+                    let conformance = self.pop().ok_or("retroactive without conformance")?;
+                    let mut node =
+                        self.node(K::Wrapper, Some("retroactive conformance "), vec![conformance])?;
+                    if let Some(inner) = Rc::get_mut(&mut node) {
+                        inner.index = index;
+                    }
+                    return Ok(node);
+                }
+                Err("retroactive conformance without conformance".into())
+            }
             b'h' => self.wrap_type(K::Shared),
             b'i' => self.subscript(),
             b'l' => self.generic_signature(),
@@ -802,11 +873,13 @@ impl<'a> Machine<'a> {
             b'R' => self.requirement(),
             b's' => self.node(K::Module, Some("Swift"), vec![]),
             b't' => self.tuple(),
+            // `type generic-signature 'u'`: the signature is mangled after
+            // the type, so it is on top of the stack.
             b'u' => {
-                let ty = self.pop_kind(K::Type).ok_or("u without type")?;
                 let sig = self
                     .pop_kind(K::GenericSignature)
                     .ok_or("u without signature")?;
+                let ty = self.pop_kind(K::Type).ok_or("u without type")?;
                 let dependent = self.node(K::DependentGenericType, None, vec![sig, ty])?;
                 self.ty(dependent)
             }
@@ -1437,6 +1510,10 @@ impl<'a> Machine<'a> {
                 self.substitutions.push(ty.clone());
                 ty
             }
+            // A substitution subject (`RS`, `Rt`, `RQ`, ...) is a type
+            // pushed before the requirement operator. It is popped when the
+            // constraint is built, so the substituted types below the generic
+            // signature (`ShyShyxGqd__...RszSTRd__lufC`) stay on the stack.
             Substitution => self
                 .pop_kind(K::Type)
                 .ok_or("requirement without subject type")?,
@@ -1959,9 +2036,208 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// `Tg`: generic specialization. Prints the specialization arguments in
+    /// angle brackets, then ` of ` and the specialized entity:
+    /// `Tg5SS_SaySSG` -> `generic specialization <Swift.String, [Swift.String]> of ...`.
+    /// The pass id is one digit (`0`..`9`); the arguments are the type list
+    /// pushed before `Tg` (terminated by a `_` first-element marker) and
+    /// the dropped argument indices from a `Tt` prefix print nothing.
+    fn generic_specialization(&mut self, dropped: Vec<u64>) -> R<N> {
+        self.specialization_pass_id()?;
+        let mut params = Vec::new();
+        loop {
+            let first = self.pop_kind(K::FirstElementMarker).is_some();
+            let ty = self
+                .pop_kind(K::Type)
+                .ok_or("generic specialization without type argument")?;
+            params.push(ty);
+            if first {
+                break;
+            }
+        }
+        params.reverse();
+        let entity = self
+            .pop_if(is_specializable)
+            .ok_or("generic specialization without entity")?;
+        let entity = match entity.kind {
+            K::Type => entity.children[0].clone(),
+            _ => entity,
+        };
+        let mut children = vec![entity];
+        for index in dropped {
+            let mut node = self.node(K::SpecializationDropped, None, vec![])?;
+            if let Some(inner) = Rc::get_mut(&mut node) {
+                inner.index = index;
+            }
+            children.push(node);
+        }
+        children.extend(params);
+        self.node(K::GenericSpecialization, None, children)
+    }
+
+    /// `Tf`: function signature specialization. `Tf` is followed by a
+    /// one-digit pass id, then one or more argument parameter codes (each
+    /// a kind letter with its optional modifier letters), a `_` separator,
+    /// and either `n` (unmodified return, prints nothing) or a return
+    /// parameter code. Parameters are positional: every argument code
+    /// advances the argument number, including the empty `n` code, and
+    /// a parameter with no kind letters prints nothing.
+    ///
+    /// Kind codes: `g` owned to guaranteed (optional `X` exploded), `o`
+    /// guaranteed to owned (`X`), `x` exploded, `i` box to value, `s` box
+    /// to stack, `r` inout converted to out, `d` dead (optional `G`, `O`,
+    /// `X`), `e` existential to protocol constrained generic (optional
+    /// `D`, `G`, `O`, `X`), `p` constant propagation (`p` with no operand
+    /// prints nothing). Closure and differentiated-function parameters are
+    /// not decoded and stay partial.
+    fn function_signature_specialization(&mut self) -> R<N> {
+        self.specialization_pass_id()?;
+        let mut params = Vec::new();
+        while self.peek().is_some() && self.peek() != Some(b'_') {
+            let arg = params.len() as u64;
+            params.push(self.function_signature_param(false, arg)?);
+        }
+        if !self.next_if(b'_') {
+            return Err("function signature specialization without separator".into());
+        }
+        match self.peek() {
+            Some(b'n') => {
+                self.pos += 1;
+            }
+            Some(_) => params.push(self.function_signature_param(true, 0)?),
+            None => {
+                return Err("function signature specialization without return".into());
+            }
+        }
+        let entity = self
+            .pop_if(is_specializable)
+            .ok_or("function signature specialization without entity")?;
+        let entity = match entity.kind {
+            K::Type => entity.children[0].clone(),
+            _ => entity,
+        };
+        let mut children = vec![entity];
+        children.extend(params);
+        self.node(K::FunctionSignatureSpecialization, None, children)
+    }
+
+    /// One `Tf` argument or return parameter code. The returned node's
+    /// text is the printed description, or `None` when the code has no
+    /// visible effect (`n`, and `p` without an operand).
+    fn function_signature_param(&mut self, is_return: bool, arg: u64) -> R<N> {
+        let c = self.next().ok_or("unterminated specialization parameter")?;
+        let mut flags = Vec::new();
+        match c {
+            b'n' => {}
+            b'g' => {
+                flags.push("Owned To Guaranteed");
+                if self.next_if(b'X') {
+                    flags.push("Exploded");
+                }
+            }
+            b'o' => {
+                flags.push("Guaranteed To Owned");
+                if self.next_if(b'X') {
+                    flags.push("Exploded");
+                }
+            }
+            b'd' => {
+                flags.push("Dead");
+                if self.next_if(b'G') {
+                    flags.push("Owned To Guaranteed");
+                }
+                if self.next_if(b'O') {
+                    flags.push("Guaranteed To Owned");
+                }
+                if self.next_if(b'X') {
+                    flags.push("Exploded");
+                }
+            }
+            b'e' => {
+                flags.push("Existential To Protocol Constrained Generic");
+                if self.next_if(b'D') {
+                    flags.push("Dead");
+                }
+                if self.next_if(b'G') {
+                    flags.push("Owned To Guaranteed");
+                }
+                if self.next_if(b'O') {
+                    flags.push("Guaranteed To Owned");
+                }
+                if self.next_if(b'X') {
+                    flags.push("Exploded");
+                }
+            }
+            b'x' => flags.push("Exploded"),
+            b'i' => flags.push("Value Promoted from Box"),
+            b's' => flags.push("Stack Promoted from Box"),
+            b'r' => flags.push("InOut Converted to Out"),
+            b'p' => {
+                // `p` takes a constant-propagation operand (`S`, `f`, `g`,
+                // `i`, `d`, `s`, `k`). A bare `p` (next code is not one of
+                // these) is an empty parameter; operands are not decoded.
+                if self
+                    .peek()
+                    .is_some_and(|c| matches!(c, b'S' | b'f' | b'g' | b'i' | b'd' | b's' | b'k'))
+                {
+                    return Err("constant propagation specialization is not decoded".into());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "specialization kind code {:?} is not decoded",
+                    other as char
+                ));
+            }
+        }
+        if flags.is_empty() {
+            return self.node(K::SpecializationParam, None, vec![]);
+        }
+        let description = flags.join(" and ");
+        let label = if is_return {
+            format!("Return = {description}")
+        } else {
+            format!("Arg[{arg}] = {description}")
+        };
+        self.node(K::SpecializationParam, Some(&label), vec![])
+    }
+
+    /// The pass id after `Tg`/`Tf`: exactly one digit (`0`..`9`). It is
+    /// consumed and printed as nothing; a missing digit or a longer run
+    /// leaves the name undecoded (as the reference demangler does, since
+    /// the slot is one character wide).
+    fn specialization_pass_id(&mut self) -> R<()> {
+        match self.next() {
+            Some(c) if c.is_ascii_digit() => Ok(()),
+            _ => Err("specialization without a pass id".into()),
+        }
+    }
+
     fn thunk(&mut self) -> R<N> {
         let c = self.next().ok_or("unterminated T")?;
         match c {
+            b'g' => self.generic_specialization(Vec::new()),
+            b'f' => self.function_signature_specialization(),
+            // `Tt`: `t` + optional natural digit repeats (a dropped
+            // argument index, `n + 1`; none means the first argument),
+            // followed by the specialization letter `g`.
+            b't' => {
+                self.pos -= 1;
+                let mut dropped = Vec::new();
+                while self.next_if(b't') {
+                    let index = if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        let n = self.natural().ok_or("bad dropped argument index")?;
+                        n.checked_add(1).ok_or("dropped argument index overflow")?
+                    } else {
+                        0
+                    };
+                    dropped.push(index);
+                }
+                match self.next() {
+                    Some(b'g') => self.generic_specialization(dropped),
+                    _ => Err("dropped arguments without a specialization".into()),
+                }
+            }
             b'o' => self.node(K::Attribute, Some("@objc "), vec![]),
             b'O' => self.node(K::Attribute, Some("@nonobjc "), vec![]),
             b'D' => self.node(K::Attribute, Some("dynamic "), vec![]),
@@ -2242,6 +2518,44 @@ impl Printer {
                 self.node(&node.children[1], d)?;
             }
             K::GenericSignature => self.generic_signature(node, d)?,
+            K::GenericSpecialization => {
+                // Children: specialized entity, then one argument per
+                // specialized type (`SpecializationDropped` ones are kept
+                // for the tree shape and print nothing).
+                self.text("generic specialization <");
+                let mut first = true;
+                for arg in node.children.iter().skip(1) {
+                    if arg.kind == K::SpecializationDropped {
+                        continue;
+                    }
+                    if !first {
+                        self.text(", ");
+                    }
+                    first = false;
+                    self.node(arg, d)?;
+                }
+                self.text("> of ");
+                self.node(&node.children[0], d)?;
+            }
+            K::FunctionSignatureSpecialization => {
+                self.text("function signature specialization <");
+                let mut first = true;
+                for param in node.children.iter().skip(1) {
+                    // A parameter with no visible effect (`n`, or `p` with
+                    // no operand) prints nothing and is skipped.
+                    let Some(text) = param.text.as_deref() else {
+                        continue;
+                    };
+                    if !first {
+                        self.text(", ");
+                    }
+                    first = false;
+                    self.text(text);
+                }
+                self.text("> of ");
+                self.node(&node.children[0], d)?;
+            }
+            K::SpecializationDropped | K::SpecializationParam => {}
             K::Function | K::Variable | K::Subscript => self.entity(node, None, d)?,
             K::Accessor => {
                 let child = &node.children[0];
@@ -2252,8 +2566,16 @@ impl Printer {
                 self.node(&node.children[0], d)?;
             }
             K::Allocator | K::Constructor => {
+                let allocator = node.kind == K::Allocator;
                 self.context(&node.children[0], d)?;
-                self.text(if node.kind == K::Allocator {
+                // `__allocating_init` only on a class; a value type's
+                // allocator is `init` (the reference demangler checks the
+                // context child, `isClassType`).
+                let class_context = node
+                    .children
+                    .first()
+                    .is_some_and(|context| context.kind == K::Class);
+                self.text(if allocator && class_context {
                     "__allocating_init"
                 } else {
                     "init"
@@ -2305,7 +2627,9 @@ impl Printer {
                 self.node(&rest[2], d)?;
             }
             K::Wrapper => {
-                if node.text.as_deref() == Some("\u{0}pair") {
+                if node.children.is_empty() {
+                    self.text(node.text.as_deref().unwrap_or(""));
+                } else if node.text.as_deref() == Some("\u{0}pair") {
                     self.node(&node.children[0], d)?;
                     self.node(&node.children[1], d)?;
                 } else if node.text.as_deref() == Some("") {
@@ -2752,5 +3076,119 @@ mod bound_tests {
             demangle("$sShySSGShyxGSesSeRzrlMcZZZ").state(),
             "swift_partial"
         );
+    }
+
+    /// Generic specialization (`Tg5...`) and function signature
+    /// specialization (`Tf4...`) of a Swift stdlib generic. Synthetic shapes
+    /// built from `Swift.Collection.dropFirst` and `Swift.Set.init`; expected
+    /// text matches the reference demangler.
+    #[test]
+    fn generic_and_function_signature_specializations_decode() {
+        let drop_first =
+            "(extension in Swift):Swift.Collection.dropFirst(Swift.Int) -> A.SubSequence";
+        assert_eq!(
+            demangle("$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5").text(),
+            Some(&format!("generic specialization <Swift.String> of {drop_first}")[..])
+        );
+        for (mangled, spec) in [
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4g_n",
+                "<Arg[0] = Owned To Guaranteed>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4ng_n",
+                "<Arg[1] = Owned To Guaranteed>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4ngg_n",
+                "<Arg[1] = Owned To Guaranteed, Arg[2] = Owned To Guaranteed>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4gn_n",
+                "<Arg[0] = Owned To Guaranteed>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4n_g",
+                "<Return = Owned To Guaranteed>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4g_g",
+                "<Arg[0] = Owned To Guaranteed, Return = Owned To Guaranteed>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4gn_g",
+                "<Arg[0] = Owned To Guaranteed, Return = Owned To Guaranteed>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4g_x",
+                "<Arg[0] = Owned To Guaranteed, Return = Exploded>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4rn_n",
+                "<Arg[0] = InOut Converted to Out>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4nr_n",
+                "<Arg[1] = InOut Converted to Out>",
+            ),
+            ("$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4_n", "<>"),
+            ("$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4n_n", "<>"),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4x_n",
+                "<Arg[0] = Exploded>",
+            ),
+            (
+                "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4d_n",
+                "<Arg[0] = Dead>",
+            ),
+        ] {
+            assert_eq!(
+                demangle(mangled).text(),
+                Some(
+                    &format!(
+                        "function signature specialization {spec} of generic specialization <Swift.String> of {drop_first}"
+                    )[..]
+                ),
+                "{mangled}"
+            );
+        }
+        assert_eq!(
+            demangle("$sShyShyxGqd__nc7ElementQyd__RszSTRd__lufCSS_SaySSGTt0g5Tf4g_n").text(),
+            Some(
+                "function signature specialization <Arg[0] = Owned To Guaranteed> of generic specialization <Swift.String, Swift.Array<Swift.String>> of Swift.Set.init<A where A == A1.Element, A1: Swift.Sequence>(__owned A1) -> Swift.Set<A>"
+            )
+        );
+        assert_eq!(
+            demangle("$sShyShyxGqd__nc7ElementQyd__RszSTRd__lufCSS_SaySSGTt0g5").text(),
+            Some(
+                "generic specialization <Swift.String, Swift.Array<Swift.String>> of Swift.Set.init<A where A == A1.Element, A1: Swift.Sequence>(__owned A1) -> Swift.Set<A>"
+            )
+        );
+        for bad in [
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4g",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4gn",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4_n_g",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4g_n_n",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4g_n_g",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4_n_n",
+        ] {
+            assert_eq!(demangle(bad).state(), "swift_partial", "{bad}");
+        }
+    }
+
+    /// Malformed specialization tails stay partial: a letter run without
+    /// an index, an empty group after a `_`, and a doubled `_`.
+    #[test]
+    fn malformed_specialization_tails_stay_partial() {
+        for bad in [
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tf",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tt",
+            "$sSlsE9dropFirsty11SubSequenceQzSiFSS_Tg5Tf4c_n",
+        ] {
+            assert_eq!(demangle(bad).state(), "swift_partial", "{bad}");
+        }
     }
 }
