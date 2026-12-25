@@ -35,8 +35,15 @@ impl Printer<'_> {
     }
 
     /// Print the low `bits` bits of `arg`, the part of its register an
-    /// operand reads: the value itself when it is no wider.
+    /// operand reads: the value itself when it is no wider. A 64-bit
+    /// double bit-pattern constant in an `fcmp`/`fcmpe` operand prints
+    /// under the source layer with the `/*double*/` lane label (the
+    /// Swift source pass turns it into `Double(bitPattern:)`); earlier
+    /// profiles keep the cast.
     fn role_value(&mut self, line: &mut Line, arg: ValueId, bits: u16) {
+        if bits == 64 && self.source_double_bit_pattern(line, arg) {
+            return;
+        }
         if self.bits(arg) > bits && is_standard(bits) {
             self.cast(line, arg, &type_name(bits));
             self.operand(line, arg, UNARY);
@@ -185,8 +192,35 @@ impl Printer<'_> {
             }
             let _ = write!(line.text, "{key}=");
             match text {
-                Shown::Register(_, arg) => self.operand(line, *arg, TERNARY + 1),
+                Shown::Register(var, arg) => {
+                    if !(self.aarch64_double_operand(effect, *var)
+                        && self.source_double_bit_pattern(line, *arg))
+                    {
+                        self.operand(line, *arg, TERNARY + 1);
+                    }
+                }
                 Shown::Literal(text) => {
+                    // A 64-bit constant operand of an AArch64 double
+                    // arithmetic helper is an IEEE double bit pattern: the
+                    // source layer labels it `/*double*/ 0x...` so the Swift
+                    // pass prints the decimal literal.
+                    let double_pattern = self.objc_source_helpers
+                        && matches!(
+                            effect,
+                            Effect::Aarch64Float { op, bits: 64, .. }
+                                if !matches!(
+                                    op,
+                                    crate::ir::Aarch64FloatOp::Convert
+                                        | crate::ir::Aarch64FloatOp::ConditionalCompare { .. }
+                                )
+                        )
+                        && text.starts_with("0x")
+                        && text.len() > 10;
+                    if double_pattern {
+                        line.text.push_str("/*");
+                        self.token(line, "double", TokenKind::Type, value.origin, value.basis);
+                        line.text.push_str("*/ ");
+                    }
                     self.token(line, text, TokenKind::Literal, value.origin, value.basis)
                 }
             }

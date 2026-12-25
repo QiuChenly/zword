@@ -12,7 +12,13 @@
 //!   `__insert64_into128_at0(0, (uint64_t)v)`;
 //! * a call result in a register the convention does not name as a result
 //!   prints `result_<reg>` once the declared variable is the register
-//!   itself, and keeps `__result_<reg>()` otherwise.
+//!   itself, and keeps `__result_<reg>()` otherwise;
+//! * a 64-bit double bit-pattern constant given as an operand of a
+//!   floating-point helper (`__x86_float_bits64_*`,
+//!   `__aarch64_float_bits64_*`, `__float_*`) prints with the `/*double*/`
+//!   lane label, which the Swift source pass turns into
+//!   `Double(bitPattern: 0x...)` and a decimal literal; earlier profiles
+//!   keep the plain literal or cast.
 //!
 //! Every case prints the same IR under `profile::current()` (the
 //! Objective-C source layer on a Mach-O graph) and under its twin
@@ -57,7 +63,14 @@ fn objc_source_layer_prints_flags_as_uint64_t_and_keeps_old_profiles_at_flags_t(
         "elf",
         "x86_64",
         0x1000,
-        &[(&[&[0x48, 0x29, 0xd8], &[0x48, 0x89, 0x7c, 0x24, 0xf8], &[0xc3]], &[])],
+        &[(
+            &[
+                &[0x48, 0x29, 0xd8],
+                &[0x48, 0x89, 0x7c, 0x24, 0xf8],
+                &[0xc3],
+            ],
+            &[],
+        )],
     );
     let run = |profile: &'static SemanticProfile| {
         let selected = profile::for_graph(profile, &flags);
@@ -84,7 +97,11 @@ fn objc_source_layer_drops_an_identity_mxcsr_argument_only() {
     // leaves the `mxcsr=mxcsr` identity out and keeps the XMM operand and
     // `src=`. Earlier profiles keep the argument.
     let new = text_x86_words("elf", &[ADDSD_XMM0_XMM1, RET_BYTES], profile::current());
-    let old = text_x86_words("elf", &[ADDSD_XMM0_XMM1, RET_BYTES], profile::before_objc_source());
+    let old = text_x86_words(
+        "elf",
+        &[ADDSD_XMM0_XMM1, RET_BYTES],
+        profile::before_objc_source(),
+    );
     if new.contains("__x86_float_bits64_add") {
         assert!(new.contains("xmm0="), "{new}");
         assert!(new.contains("src="), "{new}");
@@ -181,7 +198,9 @@ fn objc_source_layer_keeps_fpcr_on_a_conditional_compare_and_a_rounding_conversi
     ] {
         let new = run(words, profile::current());
         let old = run(words, profile::before_objc_source());
-        if new.contains("__aarch64_float_bits64_frint") || new.contains("__aarch64_float_bits64_compare") {
+        if new.contains("__aarch64_float_bits64_frint")
+            || new.contains("__aarch64_float_bits64_compare")
+        {
             assert!(new.contains("fpcr=fpcr"), "{new}");
             assert_eq!(new, old, "these forms keep the same text");
         }
@@ -207,4 +226,155 @@ fn source_layer_names_a_printed_protocol_witness_thunk_as_its_witness() {
         super::source_layer_callee_name("merged_protocol_witness_for_NotACase"),
         None
     );
+}
+
+#[test]
+fn source_layer_labels_a_double_bit_pattern_constant_in_float_helpers() {
+    // AArch64 Mach-O scalar double helpers with a constant operand:
+    // `fmov d1, #14.0` writes the 64-bit bit pattern 0x402c000000000000
+    // into v1. Under the source layer a double-lane helper operand that
+    // is such a constant prints with the `/*double*/` lane label (the
+    // same label a double-lane call argument gets), which the Swift
+    // source pass turns into `Double(bitPattern: 0x...)` and `swift_expr`
+    // prints as a decimal literal. Earlier profiles keep the plain
+    // `(uint64_t)` cast with no label.
+    let run = |words: &[u32], profile: &'static SemanticProfile| {
+        let bytes: Vec<Vec<u8>> = words.iter().map(|word| word.to_le_bytes().to_vec()).collect();
+        let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+        let graph = crate::decompile::system_float_values_tests::graph(
+            "macho",
+            "aarch64",
+            0x1000,
+            &[(&slices, &[])],
+        );
+        let selected = profile::for_graph(profile, &graph);
+        let ir = crate::ir::lift_function_for_profile(&graph, selected);
+        let side = GraphSideInfo::for_semantics(&graph, selected, &NoCallees);
+        let options = BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        };
+        native(ir, side, selected, &options, &NoCallees)
+            .decompilation
+            .text()
+    };
+    // `fmov d1, #14.0; fcmp d0, d1; cset w0, mi; ret`.
+    let compare = &[0x1e65_9001, 0x1e61_2000, 0x1a9f_57e0, 0xd65f_03c0];
+    let new = run(compare, profile::current());
+    let old = run(compare, profile::before_objc_source());
+    assert!(new.contains("__float_uge"), "{new}");
+    assert!(new.contains("/*double*/ 0x402c000000000000"), "{new}");
+    assert!(!new.contains("(uint64_t)0x402c000000000000"), "{new}");
+    assert!(old.contains("__float_uge"), "{old}");
+    assert!(old.contains("0x402c000000000000"), "{old}");
+    assert!(!old.contains("/*double*/ 0x402c000000000000"), "{old}");
+    // `fmov d1, #14.0; fadd d0, d0, d1; ret`.
+    let add = &[0x1e65_9001, 0x1e61_2800, 0xd65f_03c0];
+    let new = run(add, profile::current());
+    let old = run(add, profile::before_objc_source());
+    assert!(
+        new.contains("__aarch64_float_bits64_add"),
+        "{new}"
+    );
+    assert!(new.contains("/*double*/ 0x402c000000000000"), "{new}");
+    assert!(old.contains("__aarch64_float_bits64_add"), "{old}");
+    assert!(old.contains("0x402c000000000000"), "{old}");
+    assert!(!old.contains("/*double*/ 0x402c000000000000"), "{old}");
+    // `fmov d1, #14.0; fneg d0, d1; ret`: a one-operand helper, whose
+    // operand and merge register print in the generic argument list.
+    let negate = &[0x1e65_9001, 0x1e61_4020, 0xd65f_03c0];
+    let new = run(negate, profile::current());
+    let old = run(negate, profile::before_objc_source());
+    assert!(new.contains("__aarch64_float_bits64_negate"), "{new}");
+    assert!(new.contains("/*double*/ 0x402c000000000000"), "{new}");
+    assert!(old.contains("__aarch64_float_bits64_negate"), "{old}");
+    assert!(old.contains("0x402c000000000000"), "{old}");
+    assert!(!old.contains("/*double*/ 0x402c000000000000"), "{old}");
+}
+
+#[test]
+fn source_layer_labels_x86_double_bit_pattern_constants_in_a_comparison() {
+    // `ucomisd xmm1, xmm0` with both registers held as constants:
+    // `xmm1 = 14.0` (0x402c000000000000) and `xmm0 = 3.0`
+    // (0x4008000000000000), then `jbe` so the comparison's flags are
+    // consumed. Under the source layer both the destination prior
+    // (`xmm1=`) and the source register (`src=`) print with the
+    // `/*double*/` lane label; earlier profiles keep the plain literal
+    // and its `(uint64_t)` cast. The helper is the
+    // `__x86_float_bits64_compare_unordered__flags` the review showed.
+    use crate::decompile::emit::tests::side;
+    use crate::decompile::ssa_build::tests::{block, branch, function, location, read_bits, slice};
+    use crate::ir::{Effect, FunctionIr, Value, X86FloatOp};
+
+    let ir = || -> FunctionIr {
+        let mut program = function(vec![
+            block(
+                0x1000,
+                &[0x1010, 0x1004],
+                vec![
+                    Effect::Write {
+                        destination: location("xmm1", 0, 128),
+                        value: Value::Constant {
+                            value: 0x402c_0000_0000_0000,
+                            bits: 128,
+                        },
+                        zero_extend_upper: false,
+                    },
+                    Effect::Write {
+                        destination: location("xmm0", 0, 128),
+                        value: Value::Constant {
+                            value: 0x4008_0000_0000_0000,
+                            bits: 128,
+                        },
+                        zero_extend_upper: false,
+                    },
+                    Effect::X86Float {
+                        op: X86FloatOp::CompareUnordered,
+                        bits: 64,
+                        integer_bits: None,
+                        register: slice("xmm1", 0, 128),
+                        source: read_bits("xmm0", 64),
+                    },
+                    branch(0x1010, Some("be")),
+                ],
+            ),
+            block(0x1004, &[], vec![Effect::Return { stack_pop_bytes: 0 }]),
+            block(0x1010, &[], vec![Effect::Return { stack_pop_bytes: 0 }]),
+        ]);
+        program.entry = 0x1000;
+        program
+    };
+    let run = |profile: &'static SemanticProfile| {
+        let options = BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        };
+        native(
+            ir(),
+            Some(side("macho", "x86_64")),
+            profile,
+            &options,
+            &NoCallees,
+        )
+        .decompilation
+        .text()
+    };
+    let new = run(profile::current());
+    let old = run(profile::before_objc_source());
+    assert!(
+        new.contains(
+            "__x86_float_bits64_compare_unordered__flags(xmm1=/*double*/ 0x402c000000000000, src=/*double*/ 0x4008000000000000)"
+        ),
+        "{new}"
+    );
+    assert!(!new.contains("(uint64_t)0x4008000000000000"), "{new}");
+    assert!(new.contains("__x86_cond_be("), "{new}");
+    assert!(old.contains("mxcsr=mxcsr"), "{old}");
+    assert!(
+        old.contains(
+            "xmm1=0x402c000000000000, src=(uint64_t)0x4008000000000000"
+        ),
+        "{old}"
+    );
+    assert!(!old.contains("/*double*/"), "{old}");
 }

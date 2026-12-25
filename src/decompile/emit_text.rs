@@ -63,7 +63,7 @@ use serde::Serialize;
 
 use crate::ir::{
     BinaryOp, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value as IrValue,
-    X86BitCountOp,
+    X86BitCountOp, X86FloatOp,
 };
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::Variable;
@@ -360,6 +360,25 @@ fn type_name(bits: u16) -> ShortText {
 
 fn is_standard(bits: u16) -> bool {
     matches!(bits, 8 | 16 | 32 | 64)
+}
+
+/// A scalar x86 SSE operation whose XMM destination's low lane and `src`
+/// operand both hold 64-bit double values: the arithmetic and comparison
+/// operations (add, subtract, multiply, divide, and the ordered and
+/// unordered comparisons). A conversion, square root, widening or
+/// narrowing reads its operands differently, and `minimum`/`maximum`
+/// keep their hex literal for the Swift pass's `min`/`max` rewrite.
+fn x86_double_lane(op: X86FloatOp, bits: u16) -> bool {
+    bits == 64
+        && matches!(
+            op,
+            X86FloatOp::Add
+                | X86FloatOp::Subtract
+                | X86FloatOp::Multiply
+                | X86FloatOp::Divide
+                | X86FloatOp::CompareOrdered
+                | X86FloatOp::CompareUnordered
+        )
 }
 
 fn mask(bits: u16) -> u128 {
@@ -1367,6 +1386,42 @@ impl Printer<'_> {
             )
     }
 
+    /// Under the Objective-C source layer, whether `var` holds a 64-bit
+    /// double lane read by `effect`: a register operand or the merge-from
+    /// register of a 64-bit `Effect::Aarch64Float` (not one of its
+    /// `fpcr`, `fpsr` or `nzcv` inputs). The width conversion reads
+    /// 32-bit single-precision operands for its 64-bit result, and the
+    /// conditional comparison (`fccmp`) is no `__aarch64_float_bits64_*`
+    /// helper, so both are left out.
+    fn aarch64_double_operand(&self, effect: &Effect, var: super::hir::VarId) -> bool {
+        let Effect::Aarch64Float {
+            op,
+            bits: 64,
+            operands,
+            merge_from,
+            ..
+        } = effect
+        else {
+            return false;
+        };
+        if matches!(
+            op,
+            crate::ir::Aarch64FloatOp::Convert
+                | crate::ir::Aarch64FloatOp::ConditionalCompare { .. }
+        ) {
+            return false;
+        }
+        let function = self.function;
+        let register = |root: &str| function.var_is(var, root);
+        operands.iter().any(|operand| match operand {
+            IrValue::Read { location } => match location.as_ref() {
+                Location::Register { slice } => register(&slice.root),
+                Location::Memory { .. } => false,
+            },
+            _ => false,
+        }) || merge_from.as_ref().is_some_and(|slice| register(&slice.root))
+    }
+
     fn label_name(&self, block: BlockId) -> String {
         label_name(self.function, block)
     }
@@ -1682,6 +1737,68 @@ impl Printer<'_> {
             assumption,
         );
         line.text.push_str("*/ ");
+    }
+
+    /// The 64-bit IEEE double bit pattern `id` stands for when it is an
+    /// inline integer constant (also through a zero-extension or low-64
+    /// extract of one): the value and the constant's own value id (for
+    /// its origin). `None` for variables, other operations, and patterns
+    /// that are zero or fit in 32 bits (those keep their printed form).
+    fn double_bit_pattern_constant(&self, id: ValueId) -> Option<(u128, ValueId)> {
+        if self.tree.var(id).is_some() {
+            return None;
+        }
+        let mut constant_id = id;
+        for _ in 0..3 {
+            let value = self.function.value(constant_id);
+            match &value.op {
+                Op::Const(_) => break,
+                Op::Ext { signed: false, v } | Op::Extract { lo: 0, v }
+                    if self.bits(constant_id) >= 64 && self.bits(*v) >= 64 =>
+                {
+                    constant_id = *v;
+                }
+                _ => return None,
+            }
+            if self.tree.var(constant_id).is_some() {
+                return None;
+            }
+        }
+        let constant = self.constant(constant_id)?;
+        (constant > u128::from(u32::MAX) && constant <= u128::from(u64::MAX))
+            .then_some((constant, constant_id))
+    }
+
+    /// Print a 64-bit double bit-pattern constant operand of a
+    /// floating-point helper with the source layer's lane label,
+    /// `/*double*/ 0x...`: the same lane label the emitter writes before a
+    /// double-lane call argument (`float_label`). The Swift source pass
+    /// turns a `/*double*/` operand into `Double(bitPattern: 0x...)` and
+    /// `swift_expr` prints the finite value as a decimal literal; earlier
+    /// profiles keep the plain `(uint64_t)0x...` / `0x...` operand.
+    /// Returns false (writing nothing) when the source layer is off or
+    /// the operand is not such a constant.
+    fn source_double_bit_pattern(&mut self, line: &mut Line, id: ValueId) -> bool {
+        if !self.objc_source_helpers {
+            return false;
+        }
+        let Some((value, constant_id)) = self.double_bit_pattern_constant(id) else {
+            return false;
+        };
+        let (origin, basis) = {
+            let source = self.function.value(id);
+            (source.origin, source.basis)
+        };
+        line.text.push_str("/*");
+        self.token(line, "double", TokenKind::Type, origin, basis);
+        line.text.push_str("*/ ");
+        let (origin, basis) = {
+            let constant = self.function.value(constant_id);
+            (constant.origin, constant.basis)
+        };
+        let text = literal(value);
+        self.token(line, &text, TokenKind::Literal, origin, basis);
+        true
     }
 
     /// The lane of a floating-point value: `id` itself when it is the
@@ -4768,10 +4885,25 @@ impl Printer<'_> {
                     line.text.push_str(", ");
                 }
                 let _ = write!(line.text, "{name}=");
+                if name == register.root
+                    && x86_double_lane(*op, *bits)
+                    && self.source_double_bit_pattern(line, arg)
+                {
+                    continue;
+                }
                 self.operand(line, arg, TERNARY + 1);
             }
             let source_bits = op.source_bits(*bits, *integer_bits).unwrap_or(*bits);
-            if self.source_operand(line, source, source_bits, reads, args, !first) {
+            if self.source_operand_as_lane(
+                line,
+                source,
+                source_bits,
+                reads,
+                args,
+                !first,
+                "src=",
+                x86_double_lane(*op, *bits),
+            ) {
                 first = false;
             }
         } else if self.explicit_operands
@@ -4907,6 +5039,11 @@ impl Printer<'_> {
                         line.text.push_str(", ");
                     }
                     let _ = write!(line.text, "{}=", function.var_name(var));
+                    if self.aarch64_double_operand(effect.as_ref(), var)
+                        && self.source_double_bit_pattern(line, arg)
+                    {
+                        continue;
+                    }
                     self.operand(line, arg, TERNARY + 1);
                 }
             }
@@ -5120,7 +5257,7 @@ impl Printer<'_> {
         args: &[ValueId],
         separate: bool,
     ) -> bool {
-        self.source_operand_as(line, source, bits, reads, args, separate, "src=")
+        self.source_operand_as_lane(line, source, bits, reads, args, separate, "src=", false)
     }
 
     /// `source_operand` with `label` before the operand in place of `src=`.
@@ -5134,6 +5271,25 @@ impl Printer<'_> {
         args: &[ValueId],
         separate: bool,
         label: &str,
+    ) -> bool {
+        self.source_operand_as_lane(line, source, bits, reads, args, separate, label, false)
+    }
+
+    /// `source_operand_as` for an x86 double-lane operation: when
+    /// `double_lane` holds, a constant source register prints with the
+    /// source layer's `/*double*/` lane label, which the Swift pass turns
+    /// into `Double(bitPattern: 0x...)` and a decimal literal.
+    #[allow(clippy::too_many_arguments)]
+    fn source_operand_as_lane(
+        &mut self,
+        line: &mut Line,
+        source: &IrValue,
+        bits: u16,
+        reads: &[super::hir::VarId],
+        args: &[ValueId],
+        separate: bool,
+        label: &str,
+        double_lane: bool,
     ) -> bool {
         let function = self.function;
         let read_of = |variable: &Variable| {
@@ -5158,7 +5314,10 @@ impl Printer<'_> {
                             line.text.push_str(", ");
                         }
                         line.text.push_str(label);
-                        if bits < 64 || self.bits(arg) > bits {
+                        let labeled = double_lane
+                            && bits == 64
+                            && self.source_double_bit_pattern(line, arg);
+                        if !labeled && (bits < 64 || self.bits(arg) > bits) {
                             // The register as a zero-extension printed in
                             // place: its low bits are the extended value's
                             // when that value is no wider than the count.
@@ -5176,7 +5335,7 @@ impl Printer<'_> {
                                 self.cast(line, arg, &type_name(bits));
                             }
                             self.operand(line, narrow, UNARY);
-                        } else {
+                        } else if !labeled {
                             self.operand(line, arg, TERNARY + 1);
                         }
                         first = false;
@@ -10141,7 +10300,15 @@ pub fn emit_typed_with_callees(
     callees: &dyn super::calls::CalleeSource,
 ) -> Result<Emitted, EmitError> {
     let (mut emitted, scalar_inputs) = emit_pending_with_callees(
-        ir, function, calls, summary, profile, jump_tables, budget, types, callees,
+        ir,
+        function,
+        calls,
+        summary,
+        profile,
+        jump_tables,
+        budget,
+        types,
+        callees,
     )?;
     scalar_inputs.reprint(&mut emitted.decompilation, summary, types);
     Ok(emitted)
