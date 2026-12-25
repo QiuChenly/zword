@@ -3188,3 +3188,72 @@ fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
         Some(CallConvention::SysvAmd64)
     );
 }
+
+#[test]
+fn explicit_call_arguments_append_the_float_bank_of_a_direct_objc_msg_send() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    // A direct `objc_msgSend` (an import thunk, not a selector stub):
+    // rdi is the receiver, rsi the selector, rdx the method's integer
+    // argument and xmm0 its floating-point argument. The integer arguments
+    // stay in call order and the float bank follows after the selector.
+    let bits = 0x402c_0000_0000_0000u64; // 14.0
+    let send = |effects: Vec<Effect>| {
+        let profile = profile::with_floats_and_saves(profile::with_explicit_call_arguments(
+            profile::system_float_values(),
+        ));
+        pipeline::native(
+            program(effects),
+            Some(side("macho", "x86_64")),
+            profile,
+            &BuildOptions {
+                call_results: true,
+                ..BuildOptions::default()
+            },
+            &NamedStub("objc_msgSend"),
+        )
+    };
+    let output = send(vec![
+        set("rdi", 1),
+        set("rsi", 5),
+        set("rdx", 9),
+        fmov_double("xmm0", bits),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let [recovered] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(
+        places(function, recovered),
+        ["rdi", "rsi", "rdx", "xmm0"]
+    );
+    assert_eq!(recovered.args[3].float, Some(FloatLane::Register));
+    let printed = text(&output);
+    let line = printed
+        .lines()
+        .find(|line| line.contains("objc_msgSend("))
+        .unwrap_or_else(|| panic!("no call line in {printed}"));
+    assert!(
+        line.contains("(1, 5, 9, /*xmm0*/ 0x402c000000000000)"),
+        "{printed}"
+    );
+
+    // A direct send whose caller wrote no floating-point register lists no
+    // float argument.
+    let output = send(vec![
+        set("rdi", 1),
+        set("rsi", 5),
+        set("rdx", 9),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let [recovered] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(places(function, recovered), ["rdi", "rsi", "rdx"]);
+}

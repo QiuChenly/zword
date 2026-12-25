@@ -3792,8 +3792,21 @@ fn selector_stub_arguments(
         }
         args.push(recovered(var, arg));
     }
-    // Floating-point arguments: the other bank, by value class. The standing
-    // float-convention table names its registers (`xmm0..xmm7`, `v0..v7`).
+    args.extend(float_bank_arguments(function, site, convention, calls_at));
+    Some(args)
+}
+
+/// The floating-point arguments of a call, by value class: the registers
+/// a caller set in the other bank (`xmm0..xmm7` on System V AMD64,
+/// `v0..v7` on AAPCS64), in register order with the lane the writing
+/// instruction shows. A register the caller did not set ends the bank.
+fn float_bank_arguments(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    calls_at: &BTreeSet<InsnIx>,
+) -> Vec<RecoveredArg> {
+    let mut args = Vec::new();
     let float_roots: &[&str] = match convention {
         CallConvention::Aapcs64 => {
             super::xmm_results::FloatConvention::Aapcs64.argument_registers()
@@ -3823,11 +3836,11 @@ fn selector_stub_arguments(
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),
             float: Some(lane),
-            value,
+            value: narrow_argument(function, value, calls_at),
             confidence: Confidence::Medium,
         });
     }
-    Some(args)
+    args
 }
 
 /// The argument a register holds when the function set only its low bits
@@ -5357,6 +5370,41 @@ fn describe(
                 .copied(),
         );
         args = recovered;
+    }
+    // A direct `objc_msgSend` call (an import thunk, not a selector stub)
+    // carries the selector as its second argument and the method's integer
+    // arguments after it. Under the source layer the call site also lists
+    // the floating-point registers the caller set before the send (a
+    // literal-pool or memory `movsd`, or a pair-returning message send's
+    // result); append that bank after the integer arguments, as for a
+    // selector stub.
+    let direct_message_send = explicit_call_arguments
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && prototype.is_none_or(|prototype| prototype.variadic)
+        && name.as_deref().is_some_and(|name| {
+            matches!(
+                name,
+                "objc_msgSend"
+                    | "objc_msgSendSuper"
+                    | "objc_msgSendSuper2"
+                    | "objc_msgSend_fpret"
+            )
+        });
+    if direct_message_send
+        && !args.iter().any(|argument| argument.float.is_some())
+        && let Some(convention) = site.convention
+        && matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::Aapcs64
+        )
+    {
+        let bank = float_bank_arguments(function, site, convention, calls_at);
+        if !bank.is_empty() {
+            args.extend(bank);
+            arity = Source::Heuristic;
+            inferred_arity = true;
+        }
     }
     // The use-types layer: a variadic function whose documentation gives
     // its variable part one argument at most takes no more, whatever else
