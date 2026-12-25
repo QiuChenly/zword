@@ -336,7 +336,7 @@ pub fn type_metadata_display(display_name: &str) -> Option<SwiftTypeMetadataDisp
 ///    components `Name`, `in`, `HASH` (the separators collapse to one or
 ///    two `_`): an `in` component followed by a 16+ hex-digit hash is
 ///    dropped together with the hash, so
-///    `LaunchOS_LaunchLayout_CodingKeys_in__HASH` keeps
+///    `FixtureApp_LaunchLayout_CodingKeys_in__HASH` keeps
 ///    `FixtureApp.FixtureLayout.CodingKeys` (`in` is never a path component).
 /// 4. Unbalanced brackets, whitespace or characters that cannot appear in a
 ///    Swift identifier path make the parse fail (`None`).
@@ -863,6 +863,11 @@ pub fn parse_function_name(text: &str) -> Option<SwiftSymbol> {
     if text.starts_with("-[") || text.starts_with("+[") {
         return objc_method(text);
     }
+    // Metadata records and witnesses are not callables even when their
+    // demangled text carries a signature (`protocol witness for ...`).
+    if parse_metadata_text(text).is_some() {
+        return None;
+    }
     let symbol = parse_entity_text(text)
         .filter(|symbol| symbol.kind == SwiftNameKind::Accessor)
         .or_else(|| parse_function_text(text))?;
@@ -916,6 +921,15 @@ pub fn function(raw_symbol: &str) -> Option<SwiftSymbol> {
 ///   descriptors get a `.forwarder` or `.methodDescriptor` suffix so they
 ///   remain distinct;
 /// * accessors: `AppDelegate.settings.getter`, `AppDelegate.settings.setter`;
+/// * protocol witnesses: the conforming type and the witnessed member
+///   (`CIContextOption.init`, `NSURLResourceKey.hashValue`,
+///   `LaunchLayout.CodingKeys.hash`); `signature` is `witness`;
+/// * value witnesses: the type and operation (`CGPoint.getEnumTagSinglePayload`);
+/// * closures and forwarders: `Container.setupViews.closure1`,
+///   `Container.setupViews.closure1.closure2`, `...closure1.forwarder`;
+/// * outlined helpers: `Type.outlinedInitWithTake`;
+/// * metadata accessors and descriptors: `AppDelegate.typeMetadata`,
+///   `AppDelegate.typeDescriptor`, and the other metadata tags;
 /// * globals: `FixtureApp.app`, with `c_name` `FixtureApp_app`;
 /// * metadata accessors and descriptors: `FixtureApp.AppDelegate.typeMetadata`,
 ///   `FixtureApp.AppDelegate.typeDescriptor`, and the other metadata tags;
@@ -939,14 +953,170 @@ pub fn symbol(raw_symbol: &str) -> Option<SwiftSymbol> {
     }
 }
 
-/// The C identifier a decompiler should print for a Swift symbol, or
-/// `None` when the symbol is not Swift or has no readable name.
+/// The concise readable display of a Swift symbol for symbol lists and
+/// pseudo-code headers: a Swift-like path with types shortened and no
+/// module column, or `None` for non-Swift input or a symbol without a
+/// readable name.
 ///
-/// Globals keep their module-qualified identifier (`FixtureApp_app`);
-/// functions, methods, accessors and metadata records use the readable
-/// path without the module (`AppDelegate_showPanel`, `Panel_typeMetadata`).
+/// Forms:
+/// * functions, methods, accessors, initializers, deinitializers, closures
+///   and thunks: the module-less path with argument labels
+///   (`AppDelegate.showPanel()`, `AppDelegate.applicationDidFinishLaunching(_:)`,
+///   `FixtureOwner.throwsAndClosure(_:)`, `LaunchContainerView.setupViews.closure1`,
+///   `AppDelegate.setupPanel.closure1.forwarder`);
+/// * protocol witnesses: the conforming type and witnessed member
+///   (`CIContextOption.init(rawValue:)`, `NSURLResourceKey.hashValue`,
+///   `LaunchLayout.CodingKeys.hash(into:)`, `Hashable.==`);
+/// * value witnesses: the type and operation (`CGPoint.getEnumTagSinglePayload`,
+///   `CodingKeys.storeEnumTagSinglePayload`);
+/// * enum case constructors: `Enum.case` (`FixtureQoS.QoSClass.userInitiated`);
+/// * type metadata accessors and other type records: `<Type>.self`
+///   (`LaunchContainerView.CodingKeys.self`); metadata code tags keep their
+///   path (`Panel.methodLookup`);
+/// * witness tables and conformance descriptors: `<Type>.witnessTable`,
+///   `<Type>.<Protocol>.conformance`;
+/// * globals and field offsets: `Module.member`, `Type.field`;
+/// * Objective-C methods and runtime class names keep their readable form
+///   (`NSApplication.setDelegate`, `FixtureApp.Panel`).
+///
+/// The module column is dropped from the path, as in
+/// [`function_display`] (`FixtureApp.AppDelegate.showPanel` is
+/// `AppDelegate.showPanel`); the first component stays qualified when the
+/// symbol has no module (`CGPoint` is a Clang-imported C type). Parameter
+/// types in [`SwiftSymbol::display`] are already `__C.`-stripped.
+/// The result is bounded to `MAX_NAME_BYTES`; `None` when the symbol
+/// itself has no readable name.
 pub fn display_name(raw_symbol: &str) -> Option<String> {
-    symbol(raw_symbol).map(|symbol| symbol.c_name)
+    // A raw symbol (`_$s...`) or its demangled text (`protocol witness
+    // for ...`, `partial apply forwarder ...`): the demangled text carries
+    // spaces, the raw mangling never does.
+    let symbol = match symbol(raw_symbol) {
+        Some(symbol) => symbol,
+        None if raw_symbol.contains(' ') => {
+            parse_symbol_text(strip_unmangled_suffix(raw_symbol.trim()))?
+        }
+        None => return None,
+    };
+    let text = match symbol.kind {
+        SwiftNameKind::Global => symbol.display,
+        SwiftNameKind::FieldOffset => symbol.display,
+        SwiftNameKind::Class | SwiftNameKind::ObjCMethod => symbol.display,
+        SwiftNameKind::TypeMetadataAccessor
+        | SwiftNameKind::TypeDescriptor
+        | SwiftNameKind::Metadata => metadata_display_name(&symbol),
+        SwiftNameKind::Function
+        | SwiftNameKind::Accessor
+        | SwiftNameKind::Initializer
+        | SwiftNameKind::Deinitializer
+        | SwiftNameKind::Closure
+        | SwiftNameKind::Thunk => symbol.display,
+    };
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_NAME_BYTES {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+/// The protocol name without its module column (`FixtureApp.Hashable` →
+/// `Hashable`, `__C.Foo` → `Foo`), when the text is a dotted identifier.
+fn short_protocol_name(protocol: &str) -> Option<String> {
+    let stripped = strip_objc_module(protocol.trim());
+    let parts: Vec<&str> = stripped.split('.').collect();
+    let short = match parts.as_slice() {
+        [] => return None,
+        [only] => (*only).to_owned(),
+        [_, rest @ ..] => rest.join("."),
+    };
+    (!short.is_empty()
+        && short
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_'))
+    .then_some(short)
+}
+
+/// The concise display of a metadata, witness or type record:
+/// `<Type>.self` for metadata accessors and descriptors, the record's own
+/// path for witness tables, conformance descriptors, value witnesses and
+/// protocol witnesses, and the path as is for metadata code tags
+/// (`Panel.methodLookup`).
+fn metadata_display_name(symbol: &SwiftSymbol) -> String {
+    match symbol.kind {
+        SwiftNameKind::TypeMetadataAccessor | SwiftNameKind::TypeDescriptor => {
+            let base = symbol
+                .path
+                .trim_end_matches(".typeMetadata")
+                .trim_end_matches(".typeDescriptor");
+            if base.is_empty() {
+                symbol.display.clone()
+            } else {
+                format!("{base}.self")
+            }
+        }
+        _ => {
+            // Witness tables and conformance descriptors are the type's
+            // record: `<Type>.witnessTable` and `<Type>.<Protocol>.conformance`
+            // (module-less, as in `swift_runtime`). A protocol witness
+            // (`Metadata` with the witness signature marker) is the
+            // conforming type's member. Value witnesses carry their
+            // operation as the member. Other metadata code tags keep the
+            // module-less path as displayed.
+            if symbol.kind == SwiftNameKind::Metadata && symbol.signature == "witness" {
+                // A protocol witness: the conforming type and the witnessed
+                // member (`CIContextOption.init`), no `.witness` suffix.
+                return symbol.path.clone();
+            }
+            let last = symbol.name.rsplit('.').next().unwrap_or(&symbol.name);
+            match last {
+                "protocolWitnessTableAccessor"
+                | "protocolWitnessTableCache"
+                | "protocolWitnessTablePattern"
+                | "protocolWitnessTable" => {
+                    let base = symbol.path.trim_end_matches(&format!(".{last}"));
+                    if base.is_empty() {
+                        symbol.display.clone()
+                    } else {
+                        format!("{base}.witnessTable")
+                    }
+                }
+                "protocolConformance" => {
+                    let base = symbol.path.trim_end_matches(".protocolConformance");
+                    let result = symbol.result.as_deref().unwrap_or("");
+                    let protocol = split_top_level_sep(result, " : ")
+                        .map(|(_, rest)| rest.trim())
+                        .and_then(|rest| rest.split(" in ").next())
+                        .map(str::trim)
+                        .and_then(short_protocol_name)
+                        .or_else(|| {
+                            symbol
+                                .signature
+                                .strip_prefix("conformance ")
+                                .and_then(short_protocol_name)
+                        });
+                    match protocol {
+                        Some(protocol) if !base.is_empty() => {
+                            format!("{base}.{protocol}.conformance")
+                        }
+                        _ if !base.is_empty() => format!("{base}.conformance"),
+                        _ => symbol.display.clone(),
+                    }
+                }
+                "getEnumTagSinglePayload"
+                | "storeEnumTagSinglePayload"
+                | "initializeBufferWithCopyOfBuffer"
+                | "initializeWithCopy"
+                | "initializeWithTake"
+                | "assignWithCopy"
+                | "assignWithTake"
+                | "destroy"
+                | "getEnumTag"
+                | "destructiveProjectEnumData"
+                | "destructiveInjectEnumTag"
+                | "valueWitnessTable" => symbol.path.clone(),
+                _ => symbol.display.clone(),
+            }
+        }
+    }
 }
 
 /// The readable Swift-like display name of a callable, or `None`.
@@ -981,8 +1151,9 @@ pub fn function_display_name(raw_symbol: &str) -> Option<String> {
 
 /// The readable C identifier of the Swift record at `raw_symbol` when the
 /// decompiler prints that record by value rather than as a callable: a type
-/// metadata accessor (`FixtureApp_AppDelegate_typeMetadata`) or a partial
-/// apply forwarder (`AppDelegate_setupPanel_closure1_forwarder`). Everything else
+/// metadata accessor (`FixtureApp_AppDelegate_typeMetadata`), a partial
+/// apply forwarder (`AppDelegate_setupPanel_closure1_forwarder`) or a
+/// closure (`AppDelegate_setupPanel_closure1`). Everything else
 /// (functions, metadata descriptors, data symbols, non-Swift symbols) gives
 /// `None`.
 ///
@@ -1004,6 +1175,7 @@ pub fn record_display_name(raw_symbol: &str) -> Option<String> {
             Some(c_identifier(&qualified))
         }
         SwiftNameKind::Thunk => forwarder_display(&symbol.display),
+        SwiftNameKind::Closure => Some(symbol.c_name),
         _ => None,
     }
 }
@@ -1524,7 +1696,12 @@ fn parse_symbol_text(text: &str) -> Option<SwiftSymbol> {
     }
     // Descriptors and entities with a declared type contain ` : ` and are
     // not callables; check them before functions so `name : Type` is never
-    // read as a parameter signature.
+    // read as a parameter signature. The metadata parser owns protocol
+    // witnesses too (`protocol witness for ... in conformance ...`): a
+    // witness clause that fails to parse is not a function.
+    if text.starts_with("protocol witness for ") {
+        return parse_metadata_text(text);
+    }
     if let Some(symbol) = parse_metadata_text(text) {
         return Some(symbol);
     }
@@ -1688,6 +1865,28 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
             method_descriptor = true;
             thunk = true;
             text = rest.trim();
+        } else if let Some(rest) = text.strip_prefix("function signature specialization <") {
+            // `function signature specialization <Arg[0] = Dead> of
+            // Module.Type.method(...)`: the specialization attributes are
+            // not part of the name. The `of ` after the closing `>` must
+            // follow; a malformed prefix returns `None`.
+            let close = rest.find('>')?;
+            let after = rest[close + 1..].trim_start();
+            let after = after.strip_prefix("of ")?;
+            thunk = true;
+            text = after.trim();
+        } else if let Some(rest) = text.strip_prefix("outlined ") {
+            // `outlined init with copy of Module.Type`,
+            // `outlined destroy of Module.Type`, ...: a value-witness helper
+            // over a type (`Type.outlinedInitWithCopy`). The operation is
+            // kept in the name as the suffix; the type is the path.
+            let (operation, type_text) = rest
+                .split_once(" of ")
+                .map(|(operation, type_text)| (operation.trim(), type_text.trim()))?;
+            if operation.is_empty() || type_text.is_empty() {
+                return None;
+            }
+            return parse_outlined_text(operation, type_text, is_static);
         } else if let Some(rest) = text.strip_prefix("closure #") {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             if digits == 0 {
@@ -1782,6 +1981,298 @@ fn parse_function_text(text: &str) -> Option<SwiftSymbol> {
     })
 }
 
+/// Parse an `outlined <operation> of <Type>` demangled helper
+/// (`outlined init with take of Foundation.URL?`, `outlined consume of
+/// Foundation.Data._Representation`, `outlined init with copy of
+/// Swift.Optional<Foundation.URL>`): the readable type with the operation
+/// as its `.outlinedInitWithTake`-style member.
+///
+/// The type is shortened for the path ([`readable_outlined_type`]):
+/// `Foundation.URL?` and `Swift.Optional<Foundation.URL>` both spell
+/// `URL?`, `Foundation.Data._Representation` spells `Data._Representation`,
+/// a tuple `(Swift.String, FixtureApp.AppItem)` spells `(String, AppItem)`.
+/// The leading module column of the original type stays in `module` (the
+/// path omits it, as for every other symbol). `result` is `None`: the type
+/// is the operation's receiver, not a Swift return type.
+fn parse_outlined_text(operation: &str, type_text: &str, is_static: bool) -> Option<SwiftSymbol> {
+    let tag = outlined_operation_tag(operation)?;
+    let type_text = type_text.trim();
+    if type_text.is_empty() || type_text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let readable = readable_outlined_type(type_text)?;
+    if readable.is_empty() || readable.len() > MAX_TEXT_BYTES || readable.contains(char::is_control)
+    {
+        return None;
+    }
+    let module = leading_type_module(type_text).unwrap_or_default();
+    let path = format!("{readable}.{tag}");
+    let c_name = c_identifier(&path);
+    Some(SwiftSymbol {
+        kind: SwiftNameKind::Thunk,
+        module,
+        context: vec![readable],
+        name: tag.to_owned(),
+        path: path.clone(),
+        display: path,
+        c_name,
+        parameters: Vec::new(),
+        result: None,
+        is_static,
+        signature: String::new(),
+    })
+}
+
+/// The module of a raw Swift symbol's leading nominal (`_$s10Foundation3URLV`
+/// → `Foundation`): the first length-prefixed identifier after the
+/// mangling payload prefix, when it is a module name.
+fn mangled_module(raw: &str) -> Option<String> {
+    let body = raw
+        .trim_start_matches('_')
+        .strip_prefix('$')?
+        .strip_prefix('s')
+        .or_else(|| raw.trim_start_matches('_').strip_prefix('$')?.strip_prefix('S'))?;
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let length: usize = body[..digits].parse().ok()?;
+    if length == 0 || length > 64 {
+        return None;
+    }
+    let name = body.get(digits..digits + length)?;
+    is_module_name(name).then(|| name.to_owned())
+}
+
+/// The leading module column of a demangled type text, when it has one
+/// (`Foundation.URL?` → `Foundation`, `Swift.Optional<Foundation.URL>` →
+/// `Swift`, `(Swift.String, FixtureApp.AppItem)` → `None`). `__C.` is
+/// stripped before the split, so a Clang-imported type has no module.
+fn leading_type_module(text: &str) -> Option<String> {
+    let cleaned = demangled_type_text(text)?;
+    let parts = split_qualified(&cleaned)?;
+    if parts.len() < 2 {
+        return None;
+    }
+    let module = clean_component(&parts[0])?;
+    is_module_name(&module).then_some(module)
+}
+
+/// Shorten a demangled Swift type for an outlined helper's path:
+/// module columns are dropped at every nominal group, `Swift.Optional<T>`
+/// and `T?` spell `T?`, `Swift.Array<T>` spells `[T]`,
+/// `Swift.Dictionary<K, V>` spells `[K: V]`, tuples `(A, B)` and function
+/// types `A -> B` convert their parts recursively, and nested types keep
+/// their inner components (`Data._Representation`, `LaunchLayout.CodingKeys`).
+///
+/// Returns `None` for empty input, unbalanced brackets, control bytes,
+/// depth or length overflow, or a group that is not a type spelling.
+fn readable_outlined_type(text: &str) -> Option<String> {
+    readable_outlined_type_at(text, 0)
+}
+
+fn readable_outlined_type_at(text: &str, depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.contains(char::is_control) {
+        return None;
+    }
+    // Effect and ownership prefixes keep their word.
+    for prefix in [
+        "inout ",
+        "isolated ",
+        "sending ",
+        "borrowing ",
+        "consuming ",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let converted = readable_outlined_type_at(rest, depth + 1)?;
+            return Some(format!("{prefix}{converted}"));
+        }
+    }
+    // Attributes (`@Sendable`, `@escaping`, `@convention(block)`): keep as
+    // written before the converted type.
+    if text.starts_with('@') {
+        let rest = text;
+        let mut attributes: Vec<String> = Vec::new();
+        let mut rest = rest;
+        while rest.starts_with('@') {
+            if attributes.len() >= 4 {
+                return None;
+            }
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let attribute = &rest[..end];
+            if attribute.len() < 2
+                || !attribute[1..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
+            {
+                return None;
+            }
+            attributes.push(attribute.to_owned());
+            rest = rest[end..].trim_start();
+        }
+        let converted = readable_outlined_type_at(rest, depth + 1)?;
+        return Some(format!("{} {converted}", attributes.join(" ")));
+    }
+    // Optional suffix `T?` / `T!` (keep the metatype suffix `.Type` as
+    // a component of the nominal path below).
+    if let Some(base) = text.strip_suffix('?') {
+        let base = base.trim_end();
+        if base.is_empty() {
+            return None;
+        }
+        return Some(format!("{}?", readable_outlined_type_at(base, depth + 1)?));
+    }
+    if let Some(base) = text.strip_suffix('!') {
+        let base = base.trim_end();
+        if base.is_empty() {
+            return None;
+        }
+        return Some(format!("{}!", readable_outlined_type_at(base, depth + 1)?));
+    }
+    // Function type: top-level arrow.
+    if let Some(arrow) = top_level_arrow(text) {
+        let left = readable_outlined_type_at(text[..arrow].trim(), depth + 1)?;
+        let right = readable_outlined_type_at(text[arrow + 2..].trim(), depth + 1)?;
+        return Some(format!("{left} -> {right}"));
+    }
+    // Tuple or parenthesised type: `(A, B)`, `(label: A)`, `()`.
+    if text.starts_with('(') {
+        let close = matching_close(text, 0)?;
+        if close != text.len() - 1 {
+            return None;
+        }
+        let inner = &text[1..close];
+        if inner.trim().is_empty() {
+            return Some("()".to_owned());
+        }
+        let parts = split_arguments(inner, ',')?;
+        let mut converted = Vec::with_capacity(parts.len());
+        for part in parts {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if let Some(colon) = top_level_char(part, ':') {
+                let label = part[..colon].trim();
+                let ty = readable_outlined_type_at(part[colon + 1..].trim(), depth + 1)?;
+                if label.is_empty() || !label.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+                    return None;
+                }
+                converted.push(format!("{label}: {ty}"));
+            } else {
+                converted.push(readable_outlined_type_at(part, depth + 1)?);
+            }
+        }
+        return Some(format!("({})", converted.join(", ")));
+    }
+    // Generic application `Base<Arg, ...>` occupying the whole text.
+    if let Some(open) = top_level_open_angle(text) {
+        let close = matching_close(text, open)?;
+        if close != text.len() - 1 {
+            return None;
+        }
+        let base_text = text[..open].trim();
+        let base = short_nominal_path(base_text)?;
+        let short = base.rsplit('.').next()?;
+        // Only the Swift standard-library containers are sugar; a type
+        // named `Optional` in another module keeps its generic spelling.
+        let stdlib = !base_text.contains('.')
+            || base_text.starts_with("Swift.")
+            || base_text.starts_with("_Concurrency.");
+        let args = split_arguments(&text[open + 1..close], ',')?;
+        let mut converted = Vec::with_capacity(args.len());
+        for arg in args {
+            converted.push(readable_outlined_type_at(arg.trim(), depth + 1)?);
+        }
+        if stdlib {
+            match (short, converted.as_slice()) {
+                ("Optional", [only]) => return Some(format!("{only}?")),
+                ("Array", [only]) => return Some(format!("[{only}]")),
+                ("Dictionary", [key, value]) => return Some(format!("[{key}: {value}]")),
+                _ => {}
+            }
+        }
+        return Some(format!("{base}<{}>", converted.join(", ")));
+    }
+    short_nominal_path(text)
+}
+
+/// The byte index of the first `<` outside `(...)` and `[...]`, or `None`.
+fn top_level_open_angle(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'<' if stack.is_empty() => return Some(index),
+            b'<' => stack.push(b'>'),
+            b'(' | b'[' => stack.push(if bytes[index] == b'(' { b')' } else { b']' }),
+            b'>' if index > 0 && bytes[index - 1] == b'-' => {}
+            b'>' | b')' | b']' => {
+                if stack.pop() != Some(bytes[index]) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Drop the leading module column of a nominal type path and strip `__C.`
+/// (`Foundation.Data._Representation` → `Data._Representation`,
+/// `FixtureApp.AppItem` → `AppItem`, `__C.URL` → `URL`, `URL` → `URL`).
+/// Components must be identifiers; a generic suffix is not accepted here.
+fn short_nominal_path(text: &str) -> Option<String> {
+    let text = strip_objc_module(text.trim());
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let parts = split_top_level(&text, &['.'], false)?;
+    if parts.len() >= 2 {
+        let module = parts[0];
+        if !is_module_name(module) {
+            return None;
+        }
+        for part in &parts[1..] {
+            if part.is_empty() || !part.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+                return None;
+            }
+        }
+        return Some(parts[1..].join("."));
+    }
+    let only = parts[0];
+    if only.is_empty() || !only.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        return None;
+    }
+    Some(only.to_owned())
+}
+
+/// The member name for an outlined value-witness operation as the demangler
+/// words it (`outlined init with take of X` → `outlinedInitWithTake`). Only
+/// the operations the demangler prints are accepted; any other text returns
+/// `None` rather than inventing a member name.
+fn outlined_operation_tag(operation: &str) -> Option<&'static str> {
+    Some(match operation {
+        "init with copy" => "outlinedInitWithCopy",
+        "init with take" => "outlinedInitWithTake",
+        "assign with take" => "outlinedAssignWithTake",
+        "assign with copy" => "outlinedAssignWithCopy",
+        "consume" => "outlinedConsume",
+        "destroy" => "outlinedDestroy",
+        "copy" => "outlinedCopy",
+        "retain" => "outlinedRetain",
+        "release" => "outlinedRelease",
+        "enum get tag" => "outlinedEnumGetTag",
+        _ => return None,
+    })
+}
+
 struct ClosureFlags {
     is_static: bool,
     forwarder: bool,
@@ -1790,8 +2281,29 @@ struct ClosureFlags {
 }
 
 fn parse_closure_text(number: u32, header: &str, flags: ClosureFlags) -> Option<SwiftSymbol> {
+    // `closure #2 (types) -> result in <parent>`: the parent is the
+    // enclosing function (`Module.Type.(method in HASH)() -> ()`) or another
+    // closure header (`closure #1 () -> () in Module.Type.method() -> ()`).
     let (header, parent_text) = split_top_level_word(header, " in ")?;
-    let parent = parse_function_text(parent_text.trim())?;
+    let parent_text = parent_text.trim();
+    let parent = parse_function_text(parent_text).or_else(|| {
+        let rest = parent_text.strip_prefix("closure #")?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let number = rest[..digits].parse::<u32>().ok()?;
+        parse_closure_text(
+            number,
+            rest[digits..].trim(),
+            ClosureFlags {
+                is_static: false,
+                forwarder: false,
+                merged: false,
+                thunk: false,
+            },
+        )
+    })?;
     let (params, tail) = split_closure_header(header.trim())?;
     let closure_name = format!("closure{number}");
     let (parameters, _) = parse_parameters(&params, &tail)?;
@@ -2034,16 +2546,35 @@ fn clean_component(component: &str) -> Option<String> {
     if component.is_empty() || component.len() > MAX_TEXT_BYTES {
         return None;
     }
-    let base = if let Some(inner) = component
-        .strip_prefix('(')
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        if let Some((name, _)) = inner.rsplit_once(" in ") {
-            name.trim()
-        } else if let Some((name, _)) = inner.rsplit_once(" #") {
-            name.trim()
-        } else {
-            return None;
+    // A private or local context `(name in HASH)` / `(name #N)`, with any
+    // generic arguments after the closing parenthesis (`(Box in HASH)<T>`),
+    // is cleaned to `name` plus those arguments. Parentheses without a
+    // context inside are kept whole (a tuple or function type).
+    let owned;
+    let base = if component.starts_with('(') {
+        match matching_close(component, 0) {
+            Some(close) => {
+                let inner = &component[1..close];
+                let tail = &component[close + 1..];
+                if let Some((name, _)) = inner
+                    .rsplit_once(" in ")
+                    .or_else(|| inner.rsplit_once(" #"))
+                {
+                    let name = name.trim();
+                    if name.is_empty() || name.contains(char::is_control) {
+                        return None;
+                    }
+                    if tail.is_empty() {
+                        name
+                    } else {
+                        owned = format!("{name}{tail}");
+                        owned.as_str()
+                    }
+                } else {
+                    component
+                }
+            }
+            None => component,
         }
     } else {
         component
@@ -2467,55 +2998,236 @@ fn parse_metadata_text(text: &str) -> Option<SwiftSymbol> {
     }
     if let Some(rest) = text.strip_prefix("protocol conformance descriptor for ") {
         let type_text = split_top_level_sep(rest, " : ").map_or(rest, |(head, _)| head);
-        return metadata_symbol(type_text, "protocolConformance", SwiftNameKind::Metadata);
+        let mut symbol =
+            metadata_symbol(type_text, "protocolConformance", SwiftNameKind::Metadata)?;
+        if let Some((_, after)) = split_top_level_sep(rest, " : ") {
+            let protocol = after.split(" in ").next().unwrap_or(after).trim();
+            if !protocol.is_empty() {
+                symbol.signature = format!("conformance {protocol}");
+            }
+        }
+        return Some(symbol);
     }
     if let Some(rest) = text.strip_prefix("protocol witness for ") {
-        let (entity, conformance) = split_top_level_sep(rest, " in conformance ")?;
-        let mut base = parse_function_text(entity.trim())
-            .or_else(|| parse_metadata_text(entity.trim()))
-            .or_else(|| {
-                parse_entity_text(entity.trim()).map(|mut symbol| {
-                    symbol.kind = SwiftNameKind::Metadata;
-                    symbol
-                })
-            })?;
-        let conformance = strip_objc_module(conformance.trim());
-        // A witness of a typed accessor (`hashValue.getter : Swift.Int`)
-        // was parsed by `parse_metadata_text` into two calls of that
-        // function (its typed tail holds a ` : `). Re-read the entity as
-        // an accessor when it has a declared type before the witness.
-        if base.kind == SwiftNameKind::Function
-            && let Some(entity_symbol) = parse_entity_text(entity.trim())
-        {
-            base = entity_symbol;
-            base.kind = SwiftNameKind::Metadata;
-        }
-        base.name = format!("{}.witness", base.name);
-        let callable_like = matches!(
-            base.kind,
-            SwiftNameKind::Function | SwiftNameKind::Thunk | SwiftNameKind::Metadata
-        ) && base.signature.ends_with(')')
-            && base.signature.contains("->");
-        base.display = if callable_like {
-            let path_prefix = base.display.strip_suffix("()").unwrap_or(&base.display);
-            format!("{path_prefix}.witness()")
-        } else {
-            format!("{}.witness", base.display)
-        };
-        base.path = format!("{}.witness", base.path);
-        base.c_name = c_identifier(&format!("{}_witness", base.c_name));
-        base.kind = SwiftNameKind::Metadata;
-        base.result = Some(conformance);
-        return Some(base);
+        return parse_protocol_witness_text(rest);
     }
     if let Some((kind_text, rest)) = text.split_once(" value witness for ") {
-        let tag = format!("{}ValueWitness", pascal_words(kind_text));
+        // `getEnumTagSinglePayload value witness for X`: the operation name
+        // in camelCase (`X.getEnumTagSinglePayload`), not a `ValueWitness`
+        // suffix. A kind that is not a known value-witness operation keeps
+        // the old `…ValueWitness` tag so nothing is dropped.
+        let tag = value_witness_tag(kind_text.trim());
         return metadata_symbol(rest, &tag, SwiftNameKind::Metadata);
     }
     if let Some(rest) = text.strip_prefix("value witness table for ") {
         return metadata_symbol(rest, "valueWitnessTable", SwiftNameKind::Metadata);
     }
     None
+}
+
+/// Parse the text after `protocol witness for `:
+/// `<Entity>[(types) -> result | : Type] in conformance <Type> : <Protocol>
+/// in <Module>`.
+///
+/// The witness is named after the CONFORMING type and the witnessed member
+/// (`CIContextOption.init`, `NSURLResourceKey.hashValue`,
+/// `LaunchLayout.CodingKeys.hash`, `Hashable.==`): the requirement owner
+/// (`Swift.Hashable`, `Swift.RawRepresentable`) is a protocol, not a type
+/// with the witness. The module column of the conforming type is dropped
+/// (as for [`symbol`] on ordinary entities) and accessor tags
+/// (`getter`, `setter`, `modify`, ...) are removed. `__allocating_init`
+/// and `allocating_init` are normalized to `init`; `static` keeps
+/// `is_static`. The protocol requirement and conformance stay in `result`
+/// (`<Type> : <Protocol> in <Module>`). No `.witness` suffix is added: the
+/// readable path is the member it witnesses.
+///
+/// A conformance type that is a generic placeholder (`Swift.Array<A>`) is
+/// not a concrete conforming type, so the requirement's own path is used.
+/// Returns `None` when the conformance clause is missing or the entity is
+/// malformed.
+fn parse_protocol_witness_text(rest: &str) -> Option<SwiftSymbol> {
+    let (entity, conformance) = split_top_level_sep(rest, " in conformance ")?;
+    let entity = entity.trim();
+    if entity.is_empty() || entity.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let is_static = entity.starts_with("static ");
+    let entity = entity
+        .strip_prefix("static ")
+        .map(str::trim)
+        .unwrap_or(entity);
+    // A typed accessor (`hashValue.getter : Swift.Int`) has ` : ` before
+    // the witness clause; a callable has a parameter list.
+    let entity_core = split_top_level_sep(entity, " : ")
+        .map_or(entity, |(head, _)| head)
+        .trim();
+    let qualified = match split_signature(entity_core) {
+        Some((qual, _, _)) => qual.trim(),
+        None => entity_core,
+    };
+    let parts = split_qualified(qualified)?;
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut cleaned = Vec::with_capacity(parts.len());
+    for part in &parts {
+        cleaned.push(clean_component(part)?);
+    }
+    while cleaned.len() >= 2
+        && matches!(
+            cleaned.last().map(String::as_str),
+            Some(
+                "getter"
+                    | "setter"
+                    | "modify"
+                    | "materializeForSet"
+                    | "willset"
+                    | "didset"
+                    | "read"
+                    | "unsafeMutableAddressor"
+                    | "owningMutableAddressor"
+                    | "nativeOwningMutableAddressor"
+                    | "unsafeAddressor"
+                    | "owningAddressor"
+                    | "nativeOwningAddressor"
+            )
+        )
+    {
+        cleaned.pop();
+    }
+    if cleaned.len() < 2 {
+        return None;
+    }
+    let raw_member = cleaned.last()?.clone();
+    let member = normalize_member_name(&raw_member)?;
+    let requirement_module = cleaned.first().cloned()?;
+    let requirement_owner = cleaned[1..cleaned.len() - 1].join(".");
+    // The conforming type is the `Type` of `<Type> : <Protocol> in <Module>`
+    // before the top-level ` : `.
+    let conformance = strip_objc_module(conformance.trim());
+    let concrete = split_top_level_sep(&conformance, " : ").map(|(head, _)| head.trim());
+    let conforming = concrete.and_then(|concrete| {
+        let full = demangled_type_text(concrete)?;
+        if type_text_has_generic_placeholder(&full) {
+            return None;
+        }
+        let parts = split_qualified(&full)?;
+        let mut cleaned = Vec::with_capacity(parts.len());
+        for part in &parts {
+            cleaned.push(clean_component(part)?);
+        }
+        if cleaned.is_empty() {
+            return None;
+        }
+        if cleaned.len() == 1 {
+            // A Clang-imported type (`__C.NSURLResourceKey`) has no module
+            // column after `__C.` is stripped.
+            return Some((String::new(), cleaned));
+        }
+        Some((cleaned[0].clone(), cleaned[1..].to_vec()))
+    });
+    let (module, context) = match conforming {
+        Some((module, context)) => (module, context),
+        None => (
+            requirement_module,
+            requirement_owner.split('.').map(str::to_owned).collect(),
+        ),
+    };
+    let path = if context.is_empty() {
+        member.clone()
+    } else {
+        format!("{}.{}", context.join("."), member)
+    };
+    let c_name = c_identifier(&path);
+    Some(SwiftSymbol {
+        kind: SwiftNameKind::Metadata,
+        module,
+        context,
+        name: member.clone(),
+        path: path.clone(),
+        display: path,
+        c_name,
+        parameters: Vec::new(),
+        result: Some(conformance),
+        is_static,
+        // The marker `witness` lets callers tell a metadata witness record
+        // from other metadata code (`swift_source` callable detection,
+        // `display_name`).
+        signature: "witness".to_owned(),
+    })
+}
+
+/// Normalize a member column: `__allocating_init` / `allocating_init` to
+/// `init`; other identifiers unchanged. `None` for an empty or malformed
+/// member.
+fn normalize_member_name(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 200 || raw.contains(char::is_control) {
+        return None;
+    }
+    if matches!(raw, "__allocating_init" | "allocating_init") {
+        return Some("init".to_owned());
+    }
+    // An operator member is printed with its kind word (`== infix`,
+    // `+ prefix`); the readable name is the operator alone.
+    let raw = raw
+        .strip_suffix(" infix")
+        .or_else(|| raw.strip_suffix(" prefix"))
+        .or_else(|| raw.strip_suffix(" postfix"))
+        .unwrap_or(raw)
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+/// Whether a demangled type text spells one of its generic arguments with
+/// a single-letter generic parameter placeholder (`Swift.Array<A>`,
+/// `Swift.Array<Swift.Array<A>>`): not a concrete conforming type.
+fn type_text_has_generic_placeholder(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'>' && bytes[end] != b',' {
+                end += 1;
+            }
+            let argument = &text[start..end];
+            if argument.len() == 1 && argument.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The tag of a `value witness for` operation (`getEnumTagSinglePayload`
+/// → `getEnumTagSinglePayload`; an unknown kind keeps its PascalCase
+/// `…ValueWitness` tag).
+fn value_witness_tag(kind: &str) -> String {
+    if kind.is_empty() || kind.len() > 64 {
+        return format!("{}ValueWitness", pascal_words(kind));
+    }
+    let known = [
+        "initializeBufferWithCopyOfBuffer",
+        "destroy",
+        "initializeWithCopy",
+        "assignWithCopy",
+        "initializeWithTake",
+        "assignWithTake",
+        "getEnumTagSinglePayload",
+        "storeEnumTagSinglePayload",
+        "getEnumTag",
+        "destructiveProjectEnumData",
+        "destructiveInjectEnumTag",
+    ];
+    if let Some(tag) = known.iter().find(|tag| **tag == kind) {
+        return (*tag).to_owned();
+    }
+    format!("{}ValueWitness", pascal_words(kind))
 }
 
 fn pascal_words(text: &str) -> String {
@@ -2566,13 +3278,18 @@ fn metadata_symbol(type_text: &str, tag: &str, kind: SwiftNameKind) -> Option<Sw
         format!("{}.{tag}", context.join("."))
     };
     let c_name = sanitized_name(&path);
+    let display = if module.is_empty() {
+        path.clone()
+    } else {
+        format!("{module}.{path}")
+    };
     Some(SwiftSymbol {
         kind,
         module,
         context,
         name: tag.to_owned(),
-        path,
-        display: format!("{full}.{tag}"),
+        path: path.clone(),
+        display,
         c_name,
         parameters: Vec::new(),
         result: Some(full),
@@ -3129,12 +3846,143 @@ fn swift_path_symbol(tail: &str, tag: &str, kind: SwiftNameKind) -> Option<Swift
     })
 }
 
+/// A protocol witness thunk (`...TW`) whose requirement or conformance
+/// contains a type the demangler cannot print (a bound generic conformance,
+/// a specialized conformance) stays `Demangled::Partial`. Its raw mangling
+/// still names the witnessed member and the conforming type.
+///
+/// The requirement part of a witness thunk (`...FTW`, `...gTW`, `...vMTW`)
+/// is the entity mangling before the conformance suffix; it demangles alone
+/// to `Module.Protocol.member(...)`. The conforming type is the type that
+/// stands right before the conformance's protocol (`...AAMc`, `...Hc`), so
+/// the longest prefix of the tail after the requirement that demangles to
+/// one nominal type is taken. Both must decode: a symbol whose requirement
+/// or conformance type does not decode returns `None` rather than guessing.
+fn structured_witness_symbol(raw: &str) -> Option<SwiftSymbol> {
+    let core = raw.strip_suffix("TW")?;
+    if core.len() < 8 || core.len() > MAX_SYMBOL_BYTES {
+        return None;
+    }
+    if !matches!(demangle_swift::demangle(raw), Demangled::Partial { .. }) {
+        return None;
+    }
+    // The requirement ends at the last entity marker (`F`, `g`, `s`, `r`,
+    // `M`, `V`) whose prefix demangles completely; the tail after it is
+    // the conformance (`<Type> <Protocol> <Module>`).
+    let bytes = core.as_bytes();
+    let mut found = None;
+    for end in (1..bytes.len()).rev() {
+        if !matches!(bytes[end - 1], b'F' | b'g' | b's' | b'r' | b'M' | b'V') {
+            continue;
+        }
+        let prefix = &core[..end];
+        let tail = &core[end..];
+        if tail.is_empty() {
+            continue;
+        }
+        let Demangled::Full(text) = demangle_swift::demangle(prefix) else {
+            continue;
+        };
+        if let Some(conforming) = witness_conforming_type(tail) {
+            found = Some((strip_unmangled_suffix(&text).to_owned(), conforming));
+            break;
+        }
+    }
+    let (text, conforming) = found?;
+    let (entity, _signature, _) = split_signature(&text)?;
+    let parts = split_qualified(entity)?;
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut cleaned = Vec::with_capacity(parts.len());
+    for part in &parts {
+        cleaned.push(clean_component(part)?);
+    }
+    let member = normalize_member_name(cleaned.last()?)?;
+    let requirement_module = cleaned.first()?.clone();
+    let requirement_owner = cleaned[1..cleaned.len() - 1].join(".");
+    let (module, context) = conforming.unwrap_or((
+        requirement_module,
+        requirement_owner.split('.').map(str::to_owned).collect(),
+    ));
+    let path = if context.is_empty() {
+        member.clone()
+    } else {
+        format!("{}.{}", context.join("."), member)
+    };
+    let c_name = c_identifier(&path);
+    Some(SwiftSymbol {
+        kind: SwiftNameKind::Metadata,
+        module,
+        context,
+        name: member.clone(),
+        path: path.clone(),
+        display: path,
+        c_name,
+        parameters: Vec::new(),
+        result: None,
+        is_static: text.starts_with("static "),
+        signature: "witness".to_owned(),
+    })
+}
+
+/// The conforming type named by the conformance part of a witness thunk
+/// (`<Type> <Protocol> <Module>`, raw). The longest leading type run that
+/// demangles to one nominal type is taken; the protocol and module that
+/// follow are not part of the type. Returns the module and context columns
+/// (module column dropped) or `None` when no leading run is a concrete
+/// nominal type (then the requirement's path is used).
+fn witness_conforming_type(tail: &str) -> Option<Option<(String, Vec<String>)>> {
+    let bytes = tail.as_bytes();
+    for end in (1..=bytes.len()).rev() {
+        let candidate = &tail[..end];
+        let Demangled::Full(text) = demangle_swift::demangle(&format!("$s{candidate}")) else {
+            continue;
+        };
+        let text = strip_unmangled_suffix(&text).trim();
+        if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+            continue;
+        }
+        let Some(full) = demangled_type_text(text) else {
+            continue;
+        };
+        let Some(parts) = split_qualified(&full) else {
+            continue;
+        };
+        let mut cleaned = Vec::with_capacity(parts.len());
+        let mut ok = true;
+        for part in &parts {
+            match clean_component(part) {
+                Some(cleaned_part) => cleaned.push(cleaned_part),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || cleaned.is_empty() {
+            continue;
+        }
+        if type_text_has_generic_placeholder(&full) {
+            return Some(None);
+        }
+        if cleaned.len() == 1 {
+            return Some(Some((String::new(), cleaned)));
+        }
+        return Some(Some((cleaned[0].clone(), cleaned[1..].to_vec())));
+    }
+    None
+}
+
 /// Readable fallback for partially demangled symbols whose base demangles
 /// completely: thunk suffixes (`Tf4d_n`, `Tv_`, `Tu`, ...) and the
 /// metadata records the demangler stops at (`MF`, `MR`, `Md`, `MXM`,
 /// `MB`, `MXX`, `MK`, `WZ`, `Wz`). Returns `None` when no prefix decodes
 /// fully to a name.
 fn partial_symbol(raw: &str) -> Option<SwiftSymbol> {
+    if let Some(symbol) = structured_witness_symbol(raw) {
+        return Some(symbol);
+    }
     // Thunk suffixes: demangle `raw[..position]`.
     for (marker, tag) in [
         ("Tf4", "specialized"),
@@ -3175,57 +4023,43 @@ fn partial_symbol(raw: &str) -> Option<SwiftSymbol> {
         ("WOh", "outlinedDestroy"),
         ("WOy", "outlinedCopy"),
     ];
-    for (marker, tag) in OUTLINED {
+    for &(marker, tag) in OUTLINED {
         if let Some(position) = raw.rfind(marker) {
             let suffix = &raw[position + marker.len()..];
             if suffix.is_empty() || suffix == "Tm" {
                 let prefix = &raw[..position];
                 if let Demangled::Full(text) = demangle_swift::demangle(prefix) {
                     let text = strip_unmangled_suffix(&text);
-                    let cleaned = strip_objc_module(text);
-                    let Some(parts) = split_qualified(&cleaned) else {
+                    let Some(readable) = readable_outlined_type(text) else {
                         continue;
                     };
-                    let mut names = Vec::new();
-                    if parts.iter().all(|part| match clean_component(part) {
-                        Some(name) => {
-                            names.push(name);
-                            true
-                        }
-                        None => false,
-                    }) && names.len() >= 2
+                    if readable.is_empty()
+                        || readable.len() > MAX_TEXT_BYTES
+                        || readable.contains(char::is_control)
                     {
-                        let module = names.remove(0);
-                        let name = names.pop()?;
-                        let context = names;
-                        let path = if context.is_empty() {
-                            format!("{name}.{tag}")
-                        } else {
-                            format!("{}.{name}.{tag}", context.join("."))
-                        };
-                        let display_entity = if context.is_empty() {
-                            format!("{module}.{name}")
-                        } else {
-                            format!("{module}.{}.{name}", context.join("."))
-                        };
-                        let mut c_name = tag_c_name(&c_identifier(&display_entity), tag);
-                        if suffix == "Tm" {
-                            c_name = tag_c_name(&c_name, "merged");
-                        }
-                        return Some(SwiftSymbol {
-                            kind: SwiftNameKind::Metadata,
-                            module,
-                            context,
-                            name: format!("{name}.{tag}"),
-                            path,
-                            display: format!("{display_entity}.{tag}"),
-                            c_name,
-                            parameters: Vec::new(),
-                            result: Some(cleaned),
-                            is_static: false,
-                            signature: String::new(),
-                        });
+                        continue;
                     }
+                    let module = mangled_module(raw)
+                        .or_else(|| leading_type_module(text))
+                        .unwrap_or_default();
+                    let path = format!("{readable}.{tag}");
+                    let mut c_name = c_identifier(&path);
+                    if suffix == "Tm" {
+                        c_name = tag_c_name(&c_name, "merged");
+                    }
+                    return Some(SwiftSymbol {
+                        kind: SwiftNameKind::Metadata,
+                        module,
+                        context: vec![readable],
+                        name: tag.to_owned(),
+                        path: path.clone(),
+                        display: path,
+                        c_name,
+                        parameters: Vec::new(),
+                        result: None,
+                        is_static: false,
+                        signature: String::new(),
+                    });
                 }
             }
         }
@@ -4060,8 +4894,9 @@ mod tests {
 
         let witness = symbol_of("$s10FixtureKit5PanelCAA5ThingA2aDP02doD0yyFTW");
         assert_eq!(witness.kind, SwiftNameKind::Metadata);
-        assert_eq!(witness.path, "Thing.doThing.witness");
-        assert_eq!(witness.c_name, "Thing_doThing_witness");
+        assert_eq!(witness.path, "Panel.doThing");
+        assert_eq!(witness.c_name, "Panel_doThing");
+        assert_eq!(witness.signature, "witness");
 
         let conformance = symbol_of("$s10FixtureKit5PanelCAA5ThingAAMc");
         assert_eq!(conformance.kind, SwiftNameKind::Metadata);
@@ -4542,265 +5377,374 @@ mod tests {
     }
 
     #[test]
-    fn enum_case_constructors_and_printed_closures_parse() {
-        // `WC` witness: an enum case constructor. The synthetic symbol was
-        // checked with the system Swift demangler:
-        // `enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated(...)`.
-        let raw = "_$s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC";
+    #[test]
+    fn witnesses_value_witnesses_closures_and_display_names_are_readable() {
+        // Synthetic symbols compiled with the system Swift toolchain
+        // (FixtureApp) and checked with `swift-demangle`.
+
+        // Protocol witness of an initializer: the conforming type, not the
+        // protocol requirement, and `init`, not `__allocating_init`.
+        let init_witness = symbol_of("$s10FixtureApp0A4HashVSHAASH9hashValueSivgTW");
+        assert_eq!(init_witness.kind, SwiftNameKind::Metadata);
+        assert_eq!(init_witness.module, "FixtureApp");
+        assert_eq!(init_witness.context, ["FixtureHash"]);
+        assert_eq!(init_witness.name, "hashValue");
+        assert_eq!(init_witness.path, "FixtureHash.hashValue");
+        assert_eq!(init_witness.c_name, "FixtureHash_hashValue");
+        assert!(!init_witness.is_static);
         assert_eq!(
-            crate::demangle_swift::demangle(raw).text(),
-            Some(
-                "enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated(FixtureApp.FixtureQoS.QoSClass.Type) -> FixtureApp.FixtureQoS.QoSClass"
+            display_name("$s10FixtureApp0A4HashVSHAASH9hashValueSivgTW").as_deref(),
+            Some("FixtureHash.hashValue")
+        );
+
+        // `protocol witness for Swift.RawRepresentable.__allocating_init(...)
+        // in conformance __C.CIContextOption : ...` (synthetic text, the
+        // Clang-imported type is named by `__C.`).
+        let init_text = "protocol witness for Swift.RawRepresentable.__allocating_init(rawValue: A.RawValue) -> A? in conformance __C.CIContextOption : Swift.RawRepresentable in __C_Synthesized";
+        let init = parse_function_name(init_text);
+        // `protocol witness for` is a metadata record, not a callable.
+        assert!(init.is_none());
+        let init = parse_symbol_text(init_text).expect("protocol witness init");
+        assert_eq!(init.kind, SwiftNameKind::Metadata);
+        assert_eq!(init.path, "CIContextOption.init");
+        assert_eq!(init.display, "CIContextOption.init");
+        assert_eq!(init.c_name, "CIContextOption_init");
+        assert!(!init.display.contains("__allocating_init"));
+        assert!(!init.display.contains("RawValue"));
+
+        // `protocol witness for Swift.Hashable.hash(into: ...) in conformance
+        // __C.NSURLResourceKey : ...` (synthetic Clang-imported type).
+        let hash_text = "protocol witness for Swift.Hashable.hash(into: inout Swift.Hasher) -> () in conformance __C.NSURLResourceKey : Swift.Hashable in __C_Synthesized";
+        let hash = parse_symbol_text(hash_text).expect("protocol witness hash");
+        assert_eq!(hash.path, "NSURLResourceKey.hash");
+        assert_eq!(hash.c_name, "NSURLResourceKey_hash");
+        // A getter witness: no `.getter`, no `.witness`.
+        let getter_text = "protocol witness for Swift.Hashable.hashValue.getter : Swift.Int in conformance __C.NSURLResourceKey : Swift.Hashable in __C_Synthesized";
+        let getter = parse_symbol_text(getter_text).expect("protocol witness getter");
+        assert_eq!(getter.path, "NSURLResourceKey.hashValue");
+        assert_eq!(getter.c_name, "NSURLResourceKey_hashValue");
+        assert!(!getter.path.contains("getter"));
+        assert!(!getter.path.contains("witness"));
+        // A static operator witness keeps `static` and the member.
+        let eq_text = "protocol witness for static Swift.Equatable.== infix(A, A) -> Swift.Bool in conformance FixtureApp.FixtureHash : Swift.Equatable in FixtureApp";
+        let eq = parse_symbol_text(eq_text).expect("protocol witness ==");
+        assert_eq!(eq.path, "FixtureHash.==");
+        assert!(eq.is_static);
+        assert_eq!(eq.display, "FixtureHash.==");
+        // A file-private nested conforming type.
+        let hash = "95627A31878B922D2620B3600AE7BB34";
+        let nested_text = format!(
+            "protocol witness for Swift.Hashable.hash(into: inout Swift.Hasher) -> () in conformance FixtureApp.LaunchLayout.(CodingKeys in {hash}) : Swift.Hashable in FixtureApp"
+        );
+        let nested = parse_symbol_text(&nested_text).expect("nested protocol witness");
+        assert_eq!(nested.module, "FixtureApp");
+        assert_eq!(nested.context, ["LaunchLayout", "CodingKeys"]);
+        assert_eq!(nested.path, "LaunchLayout.CodingKeys.hash");
+        assert_eq!(nested.c_name, "LaunchLayout_CodingKeys_hash");
+        assert!(!nested.display.contains(hash));
+        // A generic placeholder conformance type is not a conforming type:
+        // the protocol requirement's path is used instead.
+        let generic_text = "protocol witness for Swift.Hashable.hash(into: inout Swift.Hasher) -> () in conformance Swift.Array<A> : Swift.Hashable in Swift";
+        let generic = parse_symbol_text(generic_text).expect("generic placeholder witness");
+        assert_eq!(generic.path, "Hashable.hash");
+        // A protocol witness with no conformance clause is rejected.
+        assert!(
+            parse_symbol_text(
+                "protocol witness for Swift.Hashable.hash(into: inout Swift.Hasher) -> ()"
             )
+            .is_none()
         );
-        let case = symbol_of(raw);
-        assert_eq!(case.kind, SwiftNameKind::Function);
-        assert_eq!(case.module, "FixtureApp");
-        assert_eq!(case.context, ["FixtureQoS", "QoSClass"]);
-        assert_eq!(case.name, "userInitiated");
-        assert_eq!(case.path, "FixtureQoS.QoSClass.userInitiated");
-        assert_eq!(case.display, "FixtureQoS.QoSClass.userInitiated(_:)");
-        assert_eq!(case.c_name, "FixtureQoS_QoSClass_userInitiated");
-        assert!(case.is_static);
-        assert_eq!(case.parameters.len(), 1);
-        assert_eq!(case.parameters[0].label, None);
-        assert_eq!(case.parameters[0].ty, "FixtureApp.FixtureQoS.QoSClass.Type");
+        // The raw witness-thunk mangling (`...TW`) names the conforming type
+        // (`FixtureHash`) and its member.
+        let raw = symbol_of("$s10FixtureApp0A4HashVSHAASH4hash4intoys6HasherVz_tFTW");
+        assert_eq!(raw.kind, SwiftNameKind::Metadata);
+        assert_eq!(raw.path, "FixtureHash.hash");
+        assert_eq!(raw.c_name, "FixtureHash_hash");
+        assert_eq!(raw.signature, "witness");
+        let static_raw = symbol_of("$s10FixtureApp0A4HashVSQAASQ2eeoiySbx_xtFZTW");
+        assert_eq!(static_raw.path, "FixtureHash.==");
+        assert!(static_raw.is_static);
+
+        // Value witnesses: lowercase operation, no `ValueWitness` suffix,
+        // module and `__C.` dropped, private context dropped.
+        let value = symbol_of("$s10FixtureApp0A3BoxVwet");
+        assert_eq!(value.kind, SwiftNameKind::Metadata);
+        assert_eq!(value.module, "FixtureApp");
+        assert_eq!(value.context, ["FixtureBox"]);
+        assert_eq!(value.name, "getEnumTagSinglePayload");
+        assert_eq!(value.path, "FixtureBox.getEnumTagSinglePayload");
+        assert_eq!(value.c_name, "FixtureBox_getEnumTagSinglePayload");
         assert_eq!(
-            case.result.as_deref(),
-            Some("FixtureApp.FixtureQoS.QoSClass")
+            display_name("$s10FixtureApp0A3BoxVwet").as_deref(),
+            Some("FixtureBox.getEnumTagSinglePayload")
+        );
+        let store = symbol_of("$s10FixtureApp0A3BoxVwst");
+        assert_eq!(store.path, "FixtureBox.storeEnumTagSinglePayload");
+        assert_eq!(
+            display_name("$s10FixtureApp0A3BoxVwst").as_deref(),
+            Some("FixtureBox.storeEnumTagSinglePayload")
+        );
+        let cg = parse_symbol_text("getEnumTagSinglePayload value witness for __C.CGPoint")
+            .expect("Clang value witness");
+        assert_eq!(cg.module, "");
+        assert_eq!(cg.path, "CGPoint.getEnumTagSinglePayload");
+        assert_eq!(cg.c_name, "CGPoint_getEnumTagSinglePayload");
+        let private_value = parse_symbol_text(&format!(
+            "getEnumTagSinglePayload value witness for FixtureApp.LaunchLayout.(CodingKeys in {hash})"
+        ))
+        .expect("private value witness");
+        assert_eq!(private_value.context, ["LaunchLayout", "CodingKeys"]);
+        assert_eq!(
+            private_value.path,
+            "LaunchLayout.CodingKeys.getEnumTagSinglePayload"
         );
         assert_eq!(
-            case.signature,
-            "(FixtureApp.FixtureQoS.QoSClass.Type) -> FixtureApp.FixtureQoS.QoSClass"
+            private_value.c_name,
+            "LaunchLayout_CodingKeys_getEnumTagSinglePayload"
+        );
+        assert!(!private_value.display.contains(hash));
+        // An unknown value-witness kind keeps its old tag rather than
+        // inventing an operation name.
+        let unknown = parse_symbol_text("frobnicate value witness for FixtureApp.FixtureBox")
+            .expect("unknown value witness");
+        assert_eq!(unknown.name, "FrobnicateValueWitness");
+
+        // File-private contexts in function paths and display are removed;
+        // the discriminator never appears in the readable name.
+        let private_fn = parse_symbol_text(&format!(
+            "FixtureApp.LaunchContainerView.(setupViews in {hash})() -> ()"
+        ))
+        .expect("private method");
+        assert_eq!(private_fn.module, "FixtureApp");
+        assert_eq!(private_fn.context, ["LaunchContainerView"]);
+        assert_eq!(private_fn.name, "setupViews");
+        assert_eq!(private_fn.path, "LaunchContainerView.setupViews");
+        assert_eq!(private_fn.display, "LaunchContainerView.setupViews()");
+        assert_eq!(private_fn.c_name, "LaunchContainerView_setupViews");
+        assert!(!private_fn.c_name.contains(hash));
+        assert!(!private_fn.display.contains(hash));
+        let private_objc = parse_symbol_text(&format!(
+            "@objc FixtureApp.LaunchContainerView.(handleDotClick in {hash}) (__C.NSButton) -> ()"
+        ))
+        .expect("private @objc method");
+        assert_eq!(private_objc.path, "LaunchContainerView.handleDotClick");
+        assert_eq!(private_objc.c_name, "LaunchContainerView_handleDotClick");
+        assert_eq!(private_objc.parameters[0].ty, "NSButton");
+
+        // Closures and partial apply forwarders: the parent keeps its
+        // readable path; nested closures chain `closure1.closure2`.
+        let closure_text = format!(
+            "closure #1 () -> () in FixtureApp.LaunchContainerView.(setupViews in {hash})() -> ()"
+        );
+        let closure = parse_symbol_text(&closure_text).expect("closure");
+        assert_eq!(closure.kind, SwiftNameKind::Closure);
+        assert_eq!(closure.module, "FixtureApp");
+        assert_eq!(closure.context, ["LaunchContainerView", "setupViews"]);
+        assert_eq!(closure.name, "closure1");
+        assert_eq!(closure.path, "LaunchContainerView.setupViews.closure1");
+        assert_eq!(closure.display, "LaunchContainerView.setupViews.closure1()");
+        assert_eq!(closure.c_name, "LaunchContainerView_setupViews_closure1");
+        assert!(!closure.c_name.contains(hash));
+        assert_eq!(
+            display_name(&format!(
+                "partial apply forwarder for closure #1 () -> () in FixtureApp.LaunchContainerView.(setupViews in {hash})() -> ()"
+            ))
+            .as_deref(),
+            Some("LaunchContainerView.setupViews.closure1.forwarder()")
+        );
+        let nested = format!(
+            "closure #2 (__C.NSAnimationContext) -> () in closure #1 () -> () in FixtureApp.LaunchContainerView.(setupViews in {hash})() -> ()"
+        );
+        let nested_closure = parse_symbol_text(&nested).expect("nested closure");
+        assert_eq!(nested_closure.kind, SwiftNameKind::Closure);
+        assert_eq!(
+            nested_closure.path,
+            "LaunchContainerView.setupViews.closure1.closure2"
         );
         assert_eq!(
-            function_display_name(raw).as_deref(),
-            Some("FixtureQoS_QoSClass_userInitiated")
+            nested_closure.c_name,
+            "LaunchContainerView_setupViews_closure1_closure2"
         );
-        // The same demangled text parses through the printed callable path.
-        let printed = parse_function_name(
-            "enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated(FixtureApp.FixtureQoS.QoSClass.Type) -> FixtureApp.FixtureQoS.QoSClass",
+        assert_eq!(nested_closure.parameters[0].ty, "NSAnimationContext");
+        assert_eq!(
+            display_name(&nested).as_deref(),
+            Some("LaunchContainerView.setupViews.closure1.closure2(_:)")
+        );
+
+        // Function specialization and outlined helpers: no angle-bracket
+        // specialization text, readable operation suffix.
+        let specialized = parse_symbol_text(
+            "function signature specialization <Arg[0] = Dead> of FixtureApp.FixtureBox.init(k: FixtureApp.FixtureKind) -> FixtureApp.FixtureBox",
         )
-        .expect("printed enum case");
-        assert_eq!(printed.path, "FixtureQoS.QoSClass.userInitiated");
-        assert!(printed.is_static);
-        // The printed `_s...` spelling (c_identifier of `$s...`) is not a
-        // mangling prefix; callers reconstruct `_$s` before demangling.
-        let printed_mangling = "_s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC";
-        assert!(!is_swift_symbol(printed_mangling));
-        assert!(
-            crate::demangle_swift::demangle(printed_mangling)
-                .text()
-                .is_none()
-        );
-
-        // The stdlib symbol spelling (`Dispatch`, SDK name data) and the
-        // flattened `c_identifier` of its demangled text.
-        let dispatch = "_$s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC";
+        .expect("specialized function");
+        assert_eq!(specialized.kind, SwiftNameKind::Thunk);
+        assert_eq!(specialized.path, "FixtureBox.init");
+        assert_eq!(specialized.c_name, "FixtureBox_init");
+        assert!(!specialized.display.contains('<'));
+        assert!(!specialized.display.contains("specialization"));
+        let outlined = parse_symbol_text("outlined init with take of Foundation.URL?")
+            .expect("outlined init with take");
+        assert_eq!(outlined.kind, SwiftNameKind::Thunk);
+        assert_eq!(outlined.name, "outlinedInitWithTake");
+        assert_eq!(outlined.module, "Foundation");
+        assert_eq!(outlined.context, ["URL?"]);
+        assert_eq!(outlined.path, "URL?.outlinedInitWithTake");
+        assert_eq!(outlined.display, "URL?.outlinedInitWithTake");
+        assert_eq!(outlined.c_name, "URL_outlinedInitWithTake");
+        assert_eq!(outlined.result, None);
+        // The demangler's own spelling `Swift.Optional<Foundation.URL>` and
+        // the printed `Foundation.URL?` both read `URL?`.
+        for text in [
+            "outlined init with copy of Swift.Optional<Foundation.URL>",
+            "outlined init with copy of Foundation.URL?",
+        ] {
+            let copy = parse_symbol_text(text).expect(text);
+            assert_eq!(copy.path, "URL?.outlinedInitWithCopy", "{text}");
+        }
+        let consume = parse_symbol_text("outlined consume of Foundation.Data._Representation")
+            .expect("outlined consume");
+        assert_eq!(consume.path, "Data._Representation.outlinedConsume");
+        assert_eq!(consume.module, "Foundation");
+        assert_eq!(consume.context, ["Data._Representation"]);
+        let merged_destroy = parse_symbol_text("merged outlined destroy of Foundation.URL?")
+            .expect("merged outlined destroy");
+        assert_eq!(merged_destroy.path, "URL?.outlinedDestroy");
+        let tuple =
+            parse_symbol_text("outlined init with copy of (Swift.String, FixtureApp.AppItem)")
+                .expect("outlined tuple");
+        assert_eq!(tuple.path, "(String, AppItem).outlinedInitWithCopy");
+        assert_eq!(tuple.context, ["(String, AppItem)"]);
+        let outlined_destroy = parse_symbol_text("outlined destroy of FixtureApp.FixtureBox")
+            .expect("outlined destroy");
+        assert_eq!(outlined_destroy.path, "FixtureBox.outlinedDestroy");
+        assert_eq!(outlined_destroy.c_name, "FixtureBox_outlinedDestroy");
+        // Raw outlined symbols (`...WOc`, `...WOe`): the type prefix is
+        // shortened the same way.
+        let raw_copy = symbol_of("_$s10Foundation3URLVSgWOc");
+        assert_eq!(raw_copy.kind, SwiftNameKind::Metadata);
+        assert_eq!(raw_copy.module, "Foundation");
+        assert_eq!(raw_copy.context, ["URL?"]);
+        assert_eq!(raw_copy.path, "URL?.outlinedInitWithCopy");
         assert_eq!(
-            crate::demangle_swift::demangle(dispatch).text(),
-            Some(
-                "enum case for Dispatch.DispatchQoS.QoSClass.userInitiated(Dispatch.DispatchQoS.QoSClass.Type) -> Dispatch.DispatchQoS.QoSClass"
+            display_name("_$s10Foundation3URLVSgWOc").as_deref(),
+            Some("URL?.outlinedInitWithCopy")
+        );
+        let raw_consume = symbol_of("_$s10Foundation4DataV15_RepresentationOWOe");
+        assert_eq!(raw_consume.path, "Data._Representation.outlinedConsume");
+        let raw_panel = symbol_of("_$s10FixtureApp5PanelVWOc");
+        assert_eq!(raw_panel.path, "Panel.outlinedInitWithCopy");
+        let raw_dictionary = symbol_of("_$sSDySSSiGWOc");
+        // Dictionary<String, Int> is a standard-library container; the
+        // sugar keeps the generic arguments readable.
+        assert_eq!(raw_dictionary.path, "[String: Int].outlinedInitWithCopy");
+        // A non-Swift type named Optional is not the Optional sugar.
+        let custom_optional =
+            parse_symbol_text("outlined destroy of FixtureApp.Optional<FixtureApp.Item>")
+                .expect("custom Optional");
+        assert_eq!(custom_optional.path, "Optional<Item>.outlinedDestroy");
+        // Nested owner keeps its inner components.
+        let nested_outlined =
+            parse_symbol_text("outlined destroy of FixtureApp.LaunchLayout.CodingKeys")
+                .expect("nested outlined");
+        assert_eq!(
+            nested_outlined.path,
+            "LaunchLayout.CodingKeys.outlinedDestroy"
+        );
+        // An attribute and a function type keep their spelling with the
+        // module columns dropped.
+        let function =
+            parse_symbol_text("outlined destroy of @Sendable (Swift.Int) -> Swift.String")
+                .expect("outlined function type");
+        assert_eq!(function.path, "@Sendable (Int) -> String.outlinedDestroy");
+        // A malformed specialization prefix or unknown outlined operation is
+        // rejected rather than guessed.
+        assert!(
+            parse_symbol_text(
+                "function signature specialization <Arg[0] = Dead FixtureApp.FixtureBox.init()"
             )
+            .is_none()
         );
-        let case = symbol_of(dispatch);
-        assert_eq!(case.kind, SwiftNameKind::Function);
-        assert_eq!(case.module, "Dispatch");
-        assert_eq!(case.context, ["DispatchQoS", "QoSClass"]);
-        assert_eq!(case.name, "userInitiated");
-        assert_eq!(case.path, "DispatchQoS.QoSClass.userInitiated");
-        assert_eq!(case.c_name, "DispatchQoS_QoSClass_userInitiated");
-        assert!(case.is_static);
+        assert!(parse_symbol_text("outlined frobnicate of FixtureApp.FixtureBox").is_none());
+
+        // Metadata accessor and descriptors: `<Type>.self` display.
+        let accessor = symbol_of("$s10FixtureApp12LaunchLayoutVMa");
+        assert_eq!(accessor.path, "LaunchLayout.typeMetadata");
         assert_eq!(
-            case.result.as_deref(),
-            Some("Dispatch.DispatchQoS.QoSClass")
+            display_name("$s10FixtureApp12LaunchLayoutVMa").as_deref(),
+            Some("LaunchLayout.self")
         );
+        let private_accessor = parse_symbol_text(&format!(
+            "type metadata accessor for FixtureApp.LaunchLayout.(CodingKeys in {hash})"
+        ))
+        .expect("private metadata accessor");
+        assert_eq!(private_accessor.context, ["LaunchLayout", "CodingKeys"]);
         assert_eq!(
-            function_display_name(dispatch).as_deref(),
-            Some("DispatchQoS_QoSClass_userInitiated")
-        );
-        // The flattened C identifier the decompiler prints: the type path is
-        // repeated around `_Type_`; the readable path drops that repetition
-        // and the module column.
-        let flattened = "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_Dispatch_DispatchQoS_QoSClass";
-        assert_eq!(
-            c_identifier(
-                "enum case for Dispatch.DispatchQoS.QoSClass.userInitiated(Dispatch.DispatchQoS.QoSClass.Type) -> Dispatch.DispatchQoS.QoSClass"
-            ),
-            flattened
+            private_accessor.path,
+            "LaunchLayout.CodingKeys.typeMetadata"
         );
         assert_eq!(
-            printed_enum_case_path(flattened).as_deref(),
-            Some("DispatchQoS.QoSClass.userInitiated")
+            private_accessor.c_name,
+            "LaunchLayout_CodingKeys_typeMetadata"
         );
-        let synthetic = "enum_case_for_FixtureApp_FixtureQoS_QoSClass_userInitiated_FixtureApp_FixtureQoS_QoSClass_Type_FixtureApp_FixtureQoS_QoSClass";
+        // Witness table accessor and conformance descriptor.
+        let table = symbol_of("$s10FixtureApp0A4HashVACSHAAWl");
+        assert_eq!(table.kind, SwiftNameKind::Metadata);
+        assert_eq!(table.path, "FixtureHash.protocolWitnessTableAccessor");
         assert_eq!(
-            printed_enum_case_path(synthetic).as_deref(),
-            Some("FixtureQoS.QoSClass.userInitiated")
+            display_name("$s10FixtureApp0A4HashVACSHAAWl").as_deref(),
+            Some("FixtureHash.witnessTable")
         );
-        // A top-level enum case (no nested type) and underscores in the
-        // enum's name.
-        let flat_enum = "enum_case_for_FixtureApp_FixtureOp_enabled_FixtureApp_FixtureOp_Type_FixtureApp_FixtureOp";
+        let conformance = symbol_of("$s10FixtureApp0A4HashVSHAAMc");
+        assert_eq!(conformance.path, "FixtureHash.protocolConformance");
         assert_eq!(
-            printed_enum_case_path(flat_enum).as_deref(),
-            Some("FixtureOp.enabled")
-        );
-        // The readable fields are not themselves flattened identifiers.
-        assert!(printed_enum_case_path("DispatchQoS_QoSClass_userInitiated").is_none());
-        for bad in [
-            "",
-            "enum_case_for_",
-            "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated",
-            "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_Other_Thing",
-            // The prefix before `_Type_` does not start with the type path.
-            "enum_case_for_Other_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_Dispatch_DispatchQoS_QoSClass",
-            // Lower-case module column.
-            "enum_case_for_dispatch_DispatchQoS_QoSClass_userInitiated_dispatch_DispatchQoS_QoSClass_Type_dispatch_DispatchQoS_QoSClass",
-            // No case column between the two type paths.
-            "enum_case_for_Dispatch_DispatchQoS_QoSClass_Dispatch_DispatchQoS_QoSClass_Type_Dispatch_DispatchQoS_QoSClass",
-            "enum_case_for_Dispatch_DispatchQoS_QoSClass_userInitiated_Dispatch_DispatchQoS_QoSClass_Type_",
-            "DispatchQoS.QoSClass.userInitiated",
-            "enum case for Dispatch.DispatchQoS.QoSClass.userInitiated",
-        ] {
-            assert!(printed_enum_case_path(bad).is_none(), "{bad:?}");
-        }
-        let overlong = format!("{flattened}{}", "A".repeat(MAX_DISPLAY_BYTES));
-        assert!(printed_enum_case_path(&overlong).is_none());
-        // Malformed enum case text stays rejected.
-        assert!(parse_function_name("enum case for ").is_none());
-        assert!(parse_function_name("enum case for FixtureApp.FixtureQoS").is_none());
-        assert!(
-            parse_function_name("enum case for FixtureApp.FixtureQoS.QoSClass.userInitiated")
-                .is_none()
-        );
-        assert!(
-            matches!(
-                &crate::demangle_swift::demangle("$s4mainWC"),
-                crate::demangle_swift::Demangled::Partial { .. }
-            ),
-            "WC without an entity before it must stay partial"
+            display_name("$s10FixtureApp0A4HashVSHAAMc").as_deref(),
+            Some("FixtureHash.Hashable.conformance")
         );
 
-        // Printed closure / forwarder identifiers (`c_identifier` of the
-        // demangled closure text).
-        let hash = "8F894069762BC6FBD1D30195D5A57553";
-        let forwarder_printed = format!(
-            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_setupPanel_in__{hash}"
-        );
-        let printed = printed_closure(&forwarder_printed).expect("printed forwarder");
-        assert_eq!(printed.module, "FixtureApp");
-        assert_eq!(printed.context, ["AppDelegate"]);
-        assert_eq!(printed.method, "setupPanel");
-        assert_eq!(printed.number, 1);
-        assert!(printed.forwarder);
-        assert_eq!(printed.path, "AppDelegate.setupPanel.closure1.forwarder");
-        assert_eq!(printed.c_name, "AppDelegate_setupPanel_closure1_forwarder");
+        // An enum case constructor displays as `Enum.case`.
         assert_eq!(
-            printed_closure_display(&forwarder_printed).as_deref(),
-            Some("AppDelegate_setupPanel_closure1_forwarder")
+            display_name("_$s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC").as_deref(),
+            Some("FixtureQoS.QoSClass.userInitiated(_:)")
+        );
+
+        // Display names of ordinary callables, globals and ObjC methods.
+        assert_eq!(
+            display_name("_$s10FixtureApp11AppDelegateC9showPanelyyF").as_deref(),
+            Some("AppDelegate.showPanel()")
         );
         assert_eq!(
-            forwarder_display(&forwarder_printed).as_deref(),
-            Some("AppDelegate_setupPanel_closure1_forwarder")
-        );
-        // Optional leading `_` and signature columns before `_in_`.
-        let with_signature = format!(
-            "_partial_apply_forwarder_for_closure_2_Swift_Int_Swift_Int_in_FixtureApp_AppDelegate_setupPanel_in__{hash}"
-        );
-        let printed = printed_closure(&with_signature).expect("underscore forwarder");
-        assert_eq!(printed.number, 2);
-        assert_eq!(printed.method, "setupPanel");
-        assert_eq!(printed.c_name, "AppDelegate_setupPanel_closure2_forwarder");
-        // ObjC partial apply forwarder without a private discriminator.
-        let objc = "partial_apply_ObjC_forwarder_for_closure_1_in_FixtureApp_AppDelegate_showPanel";
-        let printed = printed_closure(objc).expect("objc forwarder");
-        assert!(printed.forwarder);
-        assert_eq!(printed.context, ["AppDelegate"]);
-        assert_eq!(printed.method, "showPanel");
-        assert_eq!(printed.c_name, "AppDelegate_showPanel_closure1_forwarder");
-        assert_eq!(
-            forwarder_display(objc).as_deref(),
-            Some("AppDelegate_showPanel_closure1_forwarder")
-        );
-        // A non-private parent drops the lossy signature columns after the
-        // first method column.
-        let with_tail =
-            "partial_apply_forwarder_for_closure_2_in_FixtureApp_AppDelegate_showPanel_Swift_Int";
-        let printed = printed_closure(with_tail).expect("non-private forwarder");
-        assert_eq!(printed.context, ["AppDelegate"]);
-        assert_eq!(printed.method, "showPanel");
-        assert_eq!(printed.number, 2);
-        assert_eq!(printed.c_name, "AppDelegate_showPanel_closure2_forwarder");
-        // A closure itself (no forwarder prefix).
-        let closure = format!("closure_1_in_FixtureApp_AppDelegate_setupPanel_in__{hash}");
-        let printed = printed_closure(&closure).expect("printed closure");
-        assert!(!printed.forwarder);
-        assert_eq!(printed.path, "AppDelegate.setupPanel.closure1");
-        assert_eq!(printed.c_name, "AppDelegate_setupPanel_closure1");
-        assert_eq!(
-            printed_closure_display(&closure).as_deref(),
-            Some("AppDelegate_setupPanel_closure1")
-        );
-        assert!(forwarder_display(&closure).is_none());
-        // Top-level and nested-owner closures.
-        let top = printed_closure("closure_1_in_FixtureApp_topLevel").expect("top-level closure");
-        assert_eq!(top.module, "FixtureApp");
-        assert!(top.context.is_empty());
-        assert_eq!(top.method, "topLevel");
-        assert_eq!(top.c_name, "topLevel_closure1");
-        let nested = printed_closure("closure_1_in_FixtureApp_Outer_Inner_value")
-            .expect("nested-owner closure");
-        assert_eq!(nested.context, ["Outer", "Inner"]);
-        assert_eq!(nested.method, "value");
-        assert_eq!(nested.c_name, "Outer_Inner_value_closure1");
-        // In a private parent, every column between the owner and `_in_`
-        // belongs to the identifier, so an underscore in the method name is
-        // recovered.
-        let underscored = format!(
-            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_setup_panel_in__{hash}"
-        );
-        let printed = printed_closure(&underscored).expect("underscored method");
-        assert_eq!(printed.method, "setup_panel");
-        assert_eq!(printed.c_name, "AppDelegate_setup_panel_closure1_forwarder");
-        // Negative and malformed inputs stay rejected.
-        for bad in [
-            "",
-            "partial_apply_forwarder_for_closure_",
-            "partial_apply_forwarder_for_closure_x_in_FixtureApp_AppDelegate_showPanel",
-            "partial_apply_forwarder_for_closure_0_in_FixtureApp_AppDelegate_showPanel",
-            "partial_apply_forwarder_for_closure_99999999999_in_FixtureApp_AppDelegate_showPanel",
-            "partial_apply_forwarder_for_closure_1_FixtureApp_AppDelegate_showPanel",
-            "partial_apply_forwarder_for_closure_1_in_lowercase_showPanel",
-            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate",
-            "partial_apply_forwarder_for_closure_1_in_FixtureApp",
-            "partial_apply_forwarder_for_closure_1_in_FixtureApp__",
-            "closure_x_in_FixtureApp_topLevel",
-            "AppDelegate_setupPanel_closure1_forwarder",
-            "_objc_msgSend",
-            "FixtureApp_AppDelegate_showPanel",
-            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_show\nPanel",
-        ] {
-            assert!(printed_closure(bad).is_none(), "{bad:?}");
-            assert!(printed_closure_display(bad).is_none(), "{bad:?}");
-            assert!(forwarder_display(bad).is_none(), "{bad:?}");
-        }
-        let overlong = format!(
-            "partial_apply_forwarder_for_closure_1_in_FixtureApp_AppDelegate_{}",
-            "a".repeat(MAX_DISPLAY_BYTES)
-        );
-        assert!(printed_closure(&overlong).is_none());
-        // Existing demangled and parsed forwarder forms still parse.
-        assert_eq!(
-            forwarder_display(
-                "partial apply forwarder for closure #1 () -> () in FixtureApp.AppDelegate.(setupPanel in _HASH)() -> ()"
+            display_name(
+                "_$s10FixtureApp11AppDelegateC29applicationDidFinishLaunchingyy10Foundation12NotificationVF"
             )
             .as_deref(),
-            Some("AppDelegate_setupPanel_closure1_forwarder")
+            Some("AppDelegate.applicationDidFinishLaunching(_:)")
         );
         assert_eq!(
-            forwarder_display("AppDelegate.setupPanel.closure1.forwarder()").as_deref(),
-            Some("AppDelegate_setupPanel_closure1_forwarder")
+            display_name("$s10FixtureApp0A5OwnerC16throwsAndClosureyyySiXEKF").as_deref(),
+            Some("FixtureOwner.throwsAndClosure(_:)")
         );
+        assert_eq!(
+            display_name("$s10FixtureApp4free1xS2i_tF").as_deref(),
+            Some("free(x:)")
+        );
+        assert_eq!(
+            display_name("_$s10FixtureApp3appSo13NSApplicationCvp").as_deref(),
+            Some("FixtureApp.app")
+        );
+        assert_eq!(
+            display_name("$s10FixtureApp13PanelSettingsC5titleSSvpWvd").as_deref(),
+            Some("PanelSettings.title")
+        );
+        assert_eq!(
+            display_name("-[NSApplication setDelegate:]").as_deref(),
+            Some("NSApplication.setDelegate(_:)")
+        );
+        assert_eq!(display_name("_objc_msgSend"), None);
+        assert_eq!(display_name(""), None);
+        assert_eq!(display_name("not a swift symbol"), None);
+        // Overlong input never produces an overlong display.
+        let long = format!("$s10FixtureApp4free1xS2i_tF{}", "A".repeat(5_000));
+        assert!(display_name(&long).is_none());
     }
 
     #[test]
