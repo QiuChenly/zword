@@ -1649,6 +1649,7 @@ fn issues_from(entries: &[Hidden]) -> Vec<Issue> {
 /// register is not one whose floating-point return values the text claims
 /// to know, and its call results are not observed: reporting them would
 /// name a floating-point argument the call does not have.
+#[cfg(test)]
 pub(crate) fn hidden(
     ir: &FunctionIr,
     rendered: &Sites,
