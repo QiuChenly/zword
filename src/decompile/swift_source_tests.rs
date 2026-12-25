@@ -3393,6 +3393,21 @@ fn unknown_selector_arguments_are_not_reordered() {
         render_send("objc_msgSend", "v1, \"addRowWithViews:\", v2", &entry_facts).as_deref(),
         Some("v1.add(rowWithViews: v2)")
     );
+    // The System V source layer's selector-ordered list for a two-double
+    // point parameter (`[receiver, selector, xmm0(low), rdx(view), xmm1(high)]`):
+    // the low and high floats group into the point initializer beside the
+    // view's integer argument.
+    let mut point = facts(&entry);
+    point.send_facts = vec![send_fact("convertPoint:fromView:", Some("NSView"), false)];
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertPoint:fromView:\", /*xmm0*/ v1, 0, /*xmm1*/ v2",
+            &point
+        )
+        .as_deref(),
+        Some("self.convert(point: CGPoint(x: /*xmm0*/ v1, y: /*xmm1*/ v2), fromView: 0)")
+    );
 }
 
 #[test]
