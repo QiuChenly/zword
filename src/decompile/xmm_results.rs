@@ -45,7 +45,10 @@
 //! two number their floating-point argument registers by value class, not
 //! by argument position, and Go assigns its argument registers by its own
 //! signature. Such a function keeps the floating-point argument issues and
-//! is partial.
+//! is partial. Under the Objective-C source layer a Mach-O AArch64 call
+//! also lists the V0 to V7 registers the function wrote for it
+//! (`pipeline::float_sites_from`), which call recovery places for a
+//! selector stub (`calls::selector_stub_arguments`).
 //!
 //! Row 83 also observes two values no instruction of the function wrote:
 //! the value the function received in its floating-point return register
@@ -505,7 +508,9 @@ pub(crate) const ENTRY: u8 = 2;
 pub(crate) const RESULT: u8 = 4;
 
 /// The places of a function that need a floating-point value its text
-/// would not show: what the builder observes there under semantic row 74.
+/// would not show: what the builder observes there under semantic row 74,
+/// and the written call sites of row 83's floats-and-saves and
+/// Objective-C source layers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sites {
     /// A call or a jump out of the function, by its address, with the
@@ -2372,5 +2377,63 @@ mod tests {
             issues(&[&[0xc5, 0xfb, 0x58, 0xc1], RET]),
             [(Return, 0x1000)]
         );
+    }
+
+    #[test]
+    fn aapcs64_written_float_argument_is_reported_at_the_call_with_written_origin() {
+        use crate::decompile::ssa_build::tests::{
+            constant, instruction, location, read, straight_line, write,
+        };
+        use crate::ir::LiftStatus;
+
+        // mov x0, x20; fmov d0, #14.0 (a 128-bit write of the 64-bit
+        // constant zero-extended to v0); bl stub; ret x30.
+        let fmov = Effect::Write {
+            destination: location("v0", 0, 128),
+            value: crate::ir::Value::Extend {
+                value: Box::new(constant(0x402c_0000_0000_0000)),
+                bits: 128,
+                signed: false,
+            },
+            zero_extend_upper: false,
+        };
+        let stub = Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9000 },
+            convention: CallConvention::Aapcs64,
+            link_address: None,
+            go_evidence: None,
+        };
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![write("x0", read("x20"))]),
+            instruction(0x1004, LiftStatus::Exact, vec![fmov]),
+            instruction(0x1008, LiftStatus::Partial, vec![stub]),
+            instruction(
+                0x100c,
+                LiftStatus::Exact,
+                vec![Effect::RegisterReturn {
+                    target: read("x30"),
+                }],
+            ),
+        ]);
+        let entries = hidden(
+            &ir,
+            &Sites::NONE,
+            FloatConvention::Aapcs64,
+            Observed::Definitions,
+        );
+        let call = entries
+            .iter()
+            .find(|entry| entry.kind == IssueKind::FloatCallArgumentNotRendered)
+            .expect("call argument reported");
+        assert_eq!(call.site, 0x1008);
+        assert_eq!(call.register, 0);
+        assert_eq!(call.origins, WRITTEN);
+        assert!(!call.read);
+        // The source layer's written sites keep the place; the return-only
+        // sites of an earlier profile clear the argument places.
+        let written = sites_from(&entries);
+        assert_eq!(written.arguments.get(&0x1008), Some(&1));
+        let returns = return_sites_from(&entries);
+        assert!(returns.arguments.is_empty() && returns.spare.is_empty());
     }
 }

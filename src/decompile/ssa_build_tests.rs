@@ -2859,3 +2859,86 @@ mod aarch64_dit {
         }
     }
 }
+
+#[test]
+fn aapcs64_float_argument_registers_are_v0_to_v7() {
+    assert_eq!(
+        float_argument_registers(CallConvention::Aapcs64),
+        Some(&["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"][..])
+    );
+    // The conventions without positional floating-point argument sites
+    // keep none.
+    assert!(float_argument_registers(CallConvention::Aapcs32).is_none());
+    assert!(float_argument_registers(CallConvention::RiscvLp64).is_none());
+}
+
+#[test]
+fn an_aapcs64_call_lists_a_float_argument_only_from_its_sites() {
+    use crate::decompile::xmm_results::Sites;
+
+    let fmov = Effect::Write {
+        destination: location("v0", 0, 128),
+        value: Value::Extend {
+            value: Box::new(constant(0x402c_0000_0000_0000)),
+            bits: 128,
+            signed: false,
+        },
+        zero_extend_upper: false,
+    };
+    let ir = straight_line(vec![
+        instruction(0x1000, LiftStatus::Exact, vec![write("x0", read("x20"))]),
+        instruction(0x1004, LiftStatus::Exact, vec![fmov]),
+        instruction(
+            0x1008,
+            LiftStatus::Partial,
+            vec![call(CallConvention::Aapcs64, None)],
+        ),
+        instruction(
+            0x100c,
+            LiftStatus::Exact,
+            vec![Effect::RegisterReturn {
+                target: read("x30"),
+            }],
+        ),
+    ]);
+    let roots = |sites: &Sites| {
+        let built = super::build_with_float_sites(
+            &ir,
+            &BuildOptions::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            &[],
+            sites,
+        )
+        .expect("build");
+        let function = &built.function;
+        function
+            .values
+            .iter()
+            .find_map(|value| match &value.op {
+                Op::Call(site) => Some(
+                    site.args
+                        .iter()
+                        .filter_map(|arg| match arg.loc {
+                            ArgLoc::Register(var) => Some(function.var_name(var)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .expect("one call")
+    };
+    // A site naming v0 (bit 0) adds it after the integer candidates.
+    let sites = Sites {
+        arguments: BTreeMap::from([(0x1008_u64, 1_u8)]),
+        ..Sites::default()
+    };
+    let listed = roots(&sites);
+    assert_eq!(listed.last().map(String::as_str), Some("v0"), "{listed:?}");
+    // No site (the old profiles' cleared argument sites): AAPCS64's
+    // register table lists no candidate on its own.
+    let bare = roots(&Sites::NONE);
+    assert!(bare.iter().all(|root| root != "v0"), "{bare:?}");
+}

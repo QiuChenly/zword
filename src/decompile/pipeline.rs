@@ -1649,6 +1649,10 @@ thread_local! {
 mod tests;
 
 #[cfg(test)]
+#[path = "pipeline_float_sites_tests.rs"]
+mod float_sites_tests;
+
+#[cfg(test)]
 mod frame_declaration_tests;
 
 /// The starts of other functions Go's function table lists among those a
@@ -1904,20 +1908,33 @@ fn native_forked(
         super::xmm_results::Observed::Definitions
     };
     let renders_float_returns = profile.renders_float_returns();
+    // The Objective-C source layer lists an AArch64 call's floating-point
+    // argument registers (V0 to V7) where the function wrote one for the
+    // call, as the floats-and-saves layer lists System V AMD64's XMM
+    // registers. Only Mach-O AArch64 graphs select the layer
+    // (`profile::select_rendering`), and only the selector stubs'
+    // recovery places those registers (`calls::selector_stub_arguments`).
+    let aarch64_objc_source = profile.renders_objc_source()
+        && side.as_ref().is_some_and(|side| {
+            side.format == "macho" && crate::aarch64::is_aarch64(&side.architecture)
+        });
     let float_sites_from =
         |ir: &FunctionIr, entries: &[super::xmm_results::Hidden]| match float_convention {
             Some(_) if renders_float_returns && profile.renders_xmm_values() => {
                 super::xmm_results::sites_from(entries)
             }
-            // Row 83 places no argument: the positional rule its calls
-            // would use does not hold for these conventions. The values are
-            // reported instead (see `xmm_results::report`). The places
-            // observe the entry value and call results even where the
-            // report falls back to definitions for an older IR. The
+            // Row 83 places no argument by position: the positional rule
+            // its calls would use does not hold for these conventions. The
+            // values are reported instead (see `xmm_results::report`). The
+            // places observe the entry value and call results even where
+            // the report falls back to definitions for an older IR. The
             // floats-and-saves layer lists a System V AMD64 call's XMM
             // registers too where the function wrote one of them for it,
             // and call recovery places them by the callee's evidence
-            // (`calls::sysv_float_arguments`).
+            // (`calls::sysv_float_arguments`). Under the Objective-C
+            // source layer a Mach-O AArch64 call lists the V registers the
+            // function wrote for it the same way, which call recovery
+            // places for a selector stub (`calls::selector_stub_arguments`).
             Some(convention) if renders_float_returns => {
                 let observed_entries;
                 let entries = if observed == super::xmm_results::Observed::EntryAndResults {
@@ -1931,9 +1948,11 @@ fn native_forked(
                     );
                     &observed_entries[..]
                 };
-                if profile.has_floats_and_saves()
-                    && convention == super::xmm_results::FloatConvention::SysVAmd64
-                {
+                let written_for_call = (profile.has_floats_and_saves()
+                    && convention == super::xmm_results::FloatConvention::SysVAmd64)
+                    || (aarch64_objc_source
+                        && convention == super::xmm_results::FloatConvention::Aapcs64);
+                if written_for_call {
                     super::float_calls::written_sites(entries)
                 } else {
                     super::xmm_results::return_sites_from(entries)

@@ -184,16 +184,24 @@ static NO_FLOAT_SITES: FloatSites = FloatSites::NONE;
 /// x64 convention, by argument position.
 pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
 
-/// The XMM argument registers a call under `convention` may list
-/// (`FloatSites`): Microsoft x64's by position (semantic row 74), and
-/// System V AMD64's by class, which only the floats-and-saves layer's sites
-/// name at a call (`calls::sysv_float_arguments`).
+/// The floating-point argument registers a call under `convention` may
+/// list (`FloatSites`): Microsoft x64's XMM0 to XMM3 by position (semantic
+/// row 74), System V AMD64's XMM0 to XMM7 by class, which only the
+/// floats-and-saves layer's sites name at a call
+/// (`calls::sysv_float_arguments`), and AAPCS64's V0 to V7 by class, which
+/// the Objective-C source layer's sites name at a call on a Mach-O AArch64
+/// graph (`calls::selector_stub_arguments`). The sites are empty for every
+/// profile that renders neither layer, so the registers add no candidate
+/// argument there.
 pub(crate) fn float_argument_registers(
     convention: CallConvention,
 ) -> Option<&'static [&'static str]> {
     match convention {
         CallConvention::MicrosoftX64 => Some(&MICROSOFT_X64_FLOAT_ARGUMENTS),
         CallConvention::SysvAmd64 => Some(&super::calls::SYSV_VECTOR_ARGUMENTS),
+        CallConvention::Aapcs64 => {
+            Some(super::xmm_results::FloatConvention::Aapcs64.argument_registers())
+        }
         _ => None,
     }
 }
