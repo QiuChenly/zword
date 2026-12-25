@@ -655,7 +655,7 @@ mod tests {
 mod swift_fields_tests {
     use super::*;
     use crate::decompile::objc_source;
-    use crate::decompile::pipeline::{self, Context};
+    use crate::decompile::pipeline::Context;
     use crate::decompile::callees::{CalleeNames, display_name};
     use crate::decompile::profile;
 
