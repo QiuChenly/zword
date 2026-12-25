@@ -25,8 +25,10 @@ const OTHER: u64 = 0x9100;
 const RESULT_CALL: u64 = 0x9200;
 const SEND: u64 = 0x9300;
 const BOUNDS: u64 = 0x9400;
+const CONTAINS: u64 = 0x9500;
 const SEL_LOCATION: u64 = 0x7300;
 const SEL_CONVERT: u64 = 0x7308;
+const SEL_FONT: u64 = 0x7310;
 const FOURTEEN: u64 = 0x402c_0000_0000_0000;
 
 /// A callee source naming the selector stub at `STUB`, the bounds stub at
@@ -42,6 +44,7 @@ impl CalleeSource for NamedStub {
             RESULT_CALL => Some("objc_msgSend_locationInWindow".to_owned()),
             SEND => Some("objc_msgSend".to_owned()),
             BOUNDS => Some("objc_msgSend_bounds".to_owned()),
+            CONTAINS => Some("CGRectContainsPoint".to_owned()),
             _ => None,
         }
     }
@@ -50,6 +53,7 @@ impl CalleeSource for NamedStub {
         match slot {
             RESULT_CALL | SEL_LOCATION => Some("locationInWindow".to_owned()),
             SEL_CONVERT => Some("convertPoint:fromView:".to_owned()),
+            SEL_FONT => Some("systemFontOfSize:weight:".to_owned()),
             BOUNDS => Some("bounds".to_owned()),
             _ => None,
         }
@@ -174,6 +178,20 @@ fn store_double_from(root: &str, base: &str, displacement: i64) -> Effect {
     }
 }
 
+/// `movups [base+disp], xmmN`: a 128-bit vector store to memory.
+fn store_vector_from(root: &str, base: &str, displacement: i64) -> Effect {
+    Effect::Write {
+        destination: crate::ir::Location::Memory {
+            address: based(base, displacement),
+            bits: 128,
+        },
+        value: Value::Read {
+            location: Box::new(location(root, 0, 128)),
+        },
+        zero_extend_upper: false,
+    }
+}
+
 /// A whole-register copy `mov vN.16b, vM.16b` (both 128-bit slices).
 fn copy_register(destination: &str, source: &str) -> Effect {
     Effect::Write {
@@ -283,7 +301,6 @@ fn call_site_arg_roots(function: &hir::Function) -> Vec<String> {
         .iter()
         .filter_map(|arg| match arg.loc {
             hir::ArgLoc::Register(var) => Some(function.var_name(var)),
-            _ => None,
         })
         .collect()
 }
@@ -306,7 +323,6 @@ fn call_site_arg_roots_at(function: &hir::Function, address: u64) -> Vec<String>
         .iter()
         .filter_map(|arg| match arg.loc {
             hir::ArgLoc::Register(var) => Some(function.var_name(var)),
-            _ => None,
         })
         .collect()
 }
@@ -1168,4 +1184,140 @@ fn x64_direct_send_without_float_writes_lists_no_float_argument() {
             "{roots:?}"
         );
     }
+}
+
+#[test]
+fn x64_direct_send_puts_a_struct_float_parameter_before_an_integer_parameter() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // mov rsi, [SEL_CONVERT]; mov rdi, r12; mov rdx, r13;
+    // movsd xmm0, [rbp-0x30]; movsd xmm1, [rbp-0x28];
+    // call objc_msgSend (convertPoint:fromView:); ret.
+    // The declared parameters are an NSPoint (two XMM registers) and an
+    // NSView * (one integer register): the point's low half is the first
+    // parameter slot (its high half trails the parameter slots) and the
+    // view's integer register follows.
+    let effects = || {
+        vec![
+            load_selector_slot("rsi", SEL_CONVERT),
+            write("rdi", read("r12")),
+            write("rdx", read("r13")),
+            load_double_into("xmm0", "rbp", -0x30),
+            load_double_into("xmm1", "rbp", -0x28),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let (before, source) = profiles_for("x86_64");
+    let run = |profile| run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+    let output = run(source);
+    assert!(output.fallback.is_none());
+    let function = output.ssa.hir().expect("native HIR");
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let [send] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(
+        recovered_places(function, send),
+        ["rdi", "rsi", "xmm0", "rdx", "xmm1"]
+    );
+    assert!(send.args[2].float.is_some());
+    assert_eq!(send.args[3].float, None);
+    assert!(send.args[4].float.is_some());
+
+    // The earlier profile keeps the register-bank order: the integer
+    // arguments follow the selector and the float bank follows them.
+    let old = run(before);
+    let old_function = old.ssa.hir().expect("native HIR");
+    let old_emitted = old.emitted.as_ref().expect("emitted");
+    let [old_send] = old_emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(
+        recovered_places(old_function, old_send),
+        ["rdi", "rsi", "rdx", "xmm0", "xmm1"]
+    );
+}
+
+#[test]
+fn x64_direct_send_keeps_scalar_float_parameters_in_selector_order() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // systemFontOfSize:weight: declares two CGFloat parameters, both in
+    // XMM registers: rdi receiver, rsi selector, xmm0 size, xmm1 weight.
+    let effects = || {
+        vec![
+            load_selector_slot("rsi", SEL_FONT),
+            write("rdi", read("r12")),
+            load_double_into("xmm0", "rbp", -0x30),
+            load_double_into("xmm1", "rbp", -0x28),
+            call_to_conv(SEND, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let (before, source) = profiles_for("x86_64");
+    for profile in [before, source] {
+        let output = run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+        assert!(output.fallback.is_none());
+        let function = output.ssa.hir().expect("native HIR");
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let [send] = emitted.calls.calls.as_slice() else {
+            panic!("one call expected");
+        };
+        assert_eq!(
+            recovered_places(function, send),
+            ["rdi", "rsi", "xmm0", "xmm1"]
+        );
+    }
+}
+
+#[test]
+fn x64_direct_sysv_call_lists_written_float_arguments_and_outgoing_stack_slots() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // A direct C call (a CoreGraphics predicate) with two double
+    // parameters from movsd loads and a 32-byte aggregate passed as two
+    // 128-bit stores to [rsp+0] and [rsp+16]. The callee has no prototype
+    // and no read mask.
+    let effects = || {
+        vec![
+            load_double_into("xmm0", "rbp", -0x30),
+            load_double_into("xmm1", "rbp", -0x28),
+            store_vector_from("xmm0", "rsp", 0),
+            store_vector_from("xmm1", "rsp", 16),
+            // The call's own double parameters are reloaded after the
+            // aggregate stores, as the compiler emits them.
+            load_double_into("xmm0", "rbp", -0x30),
+            load_double_into("xmm1", "rbp", -0x28),
+            call_to_conv(CONTAINS, CallConvention::SysvAmd64),
+            plain_return(),
+        ]
+    };
+    let (before, source) = profiles_for("x86_64");
+    let run = |profile| run_pipeline_on(program(effects()), "x86_64", profile, &callees);
+    let output = run(source);
+    assert!(output.fallback.is_none());
+    let function = output.ssa.hir().expect("native HIR");
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let [call] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(
+        recovered_places(function, call),
+        ["xmm0", "xmm1", "stack+0x0", "stack+0x10"]
+    );
+    assert!(call.args[0].float.is_some());
+    assert!(call.args[1].float.is_some());
+    assert_eq!(call.args[2].float, None);
+    assert_eq!(call.args[3].float, None);
+    let printed = output.decompilation.text();
+    let line = line_with(&printed, "CGRectContainsPoint(");
+    assert_eq!(line.matches("/*double*/").count(), 2, "{printed}");
+
+    // The earlier profile leaves the call as it was: no float bank and no
+    // outgoing stack slots are claimed without the source layer.
+    let old = run(before);
+    let old_function = old.ssa.hir().expect("native HIR");
+    let old_emitted = old.emitted.as_ref().expect("emitted");
+    let [old_call] = old_emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert!(recovered_places(old_function, old_call).is_empty());
 }

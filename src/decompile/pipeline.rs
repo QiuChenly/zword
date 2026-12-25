@@ -2342,7 +2342,7 @@ fn native_forked(
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
                 function.values.shrink_to_fit();
-                let table = calls::recover_with_objc_arc(
+                let table = calls::recover_with_objc_arc_layer(
                     &function,
                     callees,
                     &objc_arc_calls,
@@ -2358,6 +2358,7 @@ fn native_forked(
                     profile.has_floats_and_saves(),
                     profile.has_stack_store_coverage(),
                     profile.has_x64_call_evidence(),
+                    objc_source_float_args,
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.

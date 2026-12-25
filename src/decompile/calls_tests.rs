@@ -3226,10 +3226,7 @@ fn explicit_call_arguments_append_the_float_bank_of_a_direct_objc_msg_send() {
     let [recovered] = emitted.calls.calls.as_slice() else {
         panic!("one call expected");
     };
-    assert_eq!(
-        places(function, recovered),
-        ["rdi", "rsi", "rdx", "xmm0"]
-    );
+    assert_eq!(places(function, recovered), ["rdi", "rsi", "rdx", "xmm0"]);
     assert_eq!(recovered.args[3].float, Some(FloatLane::Register));
     let printed = text(&output);
     let line = printed
@@ -3256,4 +3253,159 @@ fn explicit_call_arguments_append_the_float_bank_of_a_direct_objc_msg_send() {
         panic!("one call expected");
     };
     assert_eq!(places(function, recovered), ["rdi", "rsi", "rdx"]);
+}
+
+/// A callee source naming a direct `objc_msgSend` at 0x9000 and selector
+/// slots the test sets: `objc_selector` answers for the slot.
+struct DirectSendCallees(&'static [(u64, &'static str)]);
+
+impl CalleeSource for DirectSendCallees {
+    fn name(&self, address: u64) -> Option<String> {
+        (address == 0x9000).then(|| "objc_msgSend".to_owned())
+    }
+
+    fn objc_selector(&self, slot: u64) -> Option<String> {
+        self.0
+            .iter()
+            .find(|(known, _)| *known == slot)
+            .map(|(_, selector)| (*selector).to_owned())
+    }
+}
+
+#[test]
+fn explicit_call_arguments_put_direct_objc_msg_send_float_parameters_in_selector_order() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    // `convertPoint:fromView:` is declared `NSPoint convertPoint:fromView:
+    // (NSPoint point, NSView *view)`: the point is two XMM registers and
+    // the view one integer register. The call site wrote rdx (the view)
+    // and xmm0/xmm1 (the point); the recovered list follows the declared
+    // parameter order, not the register-bank order: the point's low half
+    // is the parameter's slot and its high half trails the parameter slots
+    // so the Swift labels and the integer view line up.
+    let bits = 0x402c_0000_0000_0000u64; // 14.0
+    let callees = DirectSendCallees(&[(0x7000, "convertPoint:fromView:")]);
+    let (nop, ret_insn): (&[u8], &[u8]) = (&[0x90], &[0xc3]);
+    let bytes: &[&[u8]] = &[nop, ret_insn];
+    let graph = crate::decompile::system_float_values_tests::graph(
+        "macho",
+        "x86_64",
+        0x1000,
+        &[(bytes, &[])],
+    );
+    let profile = profile::for_graph(profile::current(), &graph);
+    let send = |effects: Vec<Effect>| {
+        pipeline::native(
+            program(effects),
+            Some(side("macho", "x86_64")),
+            profile,
+            &BuildOptions {
+                call_results: true,
+                ..BuildOptions::default()
+            },
+            &callees,
+        )
+    };
+    let load_selector = Effect::Write {
+        destination: location("rsi", 0, 64),
+        value: Value::Read {
+            location: Box::new(crate::ir::Location::Memory {
+                address: absolute(0x7000),
+                bits: 64,
+            }),
+        },
+        zero_extend_upper: false,
+    };
+    let output = send(vec![
+        load_selector,
+        set("rdi", 1),
+        set("rdx", 9),
+        fmov_double("xmm0", bits),
+        fmov_double("xmm1", bits),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let [recovered] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(
+        places(function, recovered),
+        ["rdi", "rsi", "xmm0", "rdx", "xmm1"]
+    );
+    assert!(recovered.args[2].float.is_some());
+    assert_eq!(recovered.args[3].float, None);
+    assert!(recovered.args[4].float.is_some());
+}
+
+#[test]
+fn explicit_call_arguments_list_direct_sysv_float_and_stack_arguments() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    // A direct System V C call whose caller wrote xmm0/xmm1 and stored a
+    // 32-byte aggregate to `[rsp+0]` and `[rsp+16]` (two 128-bit vector
+    // stores): the float bank follows the (empty) integer list and the
+    // outgoing stack slots are listed after it. The callee has no
+    // prototype and no read mask.
+    let bits = 0x402c_0000_0000_0000u64; // 14.0
+    let store128 = |offset: i64, root: &str| Effect::Write {
+        destination: memory(based("rsp", offset), 128),
+        value: Value::Read {
+            location: Box::new(location(root, 0, 128)),
+        },
+        zero_extend_upper: false,
+    };
+    let (nop, ret_insn): (&[u8], &[u8]) = (&[0x90], &[0xc3]);
+    let bytes: &[&[u8]] = &[nop, ret_insn];
+    let graph = crate::decompile::system_float_values_tests::graph(
+        "macho",
+        "x86_64",
+        0x1000,
+        &[(bytes, &[])],
+    );
+    let profile = profile::for_graph(profile::current(), &graph);
+    let output = pipeline::native(
+        program(vec![
+            fmov_double("xmm0", bits),
+            fmov_double("xmm1", bits),
+            store128(16, "xmm1"),
+            store128(0, "xmm0"),
+            // The call's own double parameters are written after the
+            // aggregate stores, as the compiler emits them.
+            fmov_double("xmm0", bits),
+            fmov_double("xmm1", bits),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]),
+        Some(side("macho", "x86_64")),
+        profile,
+        &BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        },
+        &NamedStub("CGRectContainsPoint"),
+    );
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let [recovered] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(
+        places(function, recovered),
+        ["xmm0", "xmm1", "stack+0x0", "stack+0x10"]
+    );
+    assert!(recovered.args[0].float.is_some());
+    assert!(recovered.args[1].float.is_some());
+    assert_eq!(recovered.args[2].float, None);
+    assert_eq!(recovered.args[3].float, None);
+    let printed = text(&output);
+    let line = printed
+        .lines()
+        .find(|line| line.contains("CGRectContainsPoint("))
+        .unwrap_or_else(|| panic!("no call line in {printed}"));
+    assert!(
+        line.contains("/*xmm0*/") || line.contains("/*double*/"),
+        "{printed}"
+    );
 }

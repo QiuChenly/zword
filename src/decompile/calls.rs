@@ -3843,6 +3843,215 @@ fn float_bank_arguments(
     args
 }
 
+/// The stack arguments of a direct System V AMD64 C call under the
+/// Objective-C source layer whose caller wrote its floating-point argument
+/// registers (`xmm0..`) and passed a memory-class aggregate in its outgoing
+/// stack area (`movups [rsp+0]`, `[rsp+16]`, ...), while the callee's body
+/// (or a documented declaration) gives no stack-slot reads. The call's
+/// `args` has no stack arguments yet; the stores leading to the call's
+/// memory state from `[rsp+0]` upwards are listed in offset order, as long
+/// as each starts where the previous one ended (a gap ends the list). Only
+/// a call whose caller set an XMM argument register (`Held::Set`) is
+/// considered, so the float bank's source is not a callee read mask.
+/// `None` when there is nothing to add.
+fn direct_sysv_stack_arguments(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    args: &[RecoveredArg],
+    convention: CallConvention,
+) -> Option<Vec<RecoveredArg>> {
+    if convention != CallConvention::SysvAmd64 {
+        return None;
+    }
+    if args
+        .iter()
+        .any(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+    {
+        return None;
+    }
+    let has_set_float = SYSV_VECTOR_ARGUMENTS.iter().any(|root| {
+        register(function, root).is_some_and(|var| {
+            site.args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+                .is_some_and(|arg| float_held(function, arg) == Held::Set)
+        })
+    });
+    if !has_set_float {
+        return None;
+    }
+    let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
+        return None;
+    };
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    let sp_at_call = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
+        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))?;
+    // The newest outgoing store at each offset, walking back from the
+    // call's memory state. The walk ends at the previous call, a join or
+    // any value that is not a store, so a slot is not attributed across a
+    // call the function made between its writes and this call.
+    let mut stores: std::collections::BTreeMap<i64, (u16, ValueId)> =
+        std::collections::BTreeMap::new();
+    let mut covered: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    let mut memory = site.mem;
+    for _ in 0..MAX_STORE_WALK {
+        let Some(Op::Store { mem_in, addr, v }) =
+            function.values.get(memory as usize).map(|value| &value.op)
+        else {
+            break;
+        };
+        let Some(offset) = entry_stack_offset(function, *addr, frame.sp) else {
+            break;
+        };
+        let relative = offset.wrapping_sub(sp_at_call).wrapping_sub(base);
+        let bits = function.value(*v).bits;
+        let bytes = i64::from(bits.div_ceil(8));
+        if relative < 0 {
+            // A local store below the outgoing area is no stack argument.
+            memory = *mem_in;
+            continue;
+        }
+        let aligned = relative % slot_bytes == 0;
+        // A 128-bit vector store to the outgoing area is the shape of a
+        // memory-class aggregate argument (a 32-byte `CGRect` as two
+        // `movups [rsp+..], xmm`); the caller may also read the same slot
+        // back as a local, so the frame's own loads do not rule it out. A
+        // 64-bit store counts only where the frame neither reads nor
+        // escapes the slot.
+        let outgoing = bits == 128 || frame.is_outgoing(offset, bytes);
+        if aligned
+            && matches!(bits, 64 | 128)
+            && outgoing
+            && covered.range(relative..relative + bytes).next().is_none()
+        {
+            stores.insert(relative, (bits, *v));
+            for byte in relative..relative + bytes {
+                covered.insert(byte, relative);
+            }
+        } else {
+            // An overlapping newer write, an unaligned or narrow store, or
+            // a write to a frame slot the function reads or whose address
+            // it uses ends the stores that lead to the call.
+            break;
+        }
+        memory = *mem_in;
+    }
+    let mut added = Vec::new();
+    let mut next = 0i64;
+    for (relative, (bits, value)) in stores {
+        if relative != next {
+            break;
+        }
+        added.push(RecoveredArg {
+            place: ArgPlace::Stack {
+                offset: (base + relative) as u32,
+            },
+            float: None,
+            value,
+            confidence: Confidence::Low,
+        });
+        next = relative + i64::from(bits.div_ceil(8));
+    }
+    if added.is_empty() {
+        return None;
+    }
+    let mut extended = args.to_vec();
+    extended.extend(added);
+    Some(extended)
+}
+
+/// The arguments of a direct System V AMD64 `objc_msgSend` call under the
+/// Objective-C source layer, in the order the sent selector's SDK
+/// declaration gives them. The generic list holds the receiver, the
+/// selector and the method's integer arguments; the call site's floating
+/// bank holds the XMM registers the caller set. When `reorder` is set, the
+/// selector's declared parameter classes are known, and the listed
+/// registers match the registers those classes use, each parameter takes
+/// one slot in parameter order (a floating scalar its XMM register, an
+/// integer-class parameter its integer register, a two-double aggregate
+/// the low of its two XMM registers, its high half trailing after the
+/// parameter slots). Otherwise the float bank follows the integer
+/// arguments as before. `None` when no float register is set.
+fn direct_send_arguments(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    calls_at: &BTreeSet<InsnIx>,
+    callees: &dyn CalleeSource,
+    args: &[RecoveredArg],
+    reorder: bool,
+) -> Option<Vec<RecoveredArg>> {
+    let bank = float_bank_arguments(function, site, convention, calls_at);
+    if bank.is_empty() {
+        return None;
+    }
+    let send_selector = || {
+        let selector = args
+            .get(1)
+            .and_then(|arg| loaded_slot(function, arg.value))
+            .and_then(|slot| callees.objc_selector(slot))?;
+        // Only a selector whose every SDK row declares the same parameter
+        // classes can order the call's arguments.
+        sdk_selector_parameters(&selector).map(|kinds| (selector, kinds))
+    };
+    let append_bank = |bank: &[RecoveredArg], args: &[RecoveredArg]| -> Vec<RecoveredArg> {
+        let mut extended = args.to_vec();
+        extended.extend_from_slice(bank);
+        extended
+    };
+    if !reorder || convention != CallConvention::SysvAmd64 || args.len() < 2 {
+        return Some(append_bank(&bank, args));
+    }
+    let Some((_selector, kinds)) = send_selector() else {
+        return Some(append_bank(&bank, args));
+    };
+    // The registers the declared parameters use: one integer register, or
+    // one or two XMM registers.
+    let mut used_integers = 0usize;
+    let mut used_floats = 0usize;
+    for kind in &kinds {
+        match kind {
+            SdkParamKind::Integer => used_integers += 1,
+            SdkParamKind::Float => used_floats += 1,
+            SdkParamKind::FloatPair => used_floats += 2,
+        }
+    }
+    let integer_bank: Vec<&RecoveredArg> = args.iter().skip(2).collect();
+    let floats: Vec<&RecoveredArg> = bank.iter().collect();
+    if used_integers != integer_bank.len() || used_floats != floats.len() {
+        return Some(append_bank(&bank, args));
+    }
+    let mut ordered = args[..2].to_vec();
+    let mut trailing = Vec::new();
+    let (mut integer_at, mut float_at) = (0usize, 0usize);
+    for kind in &kinds {
+        match kind {
+            SdkParamKind::Integer => {
+                ordered.push(*integer_bank[integer_at]);
+                integer_at += 1;
+            }
+            SdkParamKind::Float => {
+                ordered.push(*floats[float_at]);
+                float_at += 1;
+            }
+            SdkParamKind::FloatPair => {
+                // One slot per Swift parameter: the low half is the value
+                // shown for the parameter, the high half stays after the
+                // parameter slots so it is not lost.
+                ordered.push(*floats[float_at]);
+                trailing.push(*floats[float_at + 1]);
+                float_at += 2;
+            }
+        }
+    }
+    ordered.extend(trailing);
+    Some(ordered)
+}
+
 /// The argument a register holds when the function set only its low bits
 /// over a value an earlier call left unknown (`mov dl, al` after a call):
 /// those low bits. The convention leaves a register the earlier call
@@ -4954,6 +5163,7 @@ fn describe(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    source_layer: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -5376,8 +5586,11 @@ fn describe(
     // arguments after it. Under the source layer the call site also lists
     // the floating-point registers the caller set before the send (a
     // literal-pool or memory `movsd`, or a pair-returning message send's
-    // result); append that bank after the integer arguments, as for a
-    // selector stub.
+    // result). When the sent selector's built-in SDK declaration gives its
+    // parameter classes, the register list is put in parameter order
+    // (floating-point and two-double aggregate parameters consume the XMM
+    // registers beside the integer parameters); otherwise the float bank
+    // follows the integer arguments, as for a selector stub.
     let direct_message_send = explicit_call_arguments
         && contract_arg.is_none()
         && objc_arc.is_none()
@@ -5385,10 +5598,7 @@ fn describe(
         && name.as_deref().is_some_and(|name| {
             matches!(
                 name,
-                "objc_msgSend"
-                    | "objc_msgSendSuper"
-                    | "objc_msgSendSuper2"
-                    | "objc_msgSend_fpret"
+                "objc_msgSend" | "objc_msgSendSuper" | "objc_msgSendSuper2" | "objc_msgSend_fpret"
             )
         });
     if direct_message_send
@@ -5399,11 +5609,60 @@ fn describe(
             CallConvention::SysvAmd64 | CallConvention::Aapcs64
         )
     {
+        let reordered = direct_send_arguments(
+            function,
+            site,
+            convention,
+            calls_at,
+            callees,
+            &args,
+            source_layer,
+        );
+        if let Some(reordered) = reordered {
+            args = reordered;
+            arity = Source::Heuristic;
+            inferred_arity = true;
+        }
+    }
+    // A direct System V C call (not a message send) under the source
+    // layer whose caller wrote a floating-point argument register the
+    // call did not already show (`sysv_float_arguments` had no callee read
+    // evidence): list that bank, and the stores the caller made to the
+    // outgoing stack area `[rsp+0..]` right before the call when it passed
+    // a memory-class aggregate (a 32-byte `CGRect`, say).
+    if explicit_call_arguments
+        && source_layer
+        && !tail
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && !direct_message_send
+        && !selector_stub
+        && name
+            .as_deref()
+            .is_some_and(|name| !name.starts_with("objc_msgSend"))
+        && matches!(site.target, Target::Direct { .. })
+        && let Some(convention) = site.convention
+        && convention == CallConvention::SysvAmd64
+        && !args.iter().any(|argument| argument.float.is_some())
+    {
+        let before = args.len();
         let bank = float_bank_arguments(function, site, convention, calls_at);
         if !bank.is_empty() {
             args.extend(bank);
             arity = Source::Heuristic;
             inferred_arity = true;
+        }
+        if args.len() != before {
+            // The caller wrote a float register for this call: the stores
+            // to its outgoing area are the call's stack arguments where
+            // the callee's own reads are not known.
+            if let Some(stacked) =
+                direct_sysv_stack_arguments(function, site, frame, &args, convention)
+            {
+                args = stacked;
+                arity = Source::Heuristic;
+                inferred_arity = true;
+            }
         }
     }
     // The use-types layer: a variadic function whose documentation gives
@@ -5957,6 +6216,66 @@ fn go_contract_input(
     })
 }
 
+/// The declared parameter classes of an Objective-C selector in the
+/// built-in SDK table (`objc_api::all_methods`), one entry per parameter
+/// when every class that declares the selector agrees on the count and on
+/// whether each parameter is a floating-point scalar (`CGFloat`, `float`,
+/// `double`, `NSFontWeight`, `NSTimeInterval`, ...) or a two-double
+/// aggregate passed in two XMM registers (`NSPoint`/`CGPoint`,
+/// `NSSize`/`CGSize`), and `None` below 16 bytes. Declarations that
+/// disagree yield `None`: the parameter order is then unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SdkParamKind {
+    /// An integer-class register (the default for a type not listed).
+    Integer,
+    /// A floating-point scalar in one XMM register.
+    Float,
+    /// A 16-byte floating-point aggregate in two XMM registers
+    /// (`NSPoint`/`CGPoint`, `NSSize`/`CGSize`).
+    FloatPair,
+}
+
+/// The kind of one parameter type as the SDK table spells it. Only a
+/// scalar floating type or a 16-byte two-double aggregate is a floating
+/// parameter; a pointer to any type is integer-class, and a type the
+/// table does not classify is integer-class too (the conservative
+/// default: no XMM register is claimed for it).
+fn sdk_param_kind(ty: &str) -> SdkParamKind {
+    let ty = ty.trim();
+    if ty.ends_with('*') {
+        return SdkParamKind::Integer;
+    }
+    match ty {
+        "CGFloat" | "float" | "double" | "NSTimeInterval" | "NSFontWeight" | "NSFontWidth" => {
+            SdkParamKind::Float
+        }
+        "NSPoint" | "CGPoint" | "NSSize" | "CGSize" => SdkParamKind::FloatPair,
+        _ => SdkParamKind::Integer,
+    }
+}
+
+/// The parameter kinds of `selector` from every SDK declaration of it, or
+/// `None` when no row declares it or any two rows disagree in count or in
+/// a parameter's class.
+fn sdk_selector_parameters(selector: &str) -> Option<Vec<SdkParamKind>> {
+    let mut found: Option<Vec<SdkParamKind>> = None;
+    for method in super::objc_api::all_methods()
+        .iter()
+        .filter(|method| method.selector == selector)
+    {
+        let kinds: Vec<SdkParamKind> = method
+            .arguments
+            .iter()
+            .map(|ty| sdk_param_kind(ty))
+            .collect();
+        match &found {
+            Some(previous) if *previous != kinds => return None,
+            _ => found = Some(kinds),
+        }
+    }
+    found
+}
+
 /// Arguments of an Objective-C runtime call (`objc_*`, including the
 /// `objc_msgSend$sel` stubs) that are loaded from a class reference.
 fn objc_class_arguments(
@@ -5998,7 +6317,10 @@ fn objc_send_selector(
     }
     // An x86-64 `objc_msgSend_stret(struct *, id self, SEL op, ...)` puts
     // the return pointer first, so the selector is its third argument.
-    let position = if matches!(name, "objc_msgSend_stret" | "objc_msgSendSuper2_stret" | "objc_msgSendSuper_stret") {
+    let position = if matches!(
+        name,
+        "objc_msgSend_stret" | "objc_msgSendSuper2_stret" | "objc_msgSendSuper_stret"
+    ) {
         2
     } else {
         1
@@ -6058,13 +6380,18 @@ pub(crate) fn recover_call_for_test(
         true,
         true,
         false,
+        true,
     ))
 }
 
 /// A call table holding only `call` (as `recover_call_for_test` recovers
 /// it), for a printer test that takes the table as given.
 #[cfg(test)]
-pub(crate) fn table_for_test(function: &Function, call: ValueId, callees: &dyn CalleeSource) -> Option<CallTable> {
+pub(crate) fn table_for_test(
+    function: &Function,
+    call: ValueId,
+    callees: &dyn CalleeSource,
+) -> Option<CallTable> {
     let recovered = recover_call_for_test(function, call, callees)?;
     let mut table = CallTable::default();
     table.by_value.insert(call, 0);
@@ -6110,6 +6437,43 @@ pub(super) fn recover_with_objc_arc(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+) -> CallTable {
+    recover_with_objc_arc_layer(
+        function,
+        callees,
+        objc_arc_calls,
+        explicit_call_arguments,
+        arc_contracts,
+        carry_through_loads,
+        guard_dispatch,
+        declared_format,
+        valid_c,
+        call_boundaries,
+        floats_and_saves,
+        cover_stores,
+        x64_call_evidence,
+        false,
+    )
+}
+
+/// [`recover_with_objc_arc`] with the Objective-C source layer's
+/// direct-send and direct-call argument placement (`source_layer`, the
+/// profile's `renders_objc_source` over a Mach-O x86_64 or AArch64 graph).
+pub(super) fn recover_with_objc_arc_layer(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    explicit_call_arguments: bool,
+    arc_contracts: bool,
+    carry_through_loads: bool,
+    guard_dispatch: bool,
+    declared_format: Option<&str>,
+    valid_c: bool,
+    call_boundaries: bool,
+    floats_and_saves: bool,
+    cover_stores: bool,
+    x64_call_evidence: bool,
+    source_layer: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -6185,6 +6549,7 @@ pub(super) fn recover_with_objc_arc(
             floats_and_saves,
             cover_stores,
             x64_call_evidence,
+            source_layer,
         );
         let index = table.calls.len() as u32;
         match value {
