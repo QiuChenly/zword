@@ -6,12 +6,12 @@
 //! emitter's `SourceLine`s carry them, and the callee source answers the
 //! function's own Swift symbol.
 
-use super::*;
 use super::super::calls::NoCallees;
+use super::*;
 use crate::analysis::BoundaryConfidence;
-use crate::swift_names;
-use crate::decompile::hir::Status;
 use crate::decompile::DecompilationStatus;
+use crate::decompile::hir::Status;
+use crate::swift_names;
 use std::collections::{BTreeMap, BTreeSet};
 
 const ENTRY: u64 = 0x1000;
@@ -200,7 +200,10 @@ fn swift_header_locals_field_runtime_and_provenance() {
     let o = |instruction: u32| instruction + 1; // origin id of `origins.single(instruction)`
     let lines = vec![
         source_line("struct s_1000_1 {", &[("struct", TokenKind::Keyword, o(0))]),
-        source_line("    uint64_t field_0;", &[("uint64_t", TokenKind::Type, o(0))]),
+        source_line(
+            "    uint64_t field_0;",
+            &[("uint64_t", TokenKind::Type, o(0))],
+        ),
         source_line("};", &[]),
         source_line(
             "// assumes: sysv_amd64 at 3 calls with inferred arguments; saves of rbp not shown",
@@ -273,7 +276,10 @@ fn swift_header_locals_field_runtime_and_provenance() {
         }
     }
     for instruction in 0..6 {
-        assert!(cited[instruction], "instruction {instruction} uncited:\n{rendered}");
+        assert!(
+            cited[instruction],
+            "instruction {instruction} uncited:\n{rendered}"
+        );
     }
 }
 
@@ -320,7 +326,10 @@ fn standard_library_names_and_hidden_strings() {
         ("(uint64_t)v10", "UInt64(v10)"),
         ("(struct s_1000_9 *)*(uint64_t*)v13", "v13.pointee"),
         ("AppDelegate_refreshGrid(0)", "Self.refreshGrid(0)"),
-        ("ExamplePanel_applyFrame(v3, v4)", "ExamplePanel.applyFrame(v3, v4)"),
+        (
+            "ExamplePanel_applyFrame(v3, v4)",
+            "ExamplePanel.applyFrame(v3, v4)",
+        ),
         (
             "*(uint64_t*)&direct_field_offset_for_FixtureApp_AppDelegate_layout_in__0123456789ABCDEF0123456789ABCDEF_FixtureApp_Layout + r13",
             "self.layout",
@@ -416,7 +425,10 @@ fn descriptive_calls_labels_metadata_and_public_offsets() {
         "HotKeyManager.register(keyCode: v3, modifiers: v4, action: (UInt64(0x100), v5))"
     );
     assert_eq!(
-        rewrite_expression("FixtureApp_AppScanner_scanApps_completion_Swift_Array_FixtureApp_AppItem(0x100, v9)", &facts),
+        rewrite_expression(
+            "FixtureApp_AppScanner_scanApps_completion_Swift_Array_FixtureApp_AppItem(0x100, v9)",
+            &facts
+        ),
         "AppScanner.scanApps(completion: (0x100, v9))"
     );
     assert_eq!(
@@ -434,7 +446,10 @@ fn descriptive_calls_labels_metadata_and_public_offsets() {
         "AppItem.self"
     );
     assert_eq!(
-        rewrite_expression("type_metadata_accessor_for_FixtureApp_HotKeyManager(0)", &facts),
+        rewrite_expression(
+            "type_metadata_accessor_for_FixtureApp_HotKeyManager(0)",
+            &facts
+        ),
         "HotKeyManager.self"
     );
     // A public stored-property offset has no discriminator: the module,
@@ -462,7 +477,10 @@ fn descriptive_calls_labels_metadata_and_public_offsets() {
         "\"transform.scale\""
     );
     assert_eq!(
-        rewrite_expression("Swift.initStaticObject(type_metadata_accessor_for_FixtureApp_HotKeyManager(0), &g_100054cd0)", &facts),
+        rewrite_expression(
+            "Swift.initStaticObject(type_metadata_accessor_for_FixtureApp_HotKeyManager(0), &g_100054cd0)",
+            &facts
+        ),
         "Swift.initStaticObject(HotKeyManager.self, &g_100054cd0)"
     );
 }
@@ -538,8 +556,12 @@ fn imported_global_receiver_and_stub_arguments() {
     );
     // A receiver expression that is the imported global itself.
     assert_eq!(
-        render_send("objc_msgSend", "(&NSApp).pointee, \"setActivationPolicy:\", 0", &facts)
-            .as_deref(),
+        render_send(
+            "objc_msgSend",
+            "(&NSApp).pointee, \"setActivationPolicy:\", 0",
+            &facts
+        )
+        .as_deref(),
         Some("NSApp.setActivationPolicy(0)")
     );
 }
@@ -557,10 +579,7 @@ fn pointee_parentheses_empty_collections_and_runtime_table() {
         "NSApp"
     );
     assert_eq!(rewrite_expression("(((NSApp))).pointee", &facts), "NSApp");
-    assert_eq!(
-        rewrite_expression("(v59).pointee", &facts),
-        "v59.pointee"
-    );
+    assert_eq!(rewrite_expression("(v59).pointee", &facts), "v59.pointee");
     assert_eq!(
         rewrite_expression("(rsp - 0x68).pointee", &facts),
         "(rsp - 0x68).pointee"
@@ -610,13 +629,32 @@ fn declarations_and_control_lines() {
         }
     };
     assert_eq!(rewrite("uint64_t v9, v10;"), "var v9, v10: UInt64");
-    assert_eq!(rewrite("uint64_t v1 = rdi->field_0;"), "let v1 = rdi.field_0");
-    assert_eq!(rewrite("uint16_t v5 = *(uint64_t*)(rsp - 0x42);"), "let v5 = (rsp - 0x42).pointee");
-    assert_eq!(rewrite("uint8_t v3 = Swift_String_hasPrefix_Swift_String_Swift_Bool(0x753a7265646c6f66, 0xec0000003a726573, v1, v2) /* arguments inferred */;"),
-        "let v3 = String.hasPrefix(\"folder:user:\", v1, v2)");
-    assert_eq!(rewrite("uint64_t v6 = __result_rdx();"), "let v6 = result_rdx");
-    assert_eq!(rewrite("swift_bridgeObjectRetain(v2) /* arguments inferred */;"), "<dropped>");
-    assert_eq!(rewrite("swift_beginAccess(v7, rsp - 0x170, 1, 0);"), "<dropped>");
+    assert_eq!(
+        rewrite("uint64_t v1 = rdi->field_0;"),
+        "let v1 = rdi.field_0"
+    );
+    assert_eq!(
+        rewrite("uint16_t v5 = *(uint64_t*)(rsp - 0x42);"),
+        "let v5 = (rsp - 0x42).pointee"
+    );
+    assert_eq!(
+        rewrite(
+            "uint8_t v3 = Swift_String_hasPrefix_Swift_String_Swift_Bool(0x753a7265646c6f66, 0xec0000003a726573, v1, v2) /* arguments inferred */;"
+        ),
+        "let v3 = String.hasPrefix(\"folder:user:\", v1, v2)"
+    );
+    assert_eq!(
+        rewrite("uint64_t v6 = __result_rdx();"),
+        "let v6 = result_rdx"
+    );
+    assert_eq!(
+        rewrite("swift_bridgeObjectRetain(v2) /* arguments inferred */;"),
+        "<dropped>"
+    );
+    assert_eq!(
+        rewrite("swift_beginAccess(v7, rsp - 0x170, 1, 0);"),
+        "<dropped>"
+    );
     // Swift's dictionary key hashable precondition helper reports and
     // traps; the following `fatalError()` is the trap itself.
     assert_eq!(
@@ -624,27 +662,97 @@ fn declarations_and_control_lines() {
         "<dropped>"
     );
     assert_eq!(
+        rewrite(
+            "Swift_KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS_Any_Type_Swift_Never(String.self);"
+        ),
+        "<dropped>"
+    );
+    assert_eq!(
         rewrite("KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS(String.self) + 1;"),
         "KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS(String.self) + 1"
     );
-    // Stack-allocation alignment masks read as the bitwise complement.
+    // Stack-allocation alignment masks read as the bitwise complement of
+    // the low zero bits: `&`-right masks with all-ones high bits, in any
+    // width, whatever the operand to the left.
     assert_eq!(
         rewrite("uint64_t v1 = rsp - 0x258 - ((__chkstk_darwin() + 0xf) & 0xfffffffffffffff0);"),
         "let v1 = rsp - 0x258 - ((__chkstk_darwin() + 0xf) & ~0xf)"
     );
+    assert_eq!(
+        rewrite("uint64_t v2 = (v1 + 0x7) & 0xfffffffffffffff8;"),
+        "let v2 = (v1 + 0x7) & ~0x7"
+    );
+    assert_eq!(
+        rewrite("uint64_t v3 = v2 & 0xffffffffff000000;"),
+        "let v3 = v2 & ~0xffffff"
+    );
+    // Negative cases: a mask literal outside the right operand of a
+    // bitwise `&` (addition, comparison, logical and, other bitwise
+    // operators, call argument) and values that are not a complement mask
+    // (`0xfffffffffffffff1`, a 32-bit-masked value) stay as the emitter
+    // printed them.
+    assert_eq!(
+        rewrite_compiler_helpers("v0 + 0xfffffffffffffff0"),
+        "v0 + 0xfffffffffffffff0"
+    );
+    assert_eq!(
+        rewrite_compiler_helpers("v0 == 0xfffffffffffffff0"),
+        "v0 == 0xfffffffffffffff0"
+    );
+    assert_eq!(
+        rewrite_compiler_helpers("v0 | 0xfffffffffffffff0"),
+        "v0 | 0xfffffffffffffff0"
+    );
+    assert_eq!(
+        rewrite_compiler_helpers("v0 && 0xfffffffffffffff0"),
+        "v0 && 0xfffffffffffffff0"
+    );
+    assert_eq!(
+        rewrite_compiler_helpers("foo(v0, 0xfffffffffffffff0)"),
+        "foo(v0, 0xfffffffffffffff0)"
+    );
+    assert_eq!(
+        rewrite_compiler_helpers("v0 & 0xfffffffffffffff1"),
+        "v0 & 0xfffffffffffffff1"
+    );
+    assert_eq!(
+        rewrite_compiler_helpers("v0 & 0x00000000fffffff0"),
+        "v0 & 0x00000000fffffff0"
+    );
+    // Two masks on one line each rewrite at their own `&`.
+    assert_eq!(
+        rewrite_compiler_helpers("(v0 & 0xfffffffffffffff0) + (v1 & 0xffffffffff000000)"),
+        "(v0 & ~0xf) + (v1 & ~0xffffff)"
+    );
+    assert_eq!(
+        rewrite_compiler_helpers("v0 + 0xfffffffffffffff0 & 0xfffffffffffffff8"),
+        "v0 + 0xfffffffffffffff0 & ~0x7"
+    );
     assert_eq!(rewrite("if ((v3 & 1) == 0) {"), "if (v3 & 1) == 0 {");
-    assert_eq!(rewrite("if (v40 == 0 || x < v39) {"), "if v40 == 0 || x < v39 {");
-    assert_eq!(rewrite("if ((int64_t)v38 > (int64_t)v37) __trap();"), "if Int64(v38) > Int64(v37) { fatalError() }");
+    assert_eq!(
+        rewrite("if (v40 == 0 || x < v39) {"),
+        "if v40 == 0 || x < v39 {"
+    );
+    assert_eq!(
+        rewrite("if ((int64_t)v38 > (int64_t)v37) __trap();"),
+        "if Int64(v38) > Int64(v37) { fatalError() }"
+    );
     assert_eq!(rewrite("while (true) {"), "while true {");
     assert_eq!(rewrite("L_1000b069:"), "// L_1000b069:");
     assert_eq!(rewrite("goto L_1000b069;"), "// goto L_1000b069");
-    assert_eq!(rewrite("return Self.refreshGrid(0);"), "return Self.refreshGrid(0)");
+    assert_eq!(
+        rewrite("return Self.refreshGrid(0);"),
+        "return Self.refreshGrid(0)"
+    );
     assert_eq!(
         rewrite("*(uint64_t*)(rsp - 0x68) = r13;"),
         "(rsp - 0x68).pointee = r13"
     );
     assert_eq!(rewrite("v19->field_20 = v23;"), "v19.field_20 = v23");
-    assert_eq!(rewrite("uint64_t *v15 = (uint64_t *)((uint64_t)v27 + v32);"), "let v15: UnsafeMutablePointer<UInt64> = (UInt64(v27) + v32)");
+    assert_eq!(
+        rewrite("uint64_t *v15 = (uint64_t *)((uint64_t)v27 + v32);"),
+        "let v15: UnsafeMutablePointer<UInt64> = (UInt64(v27) + v32)"
+    );
     // A pointer-typed binding's RHS integer cast is only the emitter's
     // width conversion: the Swift value is the pointer itself.
     assert_eq!(
@@ -749,7 +857,10 @@ fn typed_parameters_and_results_from_the_symbol() {
     assert_eq!(readable.symbol.path, "FixturePanel.open");
     assert_eq!(
         swift_parameters(&readable.symbol, &abi),
-        vec!["_ arg0: /* unknown */".to_owned(), "_ arg1: /* unknown */".to_owned()]
+        vec![
+            "_ arg0: /* unknown */".to_owned(),
+            "_ arg1: /* unknown */".to_owned()
+        ]
     );
     // No ABI slots printed: an empty parameter list.
     assert!(swift_parameters(&readable.symbol, &[]).is_empty());
@@ -767,7 +878,12 @@ fn raw_symbol_entry_reads_the_application_module() {
     let ma = Entry::from_raw("_$sSo10CGImageRefaMa").expect("metadata accessor");
     assert_eq!(ma.symbol.path, "CGImageRef.typeMetadata");
     assert!(Entry::from_raw("_$sSo6CGRectVwst").is_some());
-    assert!(Entry::from_raw("_$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF").is_some());
+    assert!(
+        Entry::from_raw(
+            "_$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF"
+        )
+        .is_some()
+    );
     // A nominal type descriptor is data, not a function: refused.
     assert!(Entry::from_raw("_$s10FixtureApp0B8DelegateCMn").is_none());
 }
@@ -865,11 +981,17 @@ fn merged_metadata_accessor_and_lazy_cache_variable_calls() {
     );
     // The lazy cache variable on its own is the metatype too.
     assert_eq!(
-        rewrite_expression("&lazy_cache_variable_for_type_metadata_for___C_NSLayoutConstraint", &facts),
+        rewrite_expression(
+            "&lazy_cache_variable_for_type_metadata_for___C_NSLayoutConstraint",
+            &facts
+        ),
         "NSLayoutConstraint.self"
     );
     assert_eq!(
-        rewrite_expression("&lazy_cache_variable_for_type_metadata_for_FixtureApp_Panel", &facts),
+        rewrite_expression(
+            "&lazy_cache_variable_for_type_metadata_for_FixtureApp_Panel",
+            &facts
+        ),
         "Panel.self"
     );
     // A merged accessor that takes a dynamic argument beyond its fixed
@@ -1041,9 +1163,7 @@ fn self_field_in_cast_parenthesised_operand_keeps_balanced_parentheses() {
     facts.self_spills = vec!["rsp - 0x68".to_owned()];
     let settings = "direct_field_offset_for_FixtureApp_AppDelegate_settings_in__0123456789ABCDEF0123456789ABCDEF_FixtureApp_PanelSettings";
     let line = source_line(
-        &format!(
-            "uint64_t *v4 = (uint64_t *)(*(uint64_t*)&{settings} /* 0x8010 */ + r13);"
-        ),
+        &format!("uint64_t *v4 = (uint64_t *)(*(uint64_t*)&{settings} /* 0x8010 */ + r13);"),
         &[],
     );
     let text = line.text.trim().to_owned();
@@ -1055,14 +1175,23 @@ fn self_field_in_cast_parenthesised_operand_keeps_balanced_parentheses() {
     // type annotation (`let v14 = self.modeControl`).
     assert_eq!(out, "let v4 = self.settings");
     assert_eq!(out.matches('(').count(), out.matches(')').count(), "{out}");
-    assert_eq!(rewrite_expression(&format!("*(uint64_t*)&{settings} + r13"), &facts), "self.settings");
+    assert_eq!(
+        rewrite_expression(&format!("*(uint64_t*)&{settings} + r13"), &facts),
+        "self.settings"
+    );
     // A cast parenthesised operand: balanced, and the cast is stripped.
     assert_eq!(
-        rewrite_expression(&format!("(uint64_t *)(*(uint64_t*)&{settings} + r13)"), &facts),
+        rewrite_expression(
+            &format!("(uint64_t *)(*(uint64_t*)&{settings} + r13)"),
+            &facts
+        ),
         "self.settings"
     );
     assert_eq!(
-        rewrite_expression(&format!("(uint64_t *)(*(uint64_t *)&{settings} + r13)"), &facts),
+        rewrite_expression(
+            &format!("(uint64_t *)(*(uint64_t *)&{settings} + r13)"),
+            &facts
+        ),
         "self.settings"
     );
     // A load inside a call argument keeps the call's parentheses.
@@ -1110,7 +1239,11 @@ fn zero_parameter_swift_entry_prints_empty_parentheses() {
     };
     let mut out = decompilation(lines);
     assert!(render(&mut function, &calls, &names, &mut out));
-    assert!(out.text().contains("func AppDelegate.showPanel() {"), "{}", out.text());
+    assert!(
+        out.text().contains("func AppDelegate.showPanel() {"),
+        "{}",
+        out.text()
+    );
     // Unknown arity (a readable identifier without a parsed mangling):
     // the printed ABI registers stand in.
     let readable = readable_entry("AppDelegate_showPanel").expect("readable entry");
@@ -1145,17 +1278,30 @@ fn zero_argument_sends_through_stack_slot_receivers() {
     // The emitted C receiver reads a stack slot: the `objc_msgSend` call is
     // rewritten as a member call on the slot read.
     assert_eq!(
-        rewrite_expression("objc_msgSend(*(uint64_t*)(rsp - 0x68), \"labelColor\")", &facts),
+        rewrite_expression(
+            "objc_msgSend(*(uint64_t*)(rsp - 0x68), \"labelColor\")",
+            &facts
+        ),
         "(rsp - 0x68).pointee.labelColor"
     );
     // The already simplified receiver spelling works the same way.
     assert_eq!(
-        render_send("objc_msgSend", "(rsp - 0x68).pointee, \"labelColor\"", &facts).as_deref(),
+        render_send(
+            "objc_msgSend",
+            "(rsp - 0x68).pointee, \"labelColor\"",
+            &facts
+        )
+        .as_deref(),
         Some("(rsp - 0x68).pointee.labelColor")
     );
     // A receiver with arguments still takes the bridging method form.
     assert_eq!(
-        render_send("objc_msgSend", "*(uint64_t*)(rsp - 0x40), \"addRowWithViews:\", v3", &facts).as_deref(),
+        render_send(
+            "objc_msgSend",
+            "*(uint64_t*)(rsp - 0x40), \"addRowWithViews:\", v3",
+            &facts
+        )
+        .as_deref(),
         Some("(rsp - 0x40).pointee.add(rowWithViews: v3)")
     );
 }
@@ -1231,7 +1377,10 @@ fn raw_callee_mangling_names_dispatch_extension_calls() {
     let entry = fixture_entry();
     let mut facts = facts_with(&entry, &callees);
     facts.raw_callees = callee_raw_names(&[global_line.clone(), async_line.clone()], &callees);
-    assert_eq!(facts.raw_callees.get(global).map(String::as_str), Some(GLOBAL_RAW));
+    assert_eq!(
+        facts.raw_callees.get(global).map(String::as_str),
+        Some(GLOBAL_RAW)
+    );
     assert_eq!(
         rewrite_expression(&format!("{global}(v7)"), &facts),
         "OS_dispatch_queue.global(qos: v7)"
@@ -1247,7 +1396,10 @@ fn raw_callee_mangling_names_dispatch_extension_calls() {
         "OS_dispatch_queue.asyncAfter(v1)"
     );
     assert_eq!(
-        rewrite_expression("_extension_in_Fixture___C_OS_dispatch_queue_unparsed(v1)", &facts),
+        rewrite_expression(
+            "_extension_in_Fixture___C_OS_dispatch_queue_unparsed(v1)",
+            &facts
+        ),
         "_extension_in_Fixture___C_OS_dispatch_queue_unparsed(v1)"
     );
     // The renderer builds the same map from the emitted lines' tokens.
@@ -1285,7 +1437,10 @@ fn stored_property_offset_globals_resolve_to_self_or_offset_field() {
         name: "AppDelegate_demoMethod",
         raws: &[],
         fields: &[
-            (0x10002000, "$s10FixtureApp11AppDelegateC6layout10FixtureApp12LaunchLayoutVvpWvd"),
+            (
+                0x10002000,
+                "$s10FixtureApp11AppDelegateC6layout10FixtureApp12LaunchLayoutVvpWvd",
+            ),
             (0x10002008, "_$s4Zeta6WidgetC5panelAA13PanelSettingsCvpWvd"),
             (0x10002010, "_$s4Zeta3BoxC5valuexSgvpWvd"),
         ],
@@ -1294,7 +1449,10 @@ fn stored_property_offset_globals_resolve_to_self_or_offset_field() {
     let facts = facts_with(&entry, &callees);
     // A stored-property offset of the function's own class is `self.field`.
     assert_eq!(rewrite_expression("g_10002000", &facts), "self.layout");
-    assert_eq!(rewrite_expression("g_10002000 + r13", &facts), "self.layout");
+    assert_eq!(
+        rewrite_expression("g_10002000 + r13", &facts),
+        "self.layout"
+    );
     // Another class's offset is `offset_<field>`, never `self.`.
     assert_eq!(rewrite_expression("g_10002008", &facts), "offset_panel");
     // A generic instantiation's offset is not the class's own field.
@@ -1384,7 +1542,9 @@ fn dead_selector_bindings_are_dropped_with_origins_kept() {
     let rendered = out.text();
     let texts: Vec<&str> = out.lines.iter().map(|line| line.text.trim()).collect();
     assert!(
-        texts.iter().any(|text| *text == "let v3 = Selector(\"setAction:\")"),
+        texts
+            .iter()
+            .any(|text| *text == "let v3 = Selector(\"setAction:\")"),
         "{rendered}"
     );
     assert!(
@@ -1520,7 +1680,10 @@ fn arc_noise_statements_and_wrappers() {
     assert_eq!(rewrite("v3 = Swift.release(v3);"), "<dropped>");
     assert_eq!(rewrite("swift_release(v3);"), "<dropped>");
     assert_eq!(rewrite("Swift.retain(v3);"), "<dropped>");
-    assert_eq!(rewrite("Swift.retainAutoreleasedReturnValue(v3);"), "<dropped>");
+    assert_eq!(
+        rewrite("Swift.retainAutoreleasedReturnValue(v3);"),
+        "<dropped>"
+    );
     // A release through a call dropped completely: the statement is gone.
     assert_eq!(rewrite("Swift.bridgeObjectRelease(v3);"), "<dropped>");
     // A wrapper around a simple value inside an expression unwraps to the
@@ -1543,7 +1706,10 @@ fn arc_noise_statements_and_wrappers() {
         rewrite_expression("Self.foo(Swift.release(v140), v2)", &facts),
         "Self.foo(v140, v2)"
     );
-    assert_eq!(rewrite_expression("Swift.retain(v1) + v2", &facts), "v1 + v2");
+    assert_eq!(
+        rewrite_expression("Swift.retain(v1) + v2", &facts),
+        "v1 + v2"
+    );
     // A release of an object inside a call argument: the ownership call is
     // stripped, the object stays.
     assert_eq!(
@@ -1556,7 +1722,10 @@ fn arc_noise_statements_and_wrappers() {
 fn throwing_functions_render_throws_in_the_header() {
     // A throwing method from its raw symbol (`() throws -> Swift.Int`).
     let render_header = |raw: &'static str, abi: &'static str| -> String {
-        let names = Names { entry: ENTRY, name: raw };
+        let names = Names {
+            entry: ENTRY,
+            name: raw,
+        };
         let calls = CallTable::default();
         let header = format!("uint64_t Entry_{abi}(uint64_t rdi, uint64_t rsi) {{");
         let lines = vec![
@@ -1576,7 +1745,10 @@ fn throwing_functions_render_throws_in_the_header() {
     // An async throwing function prints its `throws` clause (async
     // scheduling is not otherwise rendered).
     assert_eq!(
-        render_header("_$s10FixtureApp0A7ScannerC11asyncThrowsSiyYaKF", "asyncThrows"),
+        render_header(
+            "_$s10FixtureApp0A7ScannerC11asyncThrowsSiyYaKF",
+            "asyncThrows"
+        ),
         "func FixtureScanner.asyncThrows() async throws -> Int {"
     );
     // The effect clause keeps `async` on its own.
@@ -1659,13 +1831,19 @@ fn mangled_name_instantiation_spells_the_metatype() {
     );
     // A named type path: its metatype, the context address dropped.
     assert_eq!(
-        rewrite_expression("FixtureApp(&NSView, UInt64(0x100047390) /* NSView */)", &facts),
+        rewrite_expression(
+            "FixtureApp(&NSView, UInt64(0x100047390) /* NSView */)",
+            &facts
+        ),
         "Swift.instantiateConcreteTypeFromMangledName(NSView.self)"
     );
     // The module name the emitter prints for a nominal type (`&FixtureApp`,
     // `&Dispatch`) is not a Swift type: the call stays as printed.
     assert_eq!(
-        rewrite_expression("FixtureApp(&Dispatch, UInt64(0x100046cc0) /* Dispatch */)", &facts),
+        rewrite_expression(
+            "FixtureApp(&Dispatch, UInt64(0x100046cc0) /* Dispatch */)",
+            &facts
+        ),
         "Swift.instantiateConcreteTypeFromMangledName(&Dispatch, UInt64(0x100046cc0) /* Dispatch */)"
     );
     // An argument the tables do not name keeps the call as printed.
@@ -1757,7 +1935,10 @@ fn arm64_hex_offset_literals_are_not_register_names() {
         "(self + 0x20).pointee"
     );
     // A bare register token still maps to its Swift name.
-    assert_eq!(rewrite_names_and_fields("self + x20", &facts), "self + self");
+    assert_eq!(
+        rewrite_names_and_fields("self + x20", &facts),
+        "self + self"
+    );
     // The exact residual `self + 0self` zero offset is just `self`.
     assert_eq!(rewrite_expression("self + 0self", &facts), "self");
 }
@@ -1813,16 +1994,23 @@ fn arm64_selector_stub_identifier_reconstructs_selectors() {
             "{stub}"
         );
     }
-    assert_eq!(stub_selector_candidates("setRowSpacing_"), vec!["setRowSpacing:"]);
+    assert_eq!(
+        stub_selector_candidates("setRowSpacing_"),
+        vec!["setRowSpacing:"]
+    );
     assert_eq!(stub_selector_candidates("setAction_"), vec!["setAction:"]);
     // A setter whose trailing underscore the printer dropped keeps its
     // colon: a zero-argument selector without "set<Upper>" stays bare.
     assert_eq!(
-        stub_selector_candidates("setRowSpacing").first().map(String::as_str),
+        stub_selector_candidates("setRowSpacing")
+            .first()
+            .map(String::as_str),
         Some("setRowSpacing:")
     );
     assert_eq!(
-        stub_selector_candidates("locationInWindow").first().map(String::as_str),
+        stub_selector_candidates("locationInWindow")
+            .first()
+            .map(String::as_str),
         Some("locationInWindow")
     );
     assert_eq!(stub_selector_candidates(""), Vec::<String>::new());
@@ -1830,7 +2018,10 @@ fn arm64_selector_stub_identifier_reconstructs_selectors() {
     // A recovered selector matches the stub identifier in either spelling.
     assert!(stub_names_selector("setRowSpacing", "setRowSpacing:"));
     assert!(stub_names_selector("setRowSpacing_", "setRowSpacing:"));
-    assert!(stub_names_selector("initWithTitle_action_keyEquivalent", "initWithTitle:action:keyEquivalent:"));
+    assert!(stub_names_selector(
+        "initWithTitle_action_keyEquivalent",
+        "initWithTitle:action:keyEquivalent:"
+    ));
     assert!(stub_names_selector("locationInWindow", "locationInWindow"));
     assert!(!stub_names_selector("setRowSpacing", "setTitle:"));
     // The line matcher offers the reconstructed selector, so the recovered
@@ -1842,7 +2033,10 @@ fn arm64_selector_stub_identifier_reconstructs_selectors() {
     ] {
         let printed = printed_message_selectors(&format!("{stub}(v1, v2, v3, v4)"));
         assert_eq!(
-            printed.first().and_then(|candidates| candidates.first()).map(String::as_str),
+            printed
+                .first()
+                .and_then(|candidates| candidates.first())
+                .map(String::as_str),
             Some("initWithTitle:action:keyEquivalent:"),
             "{stub}: {printed:?}"
         );
@@ -1896,7 +2090,10 @@ fn arm64_selector_stub_initializer_keeps_arguments_and_receiver_class() {
                 .any(|text| text == "let v6 = NSMenuItem(title: v2, action: v3, keyEquivalent: v4)"),
             "{stub}: {texts:?}"
         );
-        assert!(!texts.iter().any(|text| text.contains("v1.init")), "{stub}: {texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("v1.init")),
+            "{stub}: {texts:?}"
+        );
     }
 }
 
@@ -1952,11 +2149,17 @@ fn arm64_selector_stub_setter_arguments_and_sdk_mapping() {
         }
     };
     assert_eq!(
-        rewrite("uint64_t v7 = objc_msgSend_setRowSpacing_(v2, d0);", &plain_facts),
+        rewrite(
+            "uint64_t v7 = objc_msgSend_setRowSpacing_(v2, d0);",
+            &plain_facts
+        ),
         "let v7 = v2.setRowSpacing(d0)"
     );
     assert_eq!(
-        rewrite("uint64_t v7 = objc_msgSend_setRowSpacing(v2, d0);", &plain_facts),
+        rewrite(
+            "uint64_t v7 = objc_msgSend_setRowSpacing(v2, d0);",
+            &plain_facts
+        ),
         "let v7 = v2.setRowSpacing(d0)"
     );
     // With the receiver class from the send facts, the SDK table's setter
@@ -2012,12 +2215,18 @@ fn mangled_value_arguments_spell_their_swift_path() {
     // An enum case's constructor witness (`...FWC`, an application-module
     // synthetic name) used as a call argument: the enum's case reference.
     assert_eq!(
-        rewrite_expression("_s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC", &facts),
+        rewrite_expression(
+            "_s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC",
+            &facts
+        ),
         "DispatchQoS.QoSClass.userInitiated"
     );
     // An application module keeps its type path without the module column.
     assert_eq!(
-        rewrite_expression("_s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC", &facts),
+        rewrite_expression(
+            "_s10FixtureApp0A3QoSV0C6SClassO13userInitiatedyA2EmFWC",
+            &facts
+        ),
         "FixtureQoS.QoSClass.userInitiated"
     );
     // The `_$s` spelling was reconstructed from the printed `_s` name.
@@ -2049,10 +2258,7 @@ fn mangled_value_arguments_spell_their_swift_path() {
         "FixtureQoS.QoSClass.userInitiated"
     );
     assert_eq!(
-        rewrite_expression(
-            &format!("(v6.field_68)(v7, {flat}, v5)"),
-            &facts
-        ),
+        rewrite_expression(&format!("(v6.field_68)(v7, {flat}, v5)"), &facts),
         "v6.field_68(v7, FixtureQoS.QoSClass.userInitiated, v5)"
     );
     // A malformed flattened identifier stays as printed.
@@ -2099,19 +2305,31 @@ fn pure_expression_statements_and_self_assignments_are_dropped() {
     ];
     let texts = rewrite_lines(lines, &facts, 7);
     assert!(
-        !texts.iter().any(|text| text.contains("OS_dispatch_queue.self")),
+        !texts
+            .iter()
+            .any(|text| text.contains("OS_dispatch_queue.self")),
         "{texts:?}"
     );
     assert!(
-        !texts.iter().any(|text| text.contains("DispatchQoS.unspecified")),
+        !texts
+            .iter()
+            .any(|text| text.contains("DispatchQoS.unspecified")),
         "{texts:?}"
     );
     assert!(
-        !texts.iter().any(|text| text == "var_50.field_0 = var_50.field_0"),
+        !texts
+            .iter()
+            .any(|text| text == "var_50.field_0 = var_50.field_0"),
         "{texts:?}"
     );
-    assert!(texts.iter().any(|text| text == "Self.refresh()"), "{texts:?}");
-    assert!(texts.iter().any(|text| text == "v1.description"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "Self.refresh()"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "v1.description"),
+        "{texts:?}"
+    );
     assert!(
         texts.iter().any(|text| text == "var_50.field_0 = 0x10"),
         "{texts:?}"
@@ -2255,7 +2473,10 @@ fn hoisted_self_offset_store_is_inlined() {
         origins.single(instruction);
     }
     let mut lines = vec![
-        source_line("func AppDelegate.demoMethod() {", &[("func", TokenKind::Keyword, o(0))]),
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("func", TokenKind::Keyword, o(0))],
+        ),
         source_line(
             "    let v9 = self.didDrag",
             &[("v9", TokenKind::Local, o(1))],
@@ -2264,7 +2485,10 @@ fn hoisted_self_offset_store_is_inlined() {
             "    (self + v9).pointee = 0",
             &[("v9", TokenKind::Local, o(2))],
         ),
-        source_line("    let v3 = self.lastScrollPageTime", &[("v3", TokenKind::Local, o(3))]),
+        source_line(
+            "    let v3 = self.lastScrollPageTime",
+            &[("v3", TokenKind::Local, o(3))],
+        ),
         source_line(
             "    let v4 = __float_bits(/*xmm0*/ v2, src=(self + v3).pointee)",
             &[("v3", TokenKind::Local, o(4))],
@@ -2272,8 +2496,14 @@ fn hoisted_self_offset_store_is_inlined() {
         source_line("}", &[("}", TokenKind::Punct, o(5))]),
     ];
     inline_self_offset_stores(&mut lines, &mut origins);
-    let texts: Vec<String> = lines.iter().map(|line| line.text.trim().to_owned()).collect();
-    assert!(texts.iter().any(|text| text == "self.didDrag = 0"), "{texts:?}");
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|line| line.text.trim().to_owned())
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "self.didDrag = 0"),
+        "{texts:?}"
+    );
     assert!(!texts.iter().any(|text| text.contains("v9")), "{texts:?}");
     // The read through the same hoisted offset is the field too; the
     // binding drops once nothing names it.
@@ -2304,14 +2534,22 @@ fn hoisted_self_offset_store_is_inlined() {
         origins.single(instruction);
     }
     let mut lines = vec![
-        source_line("func AppDelegate.demoMethod() {", &[("func", TokenKind::Keyword, o(0))]),
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("func", TokenKind::Keyword, o(0))],
+        ),
         source_line("    var v1 = self.totalPages", &[]),
         source_line("    if Int64((self + v1).pointee) < 2 { return }", &[]),
     ];
     inline_self_offset_stores(&mut lines, &mut origins);
-    let texts: Vec<String> = lines.iter().map(|line| line.text.trim().to_owned()).collect();
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|line| line.text.trim().to_owned())
+        .collect();
     assert!(
-        texts.iter().any(|text| text == "if Int64((self + v1).pointee) < 2 { return }"),
+        texts
+            .iter()
+            .any(|text| text == "if Int64((self + v1).pointee) < 2 { return }"),
         "{texts:?}"
     );
     // A binding still named by another line after the fold is kept.
@@ -2320,15 +2558,31 @@ fn hoisted_self_offset_store_is_inlined() {
         origins.single(instruction);
     }
     let mut lines = vec![
-        source_line("func AppDelegate.demoMethod() {", &[("func", TokenKind::Keyword, o(0))]),
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("func", TokenKind::Keyword, o(0))],
+        ),
         source_line("    let v3 = self.lastScrollPageTime", &[]),
         source_line("    (self + v3).pointee = var_28", &[]),
         source_line("    let v4 = v3", &[]),
     ];
     inline_self_offset_stores(&mut lines, &mut origins);
-    let texts: Vec<String> = lines.iter().map(|line| line.text.trim().to_owned()).collect();
-    assert!(texts.iter().any(|text| text == "self.lastScrollPageTime = var_28"), "{texts:?}");
-    assert!(texts.iter().any(|text| text == "let v3 = self.lastScrollPageTime"), "{texts:?}");
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|line| line.text.trim().to_owned())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "self.lastScrollPageTime = var_28"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "let v3 = self.lastScrollPageTime"),
+        "{texts:?}"
+    );
     assert!(texts.iter().any(|text| text == "let v4 = v3"), "{texts:?}");
 }
 
@@ -2430,13 +2684,20 @@ fn bare_stack_probe_statements_are_dropped_with_origins_kept() {
     }
     let out = rewrite_all(&lines, 0, &facts, &mut origins, 6).expect("rewritten");
     let texts: Vec<String> = out.iter().map(|line| line.text.trim().to_owned()).collect();
-    assert!(!texts.iter().any(|text| text == "__chkstk_darwin(v1)"), "{texts:?}");
     assert!(
-        !texts.iter().any(|text| text.starts_with("__chkstk_darwin(Swift.")),
+        !texts.iter().any(|text| text == "__chkstk_darwin(v1)"),
         "{texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text == "let v2 = __chkstk_darwin()"),
+        !texts
+            .iter()
+            .any(|text| text.starts_with("__chkstk_darwin(Swift.")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "let v2 = __chkstk_darwin()"),
         "{texts:?}"
     );
     assert!(
@@ -2567,7 +2828,10 @@ fn floating_point_lane_local_ternary_is_wrapped() {
     }
     let out = rewrite_all(&lines, 0, &facts, &mut origins, 5).expect("rewritten");
     let texts: Vec<String> = out.iter().map(|line| line.text.trim().to_owned()).collect();
-    assert!(texts.iter().any(|text| text == "var v4: Double"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "var v4: Double"),
+        "{texts:?}"
+    );
     assert!(
         texts
             .iter()
@@ -2613,7 +2877,10 @@ fn floating_point_lane_local_ternary_is_wrapped() {
             .any(|text| text == "v4 = (v1 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000"),
         "{texts:?}"
     );
-    assert!(texts.iter().any(|text| text == "var v4: UInt128"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "var v4: UInt128"),
+        "{texts:?}"
+    );
 
     // A lane-marked local whose definition is not a bit pattern keeps its
     // label and definition.
@@ -2627,11 +2894,15 @@ fn floating_point_lane_local_ternary_is_wrapped() {
     ];
     let texts = rewrite_lines(lines, &facts, 5);
     assert!(
-        texts.iter().any(|text| text == "let v93 = NSFontWeightRegular"),
+        texts
+            .iter()
+            .any(|text| text == "let v93 = NSFontWeightRegular"),
         "{texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text == "Self.weight(/*double*/ v93)"),
+        texts
+            .iter()
+            .any(|text| text == "Self.weight(/*double*/ v93)"),
         "{texts:?}"
     );
 
@@ -2659,7 +2930,10 @@ fn floating_point_lane_local_ternary_is_wrapped() {
             .any(|text| text == "Self.animateIconScale(/*xmm0*/ v4)"),
         "{texts:?}"
     );
-    assert!(texts.iter().any(|text| text == "var v4: UInt128"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "var v4: UInt128"),
+        "{texts:?}"
+    );
 
     // A local with a non-lane use is not claimed floating-point.
     let lines = vec![
@@ -2676,7 +2950,10 @@ fn floating_point_lane_local_ternary_is_wrapped() {
         source_line("    foo(v4);", &[]),
     ];
     let texts = rewrite_lines(lines, &facts, 5);
-    assert!(texts.iter().any(|text| text == "var v4: UInt128"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "var v4: UInt128"),
+        "{texts:?}"
+    );
     assert!(
         texts
             .iter()
@@ -2713,7 +2990,10 @@ fn self_copy_aliases_spell_self_and_drop_dead_bindings() {
             ),
             &[("direct_field_offset_for_", TokenKind::Global, o(2))],
         ),
-        source_line("    v14.target = v13;", &[("target", TokenKind::Field, o(3))]),
+        source_line(
+            "    v14.target = v13;",
+            &[("target", TokenKind::Field, o(3))],
+        ),
         source_line("    return 0;", &[("return", TokenKind::Keyword, o(4))]),
         source_line("}", &[("}", TokenKind::Punct, o(5))]),
     ];
@@ -2822,9 +3102,7 @@ fn witness_table_call_drops_its_self_donor_argument() {
     // A first argument that is a different table is kept.
     assert_eq!(
         rewrite_expression(
-            &format!(
-                "{accessor}(&protocol_witness_table_for_Swift_Int_Swift_Encodable_in_Swift)"
-            ),
+            &format!("{accessor}(&protocol_witness_table_for_Swift_Int_Swift_Encodable_in_Swift)"),
             &facts
         ),
         "Set<String>.witnessTable(&Int.witnessTable)"
@@ -2863,7 +3141,10 @@ fn word_site_counting_skips_literals_and_comments() {
         Some("f(\"v1\", v2)")
     );
     assert_eq!(count_word_sites("v10 = v1", "v1"), 1);
-    assert_eq!(replace_word_sites("v10 = v1", "v1", "v2").as_deref(), Some("v10 = v2"));
+    assert_eq!(
+        replace_word_sites("v10 = v1", "v1", "v2").as_deref(),
+        Some("v10 = v2")
+    );
 }
 
 #[test]
@@ -2898,11 +3179,20 @@ fn alias_bindings_fold_adjacent_and_dead_ones_with_origins_kept() {
         ),
         // The alias is the next line's assignment target: not substituted.
         source_line("    uint64_t v9 = v1;", &[("v9", TokenKind::Local, o(7))]),
-        source_line("    v9 = consume2(v1);", &[("consume2", TokenKind::Function, o(8))]),
+        source_line(
+            "    v9 = consume2(v1);",
+            &[("consume2", TokenKind::Function, o(8))],
+        ),
         // Non-adjacent single use: the alias stays.
         source_line("    uint64_t v7 = v3;", &[("v7", TokenKind::Local, o(9))]),
-        source_line("    sideEffect();", &[("sideEffect", TokenKind::Function, o(10))]),
-        source_line("    uint64_t v8 = take(v7);", &[("take", TokenKind::Function, o(11))]),
+        source_line(
+            "    sideEffect();",
+            &[("sideEffect", TokenKind::Function, o(10))],
+        ),
+        source_line(
+            "    uint64_t v8 = take(v7);",
+            &[("take", TokenKind::Function, o(11))],
+        ),
         source_line("}", &[]),
     ];
     let mut out = decompilation(lines);
@@ -2955,7 +3245,7 @@ fn float_lane_named_argument_label_keeps_tight_spacing() {
             "__x86_float_bits64_compare_unordered__flags(xmm1=/*double*/ 0x3fd1eb851eb851ec, src=UInt64(v4))",
             &facts
         ),
-        "__x86_float_bits64_compare_unordered__flags(xmm1=0.28, src=UInt64(v4))"
+        "floatCompareUnorderedFlags(0.28, UInt64(v4))"
     );
     assert_eq!(
         wrap_float_lane_literals(
@@ -3031,7 +3321,10 @@ fn slot_metatype_store_folds_into_a_later_receiver_call() {
         source_line("func AppDelegate.demoMethod() {", &[]),
         source_line("    (rsp - 0x68).pointee = NSLayoutConstraint.self", &[]),
         source_line("    if v1 == 0 {", &[]),
-        source_line("        (rsp - 0x68).pointee.activate(constraints: v261)", &[]),
+        source_line(
+            "        (rsp - 0x68).pointee.activate(constraints: v261)",
+            &[],
+        ),
         source_line("    }", &[]),
         source_line("}", &[]),
     ];
@@ -3041,9 +3334,14 @@ fn slot_metatype_store_folds_into_a_later_receiver_call() {
     }
     fold_slot_metatype_receivers(&mut nested, &mut origins);
     assert!(
-        nested.iter().any(|line| line.text.trim() == "(rsp - 0x68).pointee = NSLayoutConstraint.self"),
+        nested
+            .iter()
+            .any(|line| line.text.trim() == "(rsp - 0x68).pointee = NSLayoutConstraint.self"),
         "{:?}",
-        nested.iter().map(|line| line.text.as_str()).collect::<Vec<_>>()
+        nested
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
     );
     let mut non_metatype = vec![
         source_line("func AppDelegate.demoMethod() {", &[]),
@@ -3080,7 +3378,10 @@ fn header_unknown_parameters_and_sdk_type_names() {
     let readable = readable_entry("FixturePanel_open").expect("readable entry");
     assert_eq!(
         swift_parameters(&readable.symbol, &["rdi".to_owned(), "rsi".to_owned()]),
-        vec!["_ arg0: /* unknown */".to_owned(), "_ arg1: /* unknown */".to_owned()]
+        vec![
+            "_ arg0: /* unknown */".to_owned(),
+            "_ arg1: /* unknown */".to_owned()
+        ]
     );
     // Module-qualified SDK types are spelled unqualified in the header
     // (`CoreGraphics.CGFloat` → `CGFloat`, `Foundation.URL` → `URL`,
@@ -3126,11 +3427,7 @@ fn header_unknown_parameters_and_sdk_type_names() {
     origins.single(0);
     let line = source_line(
         "uint64_t FixtureImageView_applyImage(uint64_t rdi, uint64_t rsi) {",
-        &[(
-            "FixtureImageView_applyImage",
-            TokenKind::Function,
-            1,
-        )],
+        &[("FixtureImageView_applyImage", TokenKind::Function, 1)],
     );
     let header = swift_header(&line, &facts, &mut origins, 1);
     assert_eq!(
@@ -3167,7 +3464,6 @@ fn header_unknown_parameters_and_sdk_type_names() {
         ]
     );
 }
-
 
 #[test]
 fn swift_protocol_names_keep_their_module_in_headers() {
@@ -3208,7 +3504,10 @@ fn swift_protocol_names_keep_their_module_in_headers() {
             "value: Int".to_owned()
         ]
     );
-    assert_eq!(swift_result(&symbol).as_deref(), Some("Result<String, Error>"));
+    assert_eq!(
+        swift_result(&symbol).as_deref(),
+        Some("Result<String, Error>")
+    );
 }
 
 #[test]
@@ -3216,7 +3515,10 @@ fn shorten_sdk_type_names_keeps_swift_on_non_value_types() {
     // Foundation and framework modules still drop their qualification.
     assert_eq!(shorten_sdk_type_names("Foundation.URL"), "URL");
     assert_eq!(shorten_sdk_type_names("CoreGraphics.CGFloat"), "CGFloat");
-    assert_eq!(shorten_sdk_type_names("Swift.Array<Foundation.URL>"), "Array<URL>");
+    assert_eq!(
+        shorten_sdk_type_names("Swift.Array<Foundation.URL>"),
+        "Array<URL>"
+    );
     // Standard library value and collection types drop `Swift.`.
     for (qualified, short) in [
         ("Swift.Int", "Int"),
@@ -3228,10 +3530,16 @@ fn shorten_sdk_type_names_keeps_swift_on_non_value_types() {
         ("Swift.Character", "Character"),
         ("Swift.Substring", "Substring"),
         ("Swift.Array<Swift.Int>", "Array<Int>"),
-        ("Swift.Dictionary<Swift.String, Swift.Int>", "Dictionary<String, Int>"),
+        (
+            "Swift.Dictionary<Swift.String, Swift.Int>",
+            "Dictionary<String, Int>",
+        ),
         ("Swift.Set<Swift.String>", "Set<String>"),
         ("Swift.Optional<Swift.Int>", "Optional<Int>"),
-        ("Swift.Result<Swift.String, Swift.Error>", "Result<String, Error>"),
+        (
+            "Swift.Result<Swift.String, Swift.Error>",
+            "Result<String, Error>",
+        ),
         ("Swift.Void", "Void"),
         ("Swift.AnyObject", "AnyObject"),
         ("Swift.AnyHashable", "AnyHashable"),
@@ -3255,7 +3563,10 @@ fn shorten_sdk_type_names_keeps_swift_on_non_value_types() {
         assert_eq!(shorten_sdk_type_names(kept), kept, "{kept}");
     }
     // An application-module qualification is never stripped.
-    assert_eq!(shorten_sdk_type_names("FixtureApp.AppItem"), "FixtureApp.AppItem");
+    assert_eq!(
+        shorten_sdk_type_names("FixtureApp.AppItem"),
+        "FixtureApp.AppItem"
+    );
     // The header of a throwing `encode(to:)` keeps `Swift.Encoder`.
     let symbol = SwiftSymbol {
         kind: SwiftNameKind::Function,
@@ -3315,9 +3626,7 @@ fn struct_typed_sends_reorder_float_arguments_and_group_the_pair() {
     // nor the point dropped.
     assert_eq!(
         render_send("objc_msgSend", "r13, \"convertPoint:fromView:\", 0", &facts).as_deref(),
-        Some(
-            "self.convert(point: /* arguments not recovered */, fromView: 0)"
-        )
+        Some("self.convert(point: /* arguments not recovered */, fromView: 0)")
     );
     // No arguments recovered at all keeps both labels marked.
     assert_eq!(
@@ -3394,7 +3703,9 @@ fn scalar_float_parameters_follow_the_declared_order() {
         params_known: false,
     };
     let mut class_facts = facts(&factory);
-    class_facts.class_vars.insert("v1".to_owned(), "NSFont".to_owned());
+    class_facts
+        .class_vars
+        .insert("v1".to_owned(), "NSFont".to_owned());
     class_facts.send_facts = vec![send_fact("systemFontOfSize:weight:", Some("NSFont"), true)];
     assert_eq!(
         render_send(
@@ -3413,7 +3724,9 @@ fn struct_typed_property_setters_group_the_pair() {
     // type `CGPoint`, passed in two XMM registers.
     let entry = fixture_entry();
     let mut facts = facts(&entry);
-    facts.instance_vars.insert("v1".to_owned(), "CALayer".to_owned());
+    facts
+        .instance_vars
+        .insert("v1".to_owned(), "CALayer".to_owned());
     facts.send_facts = vec![send_fact("setAnchorPoint:", Some("CALayer"), false)];
     assert_eq!(
         render_send(
@@ -3426,7 +3739,12 @@ fn struct_typed_property_setters_group_the_pair() {
     );
     // One float half only: the other half keeps the marker.
     assert_eq!(
-        render_send("objc_msgSend", "v1, \"setAnchorPoint:\", /*xmm0*/ v2", &facts).as_deref(),
+        render_send(
+            "objc_msgSend",
+            "v1, \"setAnchorPoint:\", /*xmm0*/ v2",
+            &facts
+        )
+        .as_deref(),
         Some("v1.anchorPoint = CGPoint(x: /*xmm0*/ v2, y: /* arguments not recovered */)")
     );
     // A pointer-typed struct slot (`-[NSView setFrameOrigin:]`, an `NSPoint`
@@ -3446,8 +3764,12 @@ fn unknown_selector_arguments_are_not_reordered() {
     let entry = fixture_entry();
     let unknown = facts_unknown(&entry);
     assert_eq!(
-        render_send("objc_msgSend", "v1, \"frobnicate:fromView:\", 0, /*xmm0*/ v2", &unknown)
-            .as_deref(),
+        render_send(
+            "objc_msgSend",
+            "v1, \"frobnicate:fromView:\", 0, /*xmm0*/ v2",
+            &unknown
+        )
+        .as_deref(),
         Some("v1.frobnicate(0, fromView: /*xmm0*/ v2)")
     );
     // A selector with integer parameters only keeps the printed order.
@@ -3527,8 +3849,12 @@ fn unresolved_class_send_uses_the_selector_table_declaration() {
     );
     // A selector no SDK row declares keeps the printed order.
     assert_eq!(
-        render_send("objc_msgSend", "v1, \"frobnicate:fromView:\", 0, /*xmm0*/ v2", &facts)
-            .as_deref(),
+        render_send(
+            "objc_msgSend",
+            "v1, \"frobnicate:fromView:\", 0, /*xmm0*/ v2",
+            &facts
+        )
+        .as_deref(),
         Some("v1.frobnicate(0, fromView: /*xmm0*/ v2)")
     );
 }
@@ -3562,4 +3888,482 @@ fn declaration_types_classify_floating_and_struct_parameters() {
     assert_eq!(swift_struct_type("NSPoint"), Some("CGPoint"));
     assert_eq!(swift_struct_type("NSSize"), Some("CGSize"));
     assert_eq!(swift_struct_type("NSRange"), None);
+}
+
+#[test]
+fn small_string_word_assignments_fold_into_the_bridge_call() {
+    // Swift small-string immediates: synthetic fixture texts "Fixture"
+    // (low text word + high flags word, 0xe0 | 7) and "Setup" (0xe0 | 5).
+    const FIXTURE_LOW: &str = "0x0065727574786946";
+    const FIXTURE_HIGH: &str = "0xe700000000000000";
+    const SETUP_LOW: &str = "0x0000007075746553";
+    const SETUP_HIGH: &str = "0xe500000000000000";
+    assert_eq!(
+        small_string_pair(0x0065_7275_7478_6946, 0xe700_0000_0000_0000).as_deref(),
+        Some("Fixture")
+    );
+    assert_eq!(
+        small_string_pair(0x0000_0070_7574_6553, 0xe500_0000_0000_0000).as_deref(),
+        Some("Setup")
+    );
+    // Straight-line pair immediately before the bridge call: the text
+    // word's argument position becomes the literal, the flags word keeps
+    // its position, the bridge collapses to the literal alone, and both
+    // assignment lines drop.
+    let mut origins = OriginTable::new();
+    for instruction in 0..4 {
+        origins.single(instruction);
+    }
+    let o = |instruction: u32| instruction + 1;
+    let mut lines = vec![
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            &format!("    v111 = {FIXTURE_HIGH}"),
+            &[("v111", TokenKind::Local, o(1))],
+        ),
+        source_line(
+            &format!("    v112 = {FIXTURE_LOW}"),
+            &[("v112", TokenKind::Local, o(2))],
+        ),
+        source_line(
+            "    let v113 = String._bridgeToObjectiveC(v112, v111, self)",
+            &[("bridgeToObjectiveC", TokenKind::Function, o(3))],
+        ),
+        source_line("}", &[]),
+    ];
+    fold_small_string_words(&mut lines, &mut origins);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod() {",
+            "let v113 = \"Fixture\"",
+            "}",
+        ],
+        "{texts:?}"
+    );
+    // Every instruction the dropped lines cited stays cited through the
+    // fold.
+    let mut cited = vec![false; 4];
+    for token in lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    assert_eq!(cited, vec![true, true, true, true]);
+    // Negative cases: a pair whose flags word is not a small-string tag
+    // (`0x0000000000000000`: kind `0x00`, not text), a single word literal
+    // next to a call that takes it with another argument, and a variable
+    // used as `(vHigh, vLow)` in reverse order stay untouched.
+    let unchanged = |high: &str, low: &str, call: &str| {
+        let mut origins = OriginTable::new();
+        for instruction in 0..4 {
+            origins.single(instruction);
+        }
+        let mut lines = vec![
+            source_line(
+                "func AppDelegate.demoMethod() {",
+                &[("demoMethod", TokenKind::Function, o(0))],
+            ),
+            source_line(
+                &format!("    v111 = {high}"),
+                &[("v111", TokenKind::Local, o(1))],
+            ),
+            source_line(
+                &format!("    v112 = {low}"),
+                &[("v112", TokenKind::Local, o(2))],
+            ),
+            source_line(call, &[("bridgeToObjectiveC", TokenKind::Function, o(3))]),
+            source_line("}", &[]),
+        ];
+        let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        fold_small_string_words(&mut lines, &mut origins);
+        let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        assert_eq!(after, before, "{high} {low} {call}");
+    };
+    // Not a small string (high byte 0x00: not graphic ASCII nor UTF-8).
+    unchanged(
+        "0x0000000000000000",
+        FIXTURE_LOW,
+        "    let v113 = String._bridgeToObjectiveC(v112, v111, self)",
+    );
+    // No trailing suffix either: still not a decodable pair.
+    unchanged(
+        "0x0000000000000000",
+        "0x0000000000000000",
+        "    let v113 = String._bridgeToObjectiveC(v112, v111)",
+    );
+    // A lone word assignment feeding a two-argument call is not a pair.
+    let unchanged_single = |value: &str| {
+        let mut origins = OriginTable::new();
+        for instruction in 0..3 {
+            origins.single(instruction);
+        }
+        let mut lines = vec![
+            source_line(
+                "func AppDelegate.demoMethod() {",
+                &[("demoMethod", TokenKind::Function, o(0))],
+            ),
+            source_line(
+                &format!("    v112 = {value}"),
+                &[("v112", TokenKind::Local, o(1))],
+            ),
+            source_line(
+                "    let v113 = String._bridgeToObjectiveC(v112, v111, self)",
+                &[("bridgeToObjectiveC", TokenKind::Function, o(2))],
+            ),
+            source_line("}", &[]),
+        ];
+        let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        fold_small_string_words(&mut lines, &mut origins);
+        let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        assert_eq!(after, before, "{value}");
+    };
+    unchanged_single(FIXTURE_LOW);
+    // The pair passed in reverse order `(vHigh, vLow)` is not String's
+    // two-word storage order.
+    unchanged(
+        FIXTURE_HIGH,
+        FIXTURE_LOW,
+        "    let v113 = String._bridgeToObjectiveC(v111, v112, self)",
+    );
+}
+
+#[test]
+fn small_string_word_pairs_in_branch_chains_fold_branch_by_branch() {
+    const FIXTURE_LOW: &str = "0x0065727574786946";
+    const FIXTURE_HIGH: &str = "0xe700000000000000";
+    const SETUP_LOW: &str = "0x0000007075746553";
+    const SETUP_HIGH: &str = "0xe500000000000000";
+    let o = |instruction: u32| instruction + 1;
+    let build = || {
+        let mut origins = OriginTable::new();
+        for instruction in 0..11 {
+            origins.single(instruction);
+        }
+        let lines = vec![
+            source_line(
+                "func AppDelegate.demoMethod() {",
+                &[("demoMethod", TokenKind::Function, o(0))],
+            ),
+            source_line(
+                "    var v111, v112, v115: UInt64",
+                &[("v111", TokenKind::Local, o(1))],
+            ),
+            source_line("    if v110 == 0 {", &[("v110", TokenKind::Local, o(2))]),
+            source_line(
+                &format!("        v111 = {FIXTURE_HIGH}"),
+                &[("v111", TokenKind::Local, o(3))],
+            ),
+            source_line(
+                &format!("        v112 = {FIXTURE_LOW}"),
+                &[("v112", TokenKind::Local, o(4))],
+            ),
+            source_line("    } else {", &[]),
+            source_line(
+                &format!("        v111 = {SETUP_HIGH}"),
+                &[("v111", TokenKind::Local, o(5))],
+            ),
+            source_line(
+                &format!("        v112 = {SETUP_LOW}"),
+                &[("v112", TokenKind::Local, o(6))],
+            ),
+            source_line("    }", &[]),
+            source_line(
+                "    let v113 = String._bridgeToObjectiveC(v112, v111, self)",
+                &[("v113", TokenKind::Local, o(7))],
+            ),
+            source_line("    v115 = 0", &[("v115", TokenKind::Local, o(8))]),
+            source_line("}", &[]),
+        ];
+        (origins, lines)
+    };
+    let (mut origins, mut lines) = build();
+    fold_small_string_words(&mut lines, &mut origins);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod() {",
+            "var v115: UInt64",
+            "var v112: String",
+            "if v110 == 0 {",
+            "v112 = \"Fixture\"",
+            "} else {",
+            "v112 = \"Setup\"",
+            "}",
+            "let v113 = String._bridgeToObjectiveC(v112, self)",
+            "v115 = 0",
+            "}",
+        ],
+        "{texts:?}"
+    );
+    // The rewritten bridge no longer names the high word; every origin of
+    // the dropped lines stays cited.
+    let mut cited = vec![false; 9];
+    for token in lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    assert_eq!(cited, vec![true; 9]);
+    // A pair whose second branch does not decode is left untouched.
+    let (mut origins, mut lines) = build();
+    lines[6].text = "        v111 = 0x0000000000000000".to_owned();
+    let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    fold_small_string_words(&mut lines, &mut origins);
+    let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    assert_eq!(after, before);
+    // A variable also read elsewhere is not folded.
+    let (mut origins, mut lines) = build();
+    lines.insert(
+        10,
+        source_line(
+            "    let v114 = v112 + 1",
+            &[("v112", TokenKind::Local, o(9))],
+        ),
+    );
+    let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    fold_small_string_words(&mut lines, &mut origins);
+    let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    assert_eq!(after, before);
+    // An AArch64-ordered pair (flags word assigned first, text word
+    // second) folds too.
+    let mut origins = OriginTable::new();
+    for instruction in 0..5 {
+        origins.single(instruction);
+    }
+    let mut lines = vec![
+        source_line(
+            "func AppDelegate.demoMethod() {",
+            &[("demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            &format!("    v117 = {FIXTURE_HIGH}"),
+            &[("v117", TokenKind::Local, o(1))],
+        ),
+        source_line(
+            &format!("    v118 = {FIXTURE_LOW}"),
+            &[("v118", TokenKind::Local, o(2))],
+        ),
+        source_line(
+            "    let v119 = String._bridgeToObjectiveC(v118, v117)",
+            &[("v119", TokenKind::Local, o(3))],
+        ),
+        source_line("}", &[]),
+    ];
+    fold_small_string_words(&mut lines, &mut origins);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod() {",
+            "let v119 = \"Fixture\"",
+            "}",
+        ],
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn scalar_float_helpers_take_readable_spellings() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let rewrite = |text: &str| rewrite_expression(text, &facts);
+    // x86 arithmetic: the instruction's operands, left then `src`.
+    assert_eq!(
+        rewrite("__x86_float_bits64_subtract__xmm2(xmm2=v2, src=self.lastScrollPageTime)"),
+        "v2 - self.lastScrollPageTime"
+    );
+    assert_eq!(
+        rewrite("__x86_float_bits64_add__xmm0(xmm0=result_xmm0, src=self.accumulatedDeltaX)"),
+        "result_xmm0 + self.accumulatedDeltaX"
+    );
+    assert_eq!(
+        rewrite("__x86_float_bits64_multiply__xmm1(xmm1=v28, src=UInt64(v29))"),
+        "v28 * UInt64(v29)"
+    );
+    assert_eq!(
+        rewrite("__x86_float_bits64_divide__xmm0(xmm0=v27, src=v29)"),
+        "v27 / v29"
+    );
+    // A compound operand cannot stand unparenthesised: the call form
+    // keeps both operands and the operation.
+    assert_eq!(
+        rewrite("__x86_float_bits64_add__xmm0(xmm0=v4, src=v5 == 0 ? 1.0 : 2.0)"),
+        "floatAdd(v4, v5 == 0 ? 1.0 : 2.0)"
+    );
+    assert_eq!(
+        rewrite("__x86_float_bits64_subtract__xmm0(xmm0=v4, src=UInt64(v5) + 1)"),
+        "floatSubtract(v4, UInt64(v5) + 1)"
+    );
+    // x86 unordered/ordered comparisons keep both operand order and the
+    // orderedness rule; the flag tuple is the value.
+    assert_eq!(
+        rewrite("__x86_float_bits64_compare_unordered__flags(xmm1=0.28, src=UInt64(v4))"),
+        "floatCompareUnorderedFlags(0.28, UInt64(v4))"
+    );
+    assert_eq!(
+        rewrite(
+            "__x86_float_bits64_compare_unordered__flags(xmm2=g_10002000 ^ v13, src=UInt64(v14))"
+        ),
+        "floatCompareUnorderedFlags(g_10002000 ^ v13, UInt64(v14))"
+    );
+    assert_eq!(
+        rewrite(
+            "__x86_float_bits64_compare_ordered__flags(xmm0=result_xmm0, src=(rsp - 8 - 0x58).pointee)"
+        ),
+        "floatCompareOrderedFlags(result_xmm0, (rsp - 8 - 0x58).pointee)"
+    );
+    // x86 integer-to-float lane conversions name the conversion.
+    assert_eq!(
+        rewrite("__x86_float_bits64_integer_bits64_from_signed__xmm0(xmm0=0, src=self.rows)"),
+        "doubleFromSignedInt64(self.rows)"
+    );
+    assert_eq!(
+        rewrite(
+            "__x86_float_bits64_integer_bits32_from_signed__xmm0(xmm0=result_xmm0, src=(rsp - 8 - 0x38).pointee)"
+        ),
+        "doubleFromSignedInt32((rsp - 8 - 0x38).pointee)"
+    );
+    // AArch64 arithmetic with its `src1`/`src2` order; a negative literal
+    // second operand is parenthesised, never `-` `-`.
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_subtract__v0(src1=v1, src2=v2.pointee)"),
+        "v1 - v2.pointee"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_add__v0(src1=UInt128(UInt64(v9)), src2=-24.0)"),
+        "UInt128(UInt64(v9)) + (-24.0)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_multiply__v14(src1=result_v0, src2=0.22)"),
+        "result_v0 * 0.22"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_divide__v12(src1=v27, src2=v29)"),
+        "v27 / v29"
+    );
+    // AArch64 min/max: the IEEE propagating form and the NaN-ignoring
+    // `_number` form stay distinct.
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_maximum__v0(src1=v25, src2=10.0)"),
+        "floatMax(v25, 10.0)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_minimum__v1(src1=v25, src2=10.0)"),
+        "floatMin(v25, 10.0)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_maximum_number__v0(src1=v25, src2=10.0)"),
+        "floatMaxNumber(v25, 10.0)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_minimum_number__v1(src1=v25, src2=10.0)"),
+        "floatMinNumber(v25, 10.0)"
+    );
+    // AArch64 unary abs/negate.
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_abs__v0(v0=result_v0)"),
+        "abs(result_v0)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_abs__v9(v0=result_v0, v9=UInt128(UInt64(v9)))"),
+        "abs(result_v0)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_negate__v2(v0=v15, v2=v13)"),
+        "-v15"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_negate__v2(v0=v15 != 0, v2=v13)"),
+        "floatNegate(v15 != 0)"
+    );
+    // AArch64 integer-to-float conversions.
+    assert_eq!(
+        rewrite(
+            "__aarch64_float_fixed_bits64_from_i64_frac0_fpcr__v0(fpcr=fpcr, v0=v51, x9=v33 - v43 * v42)"
+        ),
+        "doubleFromSignedInt64(v33 - v43 * v42)"
+    );
+    assert_eq!(
+        rewrite(
+            "__aarch64_float_fixed_bits64_from_u64_frac0_fpcr__v0(fpcr=fpcr, v0=result_v0, x25=(Int64(v5) < 0x400 ? v5 : 0x400))"
+        ),
+        "doubleFromUnsignedInt64((Int64(v5) < 0x400 ? v5 : 0x400))"
+    );
+    // `__float_` predicates keep the predicate and its operand order.
+    assert_eq!(
+        rewrite("__float_uge(UInt64(v3), 0.28)"),
+        "floatCompareUge(UInt64(v3), 0.28)"
+    );
+    assert_eq!(
+        rewrite("__float_olt(UInt64(UInt128(UInt64(v12))), UInt64(v40))"),
+        "floatCompareOlt(UInt64(UInt128(UInt64(v12))), UInt64(v40))"
+    );
+    // A non-identity control word, a missing operand, an unknown helper
+    // and the older register-set order stay as printed.
+    // An explicit control word keeps the call: the rounding state is
+    // part of the comparison, never dropped.
+    assert_eq!(
+        rewrite("__float_uge(UInt64(v3), 0.28, fpcr)"),
+        "__float_uge(UInt64(v3), 0.28, fpcr)"
+    );
+    assert_eq!(
+        rewrite("__float_uge(UInt64(v3), 0.28, arm_fpscr)"),
+        "__float_uge(UInt64(v3), 0.28, arm_fpscr)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_add__v0(src1=v1, src2=v2, fpcr=other)"),
+        "__aarch64_float_bits64_add__v0(src1=v1, src2=v2, fpcr=other)"
+    );
+    assert_eq!(
+        rewrite("__aarch64_float_bits64_add__v0(src1=v1)"),
+        "__aarch64_float_bits64_add__v0(src1=v1)"
+    );
+    assert_eq!(
+        rewrite("__x86_float_bits64_unknown__xmm0(xmm0=v1, src=v2)"),
+        "__x86_float_bits64_unknown__xmm0(xmm0=v1, src=v2)"
+    );
+    assert_eq!(
+        rewrite("__float_uge(fpcr, v0, v1)"),
+        "__float_uge(fpcr, v0, v1)"
+    );
+    // A nested helper call in an argument converts too; the infix result
+    // has top-level spaces, so the outer helper keeps its named call form
+    // instead of pasting an unparenthesised expression into `*`/`-`/`/`.
+    assert_eq!(
+        rewrite(
+            "__x86_float_bits64_add__xmm0(xmm0=v1, src=__x86_float_bits64_multiply__xmm1(xmm1=v2, src=v3))"
+        ),
+        "floatAdd(v1, v2 * v3)"
+    );
+    assert_eq!(
+        rewrite(
+            "__x86_float_bits64_subtract__xmm0(xmm0=v1, src=__x86_float_bits64_add__xmm1(xmm1=v2, src=v3))"
+        ),
+        "floatSubtract(v1, v2 + v3)"
+    );
+    // The legacy x86 max/min (constant lane) keeps its earlier spelling.
+    assert_eq!(
+        rewrite("__x86_float_bits64_maximum__xmm4(mxcsr=mxcsr, xmm4=0x3ff0000000000000, src=v4)"),
+        "max(1.0, v4)"
+    );
+    // A non-finite bit pattern, or a lane register that is not a constant,
+    // is not turned into `max`.
+    assert_eq!(
+        rewrite("__x86_float_bits64_maximum__xmm4(mxcsr=mxcsr, xmm4=0x7ff0000000000000, src=v4)"),
+        "__x86_float_bits64_maximum__xmm4(mxcsr=mxcsr, xmm4=0x7ff0000000000000, src=v4)"
+    );
+    assert_eq!(
+        rewrite("__x86_float_bits64_maximum__xmm4(mxcsr=mxcsr, xmm4=v3, src=v4)"),
+        "__x86_float_bits64_maximum__xmm4(mxcsr=mxcsr, xmm4=v3, src=v4)"
+    );
 }

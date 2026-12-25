@@ -69,7 +69,7 @@
 //! name as a Swift callable of an application module, or whose text has no
 //! C function header, is left untouched.
 
-use super::calls::{CalleeSource, CallTable, TableName};
+use super::calls::{CallTable, CalleeSource, TableName};
 use super::hir::Function as HirFunction;
 use super::objc_api;
 use super::objc_messages::{Receiver, sends};
@@ -106,7 +106,9 @@ fn rewrite(
     callees: &dyn CalleeSource,
     lines: &[SourceLine],
 ) -> Option<Vec<SourceLine>> {
-    let header_index = lines.iter().position(|line| is_function_header(&line.text))?;
+    let header_index = lines
+        .iter()
+        .position(|line| is_function_header(&line.text))?;
     let header_line = &lines[header_index];
     let (printed_name, params) = parse_c_header(&header_line.text)?;
     let entry = entry_of(callees, function, &printed_name)?;
@@ -116,11 +118,7 @@ fn rewrite(
     let mut working: Vec<SourceLine> = lines.to_vec();
     if !entry.raw.is_empty()
         && let Some(evidence) = super::swift_self_fields::evidence_with_lines(
-            function,
-            &entry.raw,
-            "",
-            callees,
-            &working,
+            function, &entry.raw, "", callees, &working,
         )
     {
         super::swift_self_fields::rewrite_lines(&mut working, &evidence);
@@ -133,8 +131,7 @@ fn rewrite(
     let self_copies = self_copies(&working, &self_spills);
     let import_vars = import_variables(&working, callees);
     let instance_vars = instance_variables(lines, callees);
-    let (param_decls, mut param_names) =
-        swift_parameter_mapping(&entry, &entry.symbol, &params);
+    let (param_decls, mut param_names) = swift_parameter_mapping(&entry, &entry.symbol, &params);
     // The self register names `self` in the body of a method (it is not a
     // parameter but the receiver).
     param_names
@@ -174,7 +171,13 @@ fn rewrite(
         raw_callees,
     };
     let mut origins = std::mem::take(&mut function.origins);
-    let mut result = rewrite_all(&working, header_index, &facts, &mut origins, function.insns.len() as u32);
+    let mut result = rewrite_all(
+        &working,
+        header_index,
+        &facts,
+        &mut origins,
+        function.insns.len() as u32,
+    );
     if let Some(lines) = result.as_mut() {
         inline_selector_slots(lines, &mut origins);
     }
@@ -282,7 +285,9 @@ impl Entry {
         // Only a specialization or stdlib symbol (`STs...`, `Says...`,
         // `SS...`): the demangled text or the mangling proves Swift.
         let payload = raw.trim_start_matches('_').strip_prefix('$')?;
-        let payload = payload.strip_prefix('s').or_else(|| payload.strip_prefix('S'))?;
+        let payload = payload
+            .strip_prefix('s')
+            .or_else(|| payload.strip_prefix('S'))?;
         let member = stdlib_raw_member(payload)?;
         let path = member.clone();
         Some(Self {
@@ -394,7 +399,11 @@ fn stdlib_raw_member(payload: &str) -> Option<String> {
 /// The function's entry. The Swift name layer answers the readable
 /// identifier (`AppDelegate_showPanel`); a raw spelling (`_$s...`) is used
 /// when the tables print one.
-fn entry_of(callees: &dyn CalleeSource, function: &HirFunction, printed_name: &str) -> Option<Entry> {
+fn entry_of(
+    callees: &dyn CalleeSource,
+    function: &HirFunction,
+    printed_name: &str,
+) -> Option<Entry> {
     // The raw symbol table spelling, when the source layer exposes it: it
     // carries the parameter labels and types the header prints.
     if let Some(raw) = callees.swift_raw_name(TableName::Function(function.entry))
@@ -445,7 +454,10 @@ fn readable_entry(shown: &str) -> Option<Entry> {
     if shown.is_empty() || shown.len() > 160 || !shown.contains('_') {
         return None;
     }
-    if !shown.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if !shown
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return None;
     }
     let columns: Vec<&str> = shown
@@ -475,9 +487,7 @@ fn readable_entry(shown: &str) -> Option<Entry> {
     } else if columns.len() >= 3 && is_member_column(columns[1]) && columns[1] != "closure" {
         let tail = closure_tail(2)?;
         // `Owner_method_closureN` or `Owner_method_closureN_forwarder/merged`
-        if columns.len() > 3
-            && !matches!(columns[3], "forwarder" | "merged")
-        {
+        if columns.len() > 3 && !matches!(columns[3], "forwarder" | "merged") {
             return None;
         }
         owned = format!("{}_{}", columns[1], tail);
@@ -557,13 +567,17 @@ fn field_of_printed(name: &str) -> Option<PrintedField> {
             let mut owner_end = 1;
             while owner_end < columns.len()
                 && columns[owner_end].starts_with(|c: char| c.is_ascii_uppercase())
-                && columns[owner_end].bytes().all(|b| b.is_ascii_alphanumeric())
+                && columns[owner_end]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric())
             {
                 owner_end += 1;
             }
             if owner_end < columns.len()
                 && columns[owner_end].starts_with(|c: char| c.is_ascii_lowercase())
-                && columns[owner_end].bytes().all(|b| b.is_ascii_alphanumeric())
+                && columns[owner_end]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric())
             {
                 let module = columns[0];
                 let owner = columns[1..owner_end].join("_");
@@ -770,7 +784,10 @@ fn self_spills(lines: &[SourceLine], register: &str) -> Vec<String> {
         }
         let lhs = lhs.trim();
         for prefix in ["*(uint64_t*)(", "*(uint64_t *)("] {
-            if let Some(inner) = lhs.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(')')) {
+            if let Some(inner) = lhs
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
                 let inner = inner.trim().to_owned();
                 if !inner.is_empty() && !out.contains(&inner) {
                     out.push(inner);
@@ -803,8 +820,8 @@ fn self_copies(lines: &[SourceLine], spills: &[String]) -> Vec<String> {
                 continue;
             };
             let rhs = rhs.trim().trim_end_matches(';').trim();
-            let from_self = spill_loads.iter().any(|load| load == rhs)
-                || names.iter().any(|name| name == rhs);
+            let from_self =
+                spill_loads.iter().any(|load| load == rhs) || names.iter().any(|name| name == rhs);
             if !from_self {
                 continue;
             }
@@ -957,7 +974,9 @@ fn selector_reference_globals(
                 let name = &text[index..end];
                 let valid = name.len() >= 8
                     && name.len() <= 18
-                    && !bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                    && !bytes
+                        .get(end)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
                 if valid
                     && let Ok(address) = u64::from_str_radix(&name[2..], 16)
                     && callees.objc_selector(address).is_some()
@@ -978,10 +997,7 @@ fn selector_reference_globals(
 /// callee source's raw symbol table (`swift_raw_name`) answers by address;
 /// only Swift manglings (`is_swift_symbol`) are kept. The first spelling of
 /// a printed name wins.
-fn callee_raw_names(
-    lines: &[SourceLine],
-    callees: &dyn CalleeSource,
-) -> BTreeMap<String, String> {
+fn callee_raw_names(lines: &[SourceLine], callees: &dyn CalleeSource) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for line in lines {
         for token in &line.tokens {
@@ -1045,7 +1061,9 @@ fn class_variables(lines: &[SourceLine]) -> BTreeMap<String, String> {
         if let Some((_, rest)) = rhs.split_once("/* ") {
             let class = rest.split(" */").next().unwrap_or("").trim();
             if !class.is_empty()
-                && class.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && class
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 && class.starts_with(|c: char| c.is_ascii_uppercase())
             {
                 out.insert(name.to_owned(), class.to_owned());
@@ -1099,7 +1117,9 @@ fn instance_variables(
                     let ty = field.field_type.trim();
                     let short = ty.rsplit('.').next().unwrap_or(ty).trim();
                     (short.starts_with(|c: char| c.is_ascii_uppercase())
-                        && short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        && short
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                     .then(|| short.to_owned())
                 })
         } else if let Some(args) = rhs
@@ -1384,30 +1404,30 @@ fn rewrite_all(
             let mut sends = facts.line_sends.borrow_mut();
             sends.clear();
             for candidates in printed_message_selectors(&line.text) {
-                let at = if candidates.is_empty() {
-                    facts
-                        .send_facts
-                        .iter()
-                        .enumerate()
-                        .position(|(i, _)| !used_facts[i])
-                } else {
-                    candidates
-                        .iter()
-                        .find_map(|selector| {
-                            facts
-                                .send_facts
-                                .iter()
-                                .enumerate()
-                                .position(|(i, fact)| !used_facts[i] && fact.selector == *selector)
-                        })
-                        .or_else(|| {
-                            candidates.iter().find_map(|selector| {
+                let at =
+                    if candidates.is_empty() {
+                        facts
+                            .send_facts
+                            .iter()
+                            .enumerate()
+                            .position(|(i, _)| !used_facts[i])
+                    } else {
+                        candidates
+                            .iter()
+                            .find_map(|selector| {
                                 facts.send_facts.iter().enumerate().position(|(i, fact)| {
-                                    !used_facts[i] && stub_selector_matches(&fact.selector, selector)
+                                    !used_facts[i] && fact.selector == *selector
                                 })
                             })
-                        })
-                };
+                            .or_else(|| {
+                                candidates.iter().find_map(|selector| {
+                                    facts.send_facts.iter().enumerate().position(|(i, fact)| {
+                                        !used_facts[i]
+                                            && stub_selector_matches(&fact.selector, selector)
+                                    })
+                                })
+                            })
+                    };
                 if let Some(at) = at {
                     used_facts[at] = true;
                     sends.push(facts.send_facts[at].clone());
@@ -1440,6 +1460,7 @@ fn rewrite_all(
     }
     flush_opaque(&mut out, &mut opaque_run, origins);
     wrap_float_lane_locals(&mut out, origins);
+    fold_small_string_words(&mut out, origins);
     drop_dead_self_aliases(&mut out, facts, origins);
     fold_allocated_initializers(&mut out, origins);
     inline_self_offset_stores(&mut out, origins);
@@ -1506,9 +1527,11 @@ fn fold_slot_metatype_receivers(lines: &mut Vec<SourceLine>, origins: &mut Origi
             // at the function's top level (a branch could skip the store).
             let control = |text: &str| {
                 let trimmed = text.trim_start();
-                ["if ", "else", "while ", "for ", "switch ", "case ", "do", "{", "}"]
-                    .iter()
-                    .any(|word| trimmed.starts_with(word))
+                [
+                    "if ", "else", "while ", "for ", "switch ", "case ", "do", "{", "}",
+                ]
+                .iter()
+                .any(|word| trimmed.starts_with(word))
                     || trimmed.starts_with("// goto")
                     || trimmed.starts_with("// L_")
             };
@@ -1626,6 +1649,489 @@ fn fold_metatype_self_receivers(lines: &mut Vec<SourceLine>, origins: &mut Origi
     }
 }
 
+/// Fold a Swift small-string immediate the emitter split into two 64-bit
+/// word assignments back into its string literal.
+///
+/// A small string is 16 bytes carried in two adjacent 64-bit words (`vLow
+/// = 0x<low>`, `vHigh = 0x<high>`; the little-endian bytes are the UTF-8
+/// text, the top byte of the high word holds the flags and length, see
+/// [`small_string_pair`]). The emitter prints each word as its own
+/// assignment — in straight-line code or in different branches of one
+/// `if`/`else if` chain — and the joined string is passed to a call such
+/// as `String._bridgeToObjectiveC` as `(vLow, vHigh[, ...])` — the text
+/// word first, the flags word second.
+///
+/// A pair qualifies when:
+/// * both word assignments are plain 64-bit hex literals, adjacent lines
+///   at the same block depth;
+/// * the pair decodes by [`small_string_pair`] (in assignment order, or
+///   reversed: the emitter is free to assign the high word first);
+/// * neither variable is mentioned anywhere else (its declaration line
+///   aside) than those assignments and one call whose first two arguments
+///   are exactly `(vLow, vHigh)`;
+/// * the assignments all target the same pair of variables (one pair per
+///   branch), and each variable's declaration, when present, is the
+///   emitter's plain `UInt64` `var` list (never another type).
+///
+/// Inside a branch chain, the low word's assignment becomes the literal
+/// (`vLow = "text"`), the high word's assignment is dropped (its origins
+/// move onto the low-word line), and the call passes `vLow` alone with the
+/// same trailing arguments (a literal argument keeps its residual argument
+/// position, unlike a call spelled from a full argument list). For a
+/// straight-line pair immediately before its call in the same block, the
+/// call takes the literal in the text word's argument position
+/// (`Name("text", vHigh, ...)`), keeping every later argument in its
+/// position, and `collapse_string_bridges` then turns a bridge whose first
+/// argument is the literal into the literal alone (`let v113 = "Fixture"`);
+/// both assignment lines are dropped (their origins move onto the call
+/// line). The declaration lines of the folded variables lose the folded
+/// names (the stale `UInt64` type goes with them). Every dropped line's
+/// origins move to the line it folds into (through [`add_dropped_origins`],
+/// like the other folding passes).
+fn fold_small_string_words(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    if lines.is_empty() {
+        return;
+    }
+    let mut depths: Vec<i32> = Vec::with_capacity(lines.len());
+    let mut depth = 0i32;
+    for line in lines.iter() {
+        depths.push(depth);
+        depth += brace_depth_delta(&line.text);
+    }
+    // Lines that declare named variables without an initializer
+    // (`var v111, v112: UInt64`): excluded from the mention count, since a
+    // declaration is not a use.
+    let declaration_lines: BTreeSet<usize> = (0..lines.len())
+        .filter(|&index| is_plain_declaration(&lines[index].text))
+        .collect();
+    // Candidate pairs: (low name, high name) → (low line, high line,
+    // decoded text) for each adjacent pair found.
+    let mut pairs: BTreeMap<(String, String), Vec<(usize, usize, String)>> = BTreeMap::new();
+    for index in 0..lines.len().saturating_sub(1) {
+        let Some((first, first_value)) = hex_word_assignment(&lines[index].text) else {
+            continue;
+        };
+        if depths[index + 1] != depths[index] {
+            continue;
+        }
+        let Some((second, second_value)) = hex_word_assignment(&lines[index + 1].text) else {
+            continue;
+        };
+        if second == first {
+            continue;
+        }
+        let decoded = if let Some(text) = small_string_pair(first_value, second_value) {
+            Some(((first.clone(), second.clone()), (index, index + 1), text))
+        } else {
+            small_string_pair(second_value, first_value)
+                .map(|text| ((second.clone(), first.clone()), (index + 1, index), text))
+        };
+        if let Some(((low, high), (low_line, high_line), text)) = decoded {
+            pairs
+                .entry((low, high))
+                .or_default()
+                .push((low_line, high_line, text));
+        }
+    }
+    // A pair set qualifies when both variables are mentioned nowhere but
+    // in their word assignments and one call taking `(low, high)` first,
+    // and the variables are not assigned outside these pairs.
+    let mut accepted: Vec<(String, String, Vec<(usize, usize, String)>, usize)> = Vec::new();
+    for ((low, high), entries) in &pairs {
+        let mut mentions_low: Vec<usize> = Vec::new();
+        let mut mentions_high: Vec<usize> = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if declaration_lines.contains(&index) {
+                continue;
+            }
+            if count_word_sites(&line.text, low) > 0 {
+                mentions_low.push(index);
+            }
+            if count_word_sites(&line.text, high) > 0 {
+                mentions_high.push(index);
+            }
+        }
+        let low_lines: BTreeSet<usize> = entries.iter().map(|&(low_line, _, _)| low_line).collect();
+        let high_lines: BTreeSet<usize> =
+            entries.iter().map(|&(_, high_line, _)| high_line).collect();
+        let low_outsides: Vec<usize> = mentions_low
+            .iter()
+            .copied()
+            .filter(|index| !low_lines.contains(index))
+            .collect();
+        let high_outsides: Vec<usize> = mentions_high
+            .iter()
+            .copied()
+            .filter(|index| !high_lines.contains(index))
+            .collect();
+        let ([use_line], [high_use]) = (low_outsides.as_slice(), high_outsides.as_slice()) else {
+            continue;
+        };
+        if use_line != high_use {
+            continue;
+        }
+        if bridge_string_pair_arguments(&lines[*use_line].text, low, high).is_none() {
+            continue;
+        }
+        // Each assignment line mentions only its own target variable.
+        let assignments_ok = entries.iter().all(|&(low_line, high_line, _)| {
+            count_word_sites(&lines[low_line].text, low) == 1
+                && count_word_sites(&lines[low_line].text, high) == 0
+                && count_word_sites(&lines[high_line].text, high) == 1
+                && count_word_sites(&lines[high_line].text, low) == 0
+        });
+        if !assignments_ok {
+            continue;
+        }
+        // The call line mentions each once: as its two string-word args.
+        let call_text = &lines[*use_line].text;
+        if count_word_sites(call_text, low) != 1 || count_word_sites(call_text, high) != 1 {
+            continue;
+        }
+        // The variables must not be declared with a type other than the
+        // emitter's plain `UInt64`.
+        if !declaration_is_plain_u64(lines, &declaration_lines, low)
+            || !declaration_is_plain_u64(lines, &declaration_lines, high)
+        {
+            continue;
+        }
+        accepted.push((low.clone(), high.clone(), entries.clone(), *use_line));
+    }
+    if accepted.is_empty() {
+        return;
+    }
+    let mut drop: BTreeSet<usize> = BTreeSet::new();
+    // Rewrites by original line index: the new text for the line.
+    let mut rewrites: BTreeMap<usize, String> = BTreeMap::new();
+    // Dropped line → surviving line it folds into (for origins).
+    let mut folds_into: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // Names no surviving line mentions after the fold: the branch low
+    // words (now strings, still needed) and every high / straight-line
+    // variable (unused) are recorded separately.
+    let mut folded_names: BTreeSet<String> = BTreeSet::new();
+    let mut string_names: BTreeSet<String> = BTreeSet::new();
+    for (low, high, entries, use_line) in accepted {
+        folded_names.insert(low.clone());
+        folded_names.insert(high.clone());
+        let straight = entries.len() == 1
+            && entries[0].0.abs_diff(entries[0].1) == 1
+            && entries[0].0.max(entries[0].1) + 1 == use_line
+            && depths[use_line] == depths[entries[0].0];
+        if straight {
+            let text = &entries[0].2;
+            // The literal takes the text word's argument position; the
+            // flags word keeps its own, and `rewrite_expression` then
+            // collapses the two-argument bridge (`Name("text", vHigh)` →
+            // `"text"`), dropping the stale residual argument.
+            rewrites.insert(
+                use_line,
+                collapse_string_bridges(&replace_bridge_string_arguments(
+                    &lines[use_line].text,
+                    &low,
+                    &high,
+                    &format!("\"{}\"", escape_string_literal(text)),
+                )),
+            );
+            drop.insert(entries[0].0);
+            drop.insert(entries[0].1);
+            folds_into
+                .entry(use_line)
+                .or_default()
+                .extend([entries[0].0, entries[0].1]);
+            continue;
+        }
+        string_names.insert(low.clone());
+        for &(low_line, high_line, ref text) in &entries {
+            rewrites.insert(
+                low_line,
+                literal_assignment_text(&lines[low_line].text, text),
+            );
+            drop.insert(high_line);
+            folds_into.entry(low_line).or_default().push(high_line);
+        }
+        rewrites.insert(
+            use_line,
+            replace_bridge_string_arguments(&lines[use_line].text, &low, &high, &low),
+        );
+    }
+    // Update the declaration lists: a folded name that now holds strings
+    // is a `String` variable; a folded name no surviving line mentions
+    // leaves the declaration. A declaration left with no names goes away
+    // (origins move to the next kept line). When an integer-class name
+    // stays beside a `String` name, the `String` declaration follows the
+    // original declaration as a line of its own.
+    let mut extra_lines: BTreeMap<usize, Vec<SourceLine>> = BTreeMap::new();
+    if !folded_names.is_empty() {
+        let mut folded_decl = Vec::new();
+        for &index in &declaration_lines {
+            let line = &lines[index];
+            let trimmed = line.text.trim();
+            let keyword = if trimmed.starts_with("let ") {
+                "let"
+            } else {
+                "var"
+            };
+            let rest = trimmed
+                .strip_prefix("var ")
+                .or_else(|| trimmed.strip_prefix("let "))
+                .unwrap_or(trimmed);
+            let Some((names_part, ty)) = rest.split_once(':') else {
+                continue;
+            };
+            let ty = ty.trim();
+            let names: Vec<&str> = names_part.split(',').map(str::trim).collect();
+            if !names.iter().any(|name| folded_names.contains(*name)) {
+                continue;
+            }
+            let kept: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|name| !folded_names.contains(*name))
+                .collect();
+            // Live string names are mutually exclusive with the kept
+            // integer-class names (a name is either folded to a string or
+            // left alone); each name appears once.
+            let string_kept: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|name| !kept.contains(name) && string_names.contains(*name))
+                .collect();
+            let indent = &line.text[..line.text.len() - line.text.trim_start().len()];
+            if kept.is_empty() && string_kept.is_empty() {
+                drop.insert(index);
+                folded_decl.push(index);
+                continue;
+            }
+            if !kept.is_empty() {
+                rewrites.insert(
+                    index,
+                    format!("{indent}{keyword} {}: {ty}", kept.join(", ")),
+                );
+                if !string_kept.is_empty() {
+                    let origin = fold(origins, &line_origins(line));
+                    extra_lines.entry(index).or_default().push(SourceLine {
+                        text: format!("{indent}{keyword} {}: String", string_kept.join(", ")),
+                        source: None,
+                        call_sites: Vec::new(),
+                        stack_accesses: Vec::new(),
+                        tokens: vec![empty_token(origin)],
+                    });
+                }
+            } else {
+                rewrites.insert(
+                    index,
+                    format!("{indent}{keyword} {}: String", string_kept.join(", ")),
+                );
+            }
+        }
+        // A wholly dropped declaration's origins go to the next surviving
+        // line.
+        for &index in &folded_decl {
+            if let Some(target) = (index + 1..lines.len()).find(|at| !drop.contains(at)) {
+                folds_into.entry(target).or_default().push(index);
+            }
+        }
+    }
+    // Rebuild surviving lines in order; fold dropped lines' origins into
+    // their targets through `add_dropped_origins`, like the other folding
+    // passes.
+    let old = std::mem::take(lines);
+    let dropped: Vec<Option<SourceLine>> = old
+        .iter()
+        .enumerate()
+        .map(|(index, line)| drop.contains(&index).then(|| line.clone()))
+        .collect();
+    let mut new_lines: Vec<SourceLine> = Vec::with_capacity(old.len());
+    for (index, mut line) in old.into_iter().enumerate() {
+        if drop.contains(&index) {
+            continue;
+        }
+        if let Some(text) = rewrites.get(&index) {
+            let old_line = line.clone();
+            let merged = fold(origins, &line_origins(&old_line));
+            line = build_line(&old_line, text, origins);
+            line.tokens = map_tokens(&old_line, text, merged);
+        }
+        if let Some(sources) = folds_into.get(&index) {
+            for source in sources {
+                if let Some(dropped_line) = dropped.get(*source).and_then(Option::as_ref) {
+                    add_dropped_origins(&mut line, dropped_line, origins);
+                }
+            }
+        }
+        new_lines.push(line);
+        if let Some(added) = extra_lines.remove(&index) {
+            new_lines.extend(added);
+        }
+    }
+    *lines = new_lines;
+}
+
+/// Whether a line declares named variables without an initializer
+/// (`var v111, v112: UInt64`, `let v1: UInt64`): a type declaration, not a
+/// use of its names.
+fn is_plain_declaration(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches(';').trim_end();
+    let Some(rest) = trimmed
+        .strip_prefix("var ")
+        .or_else(|| trimmed.strip_prefix("let "))
+    else {
+        return false;
+    };
+    let Some((names_part, ty)) = rest.split_once(':') else {
+        return false;
+    };
+    if ty.trim().is_empty() || trimmed.contains('=') {
+        return false;
+    }
+    let names: Vec<&str> = names_part.split(',').map(str::trim).collect();
+    !names.is_empty()
+        && names
+            .iter()
+            .all(|name| is_decl_name(name) && !name.starts_with("var ") && !name.contains(' '))
+}
+
+/// Whether `name` has no declaration line, or its declaration is the
+/// emitter's plain `UInt64` `var`/`let` list.
+fn declaration_is_plain_u64(
+    lines: &[SourceLine],
+    declaration_lines: &BTreeSet<usize>,
+    name: &str,
+) -> bool {
+    for &index in declaration_lines {
+        let trimmed = lines[index].text.trim().trim_end_matches(';').trim_end();
+        let rest = trimmed
+            .strip_prefix("var ")
+            .or_else(|| trimmed.strip_prefix("let "))
+            .unwrap_or(trimmed);
+        let Some((names_part, ty)) = rest.split_once(':') else {
+            continue;
+        };
+        if names_part.split(',').any(|part| part.trim() == name) {
+            return ty.trim() == "UInt64";
+        }
+    }
+    true
+}
+
+/// A decoded text escaped for a double-quoted Swift string literal.
+fn escape_string_literal(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The rewritten text of a word assignment whose value became the decoded
+/// string literal: the original line's left-hand side, the literal.
+fn literal_assignment_text(line_text: &str, decoded: &str) -> String {
+    let trimmed = line_text.trim().trim_end_matches(';').trim_end();
+    let lhs = split_top_level_assign(trimmed)
+        .map(|(lhs, _)| lhs.trim())
+        .unwrap_or(trimmed);
+    let indent = &line_text[..line_text.len() - line_text.trim_start().len()];
+    format!("{indent}{lhs} = \"{}\"", escape_string_literal(decoded))
+}
+
+/// A plain hex literal assignment `[let|var] <name> = 0x<64-bit>`: the
+/// variable name and value. `None` for anything else (a cast, an
+/// expression, a non-64-bit literal).
+fn hex_word_assignment(text: &str) -> Option<(String, u64)> {
+    let trimmed = text.trim().trim_end_matches(';').trim_end();
+    let (lhs, rhs) = split_top_level_assign(trimmed)?;
+    let rhs = rhs.trim();
+    let hex = rhs.strip_prefix("0x").or_else(|| rhs.strip_prefix("0X"))?;
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u64::from_str_radix(hex, 16).ok()?;
+    if value <= u64::from(u32::MAX) {
+        return None;
+    }
+    let lhs = lhs.trim();
+    let name = lhs
+        .strip_prefix("let ")
+        .or_else(|| lhs.strip_prefix("var "))
+        .unwrap_or(lhs)
+        .trim();
+    is_decl_name(name).then(|| (name.to_owned(), value))
+}
+
+/// The call on `text` whose first two arguments are `low`, `high` — the
+/// text word then the flags word, the order the emitter passes a String's
+/// two-word storage: the call name (e.g. `String._bridgeToObjectiveC`)
+/// and the span of its argument list within `text` (the `(` and past the
+/// `)`). `None` when no such call is present.
+fn bridge_string_pair_arguments(
+    text: &str,
+    low: &str,
+    high: &str,
+) -> Option<(String, usize, usize)> {
+    let mut cursor = 0usize;
+    while let Some(offset) = text[cursor..].find('(') {
+        let open = cursor + offset;
+        let Some(len) = matching_close(&text[open + 1..]) else {
+            break;
+        };
+        let close = open + 1 + len;
+        let args = split_args(&text[open + 1..close - 1]);
+        if args.len() >= 2 && args[0].trim() == low && args[1].trim() == high {
+            let before = &text[..open];
+            let start = before
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .map_or(0, |at| at + 1);
+            let name = before[start..].to_owned();
+            if !name.is_empty() {
+                return Some((name, open, close));
+            }
+        }
+        cursor = open + 1;
+    }
+    None
+}
+
+/// Rewrite a call taking `(low, high, ...)` to take `replacement_text` as
+/// its first argument in place of `low` (dropping `high`, the second
+/// argument): `Name(vLow, vHigh, extra...)` → `Name(replacement, extra...)`.
+/// The trailing arguments stay in their positions: a residual register the
+/// emitter appended after the two string words is still that call's next
+/// argument slot, exactly as for a literal argument (a literal argument
+/// keeps its residual argument, e.g. `String.hasPrefix("folder:user:", v1,
+/// v2)`).
+fn replace_bridge_string_arguments(
+    text: &str,
+    low: &str,
+    high: &str,
+    replacement_text: &str,
+) -> String {
+    let Some((name, open, close)) = bridge_string_pair_arguments(text, low, high) else {
+        return text.to_owned();
+    };
+    let args_text = &text[open + 1..close - 1];
+    // The first argument's span within the call's argument list.
+    let Some(offset) = args_text.find(low) else {
+        return text.to_owned();
+    };
+    let arg_end = offset + low.len();
+    let mut trailing = args_text[arg_end..].trim_start();
+    if let Some(rest) = trailing.strip_prefix(',') {
+        trailing = rest.trim_start();
+    }
+    // The second argument (`high`) follows: drop it and its separator.
+    if let Some(rest) = trailing.strip_prefix(high) {
+        trailing = rest.trim_start();
+        if let Some(rest) = trailing.strip_prefix(',') {
+            trailing = rest.trim_start();
+        }
+    } else {
+        return text.to_owned();
+    }
+    let head = &text[..open];
+    let call_head = &head[..head.len().saturating_sub(name.len())];
+    let separator = if trailing.is_empty() { "" } else { ", " };
+    format!(
+        "{call_head}{name}({replacement_text}{separator}{trailing}){}",
+        &text[close..]
+    )
+}
+
 /// `(slot).pointee = <value>` with a stack slot `rsp - 0x...` / `sp - 0x...`:
 /// the slot and the stored value text. `None` for any other line.
 fn slot_metatype_store(line: &SourceLine) -> Option<(String, String)> {
@@ -1644,7 +2150,10 @@ fn slot_metatype_store(line: &SourceLine) -> Option<(String, String)> {
 
 /// Whether `slot` is a stack slot address (`rsp - 0x...`, `sp - 0x...`).
 fn is_stack_slot_text(slot: &str) -> bool {
-    let Some(rest) = slot.strip_prefix("rsp ").or_else(|| slot.strip_prefix("sp ")) else {
+    let Some(rest) = slot
+        .strip_prefix("rsp ")
+        .or_else(|| slot.strip_prefix("sp "))
+    else {
         return false;
     };
     let Some(rest) = rest.trim_start().strip_prefix('-') else {
@@ -1653,9 +2162,7 @@ fn is_stack_slot_text(slot: &str) -> bool {
     let Some(hex) = rest.trim_start().strip_prefix("0x") else {
         return false;
     };
-    !hex.is_empty()
-        && hex.len() <= 16
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Whether `value` is a type metatype chain ending `.self`
@@ -1816,8 +2323,7 @@ fn replace_word_sites(text: &str, word: &str, replacement: &str) -> Option<Strin
 /// `name[i] = ...`): the single top-level assignment's left side mentions
 /// it.
 fn line_assigns_name(line_text: &str, name: &str) -> bool {
-    split_top_level_assign(line_text.trim())
-        .is_some_and(|(lhs, _)| count_word_sites(lhs, name) > 0)
+    split_top_level_assign(line_text.trim()).is_some_and(|(lhs, _)| count_word_sites(lhs, name) > 0)
 }
 
 /// Add the origins of a dropped line as a zero-length token on `target`.
@@ -2008,7 +2514,10 @@ fn inline_selector_slots(lines: &mut Vec<SourceLine>, origins: &mut OriginTable)
         if !rhs.starts_with("#selector(") && !rhs.starts_with("Selector(\"") {
             continue;
         }
-        let Some(inner) = lhs.strip_prefix("(rsp - 0x").or_else(|| lhs.strip_prefix("(sp - 0x")) else {
+        let Some(inner) = lhs
+            .strip_prefix("(rsp - 0x")
+            .or_else(|| lhs.strip_prefix("(sp - 0x"))
+        else {
             continue;
         };
         let Some(hex) = inner.strip_suffix(").pointee") else {
@@ -2142,15 +2651,16 @@ fn is_frame_bookkeeping(trimmed: &str) -> bool {
     let lhs = lhs.trim();
     let rhs = rhs.trim();
     const CALLEE_SAVED: &[&str] = &[
-        "rbp", "rbx", "r12", "r13", "r14", "r15", "x19", "x20", "x21", "x22", "x23", "x24",
-        "x25", "x26", "x27", "x28",
+        "rbp", "rbx", "r12", "r13", "r14", "r15", "x19", "x20", "x21", "x22", "x23", "x24", "x25",
+        "x26", "x27", "x28",
     ];
     if lhs.contains("rsp") && CALLEE_SAVED.contains(&rhs) {
         return true;
     }
     if CALLEE_SAVED.contains(&lhs) {
         let rhs_core = rhs.trim_end_matches(".pointee").trim_end();
-        if rhs_core.starts_with("(rsp") || rhs_core.starts_with("*(uint64_t*)(rsp")
+        if rhs_core.starts_with("(rsp")
+            || rhs_core.starts_with("*(uint64_t*)(rsp")
             || rhs_core.starts_with("*(uint64_t *)(rsp")
         {
             return true;
@@ -2184,7 +2694,9 @@ fn fold_allocated_initializers(lines: &mut Vec<SourceLine>, origins: &mut Origin
         if !is_decl_name(name)
             || class.is_empty()
             || !class.starts_with(|c: char| c.is_ascii_uppercase())
-            || !class.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !class
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             continue;
         }
@@ -2216,7 +2728,9 @@ fn fold_allocated_initializers(lines: &mut Vec<SourceLine>, origins: &mut Origin
             continue;
         }
         let old = lines[*init_index].clone();
-        let new_text = old.text.replacen(&format!("{name}.init("), &format!("{class}("), 1);
+        let new_text = old
+            .text
+            .replacen(&format!("{name}.init("), &format!("{class}("), 1);
         let merged = fold(
             origins,
             &line_origins(&old)
@@ -2227,9 +2741,10 @@ fn fold_allocated_initializers(lines: &mut Vec<SourceLine>, origins: &mut Origin
         let mut rebuilt = build_line(&old, &new_text, origins);
         rebuilt.tokens.clear();
         rebuilt.tokens = map_tokens(&old, &new_text, merged);
-        rebuilt
-            .tokens
-            .push(empty_token(fold(origins, &line_origins(&lines[*alloc_index]))));
+        rebuilt.tokens.push(empty_token(fold(
+            origins,
+            &line_origins(&lines[*alloc_index]),
+        )));
         lines[*init_index] = rebuilt;
         removed.insert(*alloc_index);
     }
@@ -2256,7 +2771,9 @@ fn self_offset_binding(line: &SourceLine) -> Option<(String, String)> {
     }
     let field = rhs.strip_prefix("self.")?;
     if field.is_empty()
-        || !field.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || !field.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
     {
         return None;
@@ -2295,13 +2812,13 @@ fn drop_dead_self_aliases(
         let Some(name) = name else {
             continue;
         };
-        if !is_decl_name(name) || facts.param_names.get(name).map(String::as_str) != Some("self")
-        {
+        if !is_decl_name(name) || facts.param_names.get(name).map(String::as_str) != Some("self") {
             continue;
         }
-        let used = lines.iter().enumerate().any(|(other, other_line)| {
-            other != index && contains_word(&other_line.text, name)
-        });
+        let used = lines
+            .iter()
+            .enumerate()
+            .any(|(other, other_line)| other != index && contains_word(&other_line.text, name));
         if !used {
             dead.insert(index);
         }
@@ -2354,10 +2871,15 @@ fn inline_self_offset_stores(lines: &mut Vec<SourceLine>, origins: &mut OriginTa
         // The local is bound exactly once: a second binding or any
         // assignment to the name means the value is reused for something
         // else (`var v1 = self.totalPages` then `v1 = ...`).
-        let rebound = bindings.iter().filter(|(other, _, _)| other == name).count() > 1
-            || lines.iter().enumerate().any(|(index, line)| {
-                index != *definition && is_assignment_to(&line.text, name)
-            });
+        let rebound = bindings
+            .iter()
+            .filter(|(other, _, _)| other == name)
+            .count()
+            > 1
+            || lines
+                .iter()
+                .enumerate()
+                .any(|(index, line)| index != *definition && is_assignment_to(&line.text, name));
         if rebound {
             continue;
         }
@@ -2741,10 +3263,39 @@ const SDK_TYPE_MODULES: [&str; 16] = [
 /// names could collide with a type in scope, so stripping `Swift.` there
 /// is not safe.
 const SWIFT_UNQUALIFIED_TYPES: [&str; 33] = [
-    "Int", "UInt", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
-    "Double", "Float", "Bool", "String", "Character", "Substring", "Array", "Dictionary", "Set",
-    "Optional", "Result", "Void", "Any", "AnyObject", "AnyHashable", "Never", "Range",
-    "ClosedRange", "Error", "Int128", "UInt128", "Float16", "Float80",
+    "Int",
+    "UInt",
+    "Int8",
+    "UInt8",
+    "Int16",
+    "UInt16",
+    "Int32",
+    "UInt32",
+    "Int64",
+    "UInt64",
+    "Double",
+    "Float",
+    "Bool",
+    "String",
+    "Character",
+    "Substring",
+    "Array",
+    "Dictionary",
+    "Set",
+    "Optional",
+    "Result",
+    "Void",
+    "Any",
+    "AnyObject",
+    "AnyHashable",
+    "Never",
+    "Range",
+    "ClosedRange",
+    "Error",
+    "Int128",
+    "UInt128",
+    "Float16",
+    "Float80",
 ];
 
 /// Whether the component starting at `rest` is one of the standard
@@ -2782,8 +3333,7 @@ fn shorten_sdk_type_names(ty: &str) -> String {
         if boundary {
             let mut skipped = None;
             for module in SDK_TYPE_MODULES {
-                if ty[index..].starts_with(module)
-                    && bytes.get(index + module.len()) == Some(&b'.')
+                if ty[index..].starts_with(module) && bytes.get(index + module.len()) == Some(&b'.')
                 {
                     let after = index + module.len() + 1;
                     if bytes
@@ -2839,7 +3389,12 @@ fn swift_parameter_mapping(
         return (Vec::new(), names);
     }
     let skip = if entry.objc_thunk { 2 } else { 0 };
-    let decls = swift_parameters(symbol, &abi.get(skip..).map(|rest| rest.to_vec()).unwrap_or_default());
+    let decls = swift_parameters(
+        symbol,
+        &abi.get(skip..)
+            .map(|rest| rest.to_vec())
+            .unwrap_or_default(),
+    );
     for (index, parameter) in symbol.parameters.iter().enumerate() {
         let label = parameter.label_text();
         let name = if label == "_" || label.is_empty() {
@@ -2919,7 +3474,12 @@ enum LineOutcome {
 }
 
 /// Rewrite one non-comment code line (its trimmed text and indent).
-fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Facts<'_>) -> LineOutcome {
+fn rewrite_line_text(
+    line: &SourceLine,
+    trimmed: &str,
+    indent: &str,
+    facts: &Facts<'_>,
+) -> LineOutcome {
     let cleaned = strip_emitter_notes(trimmed);
     let cleaned = cleaned.trim_end();
     let cleaned = if cleaned.ends_with(';') {
@@ -3023,6 +3583,13 @@ fn is_self_assignment(text: &str) -> bool {
     !lhs.is_empty() && lhs == rhs
 }
 
+/// Swift's frozen stdlib precondition helpers report a trap and do not
+/// return; the following `fatalError()` is the trap itself, so the helper
+/// call is not a statement Swift source spells. These names are exact
+/// stdlib identifiers (the dictionary key hashable precondition).
+const STDLIB_PRECONDITION_TRAPS: [&str; 1] =
+    ["KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS"];
+
 /// A bare statement whose Swift spelling is still an implicit runtime
 /// helper (`LaunchSettings.witnessTable()`, `Representation_consume(v1)`,
 /// `Swift.retain(v3)`): dropped only when that call is the whole statement
@@ -3053,8 +3620,12 @@ fn is_implicit_rewritten_statement(text: &str) -> bool {
     ) {
         return true;
     }
-    name.ends_with(".witnessTable")
-        || outlined_operation(name.rsplit('.').next().unwrap_or(name))
+    // A rewritten stdlib precondition helper (`Swift_KEY_TYPE_...` printed
+    // as its readable member): the following `fatalError()` is the trap.
+    if STDLIB_PRECONDITION_TRAPS.contains(&name) {
+        return true;
+    }
+    name.ends_with(".witnessTable") || outlined_operation(name.rsplit('.').next().unwrap_or(name))
 }
 
 /// Control lines: `if (c) {`, `else if (c) {`, `while (c) {`, `if (c) stmt;`,
@@ -3105,7 +3676,11 @@ fn rewrite_control(core: &str, indent: &str, facts: &Facts<'_>) -> Option<LineOu
         let cond_text = &after_open[..close - 1];
         let cond = rewrite_expression(cond_text, facts);
         let tail = after_open[close..].trim();
-        let prefix = if keyword == "else if" { "else if" } else { keyword };
+        let prefix = if keyword == "else if" {
+            "else if"
+        } else {
+            keyword
+        };
         if tail == "{" {
             return Some(LineOutcome::Keep(format!("{indent}{prefix} {cond} {{")));
         }
@@ -3175,14 +3750,11 @@ fn is_implicit_statement(core: &str) -> bool {
     // and the rest of the compiler-inserted calls Swift source does not
     // spell. Two legacy lowering names the table leaves to callers stay
     // omitted as before.
-    // Swift's frozen stdlib precondition helpers report a trap and do not
-    // return; the following `fatalError()` is the trap itself, so the
-    // helper call is not a statement Swift source spells. These names are
-    // exact stdlib identifiers (the dictionary key hashable precondition).
-    const STDLIB_PRECONDITION_TRAPS: [&str; 1] =
-        ["KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS"];
     super::swift_runtime::is_implicit_swift_runtime(name)
         || STDLIB_PRECONDITION_TRAPS.contains(&name)
+        || STDLIB_PRECONDITION_TRAPS
+            .iter()
+            .any(|trap| name.starts_with(&format!("Swift_{trap}")))
         || matches!(name, "swift_destroy" | "swift_initStrongPointer")
         || name.starts_with("lazy_protocol_witness_table_accessor_for_")
         || name.starts_with("protocol_witness_table_accessor_for_")
@@ -3295,9 +3867,7 @@ fn unwrap_swift_arc_calls(text: &str) -> String {
         let call_name = &rest[..open_at];
         let is_wrapper = matches!(
             call_name,
-            "Swift.release"
-                | "Swift.retain"
-                | "Swift.retainAutoreleasedReturnValue"
+            "Swift.release" | "Swift.retain" | "Swift.retainAutoreleasedReturnValue"
         );
         if !is_wrapper {
             out.push_str(&text[cursor..start + "Swift.".len()]);
@@ -3378,7 +3948,14 @@ fn is_type_word(word: &str) -> bool {
 fn is_qualifier(word: &str) -> bool {
     matches!(
         word,
-        "const" | "volatile" | "restrict" | "static" | "unsigned" | "signed" | "struct" | "union"
+        "const"
+            | "volatile"
+            | "restrict"
+            | "static"
+            | "unsigned"
+            | "signed"
+            | "struct"
+            | "union"
             | "enum"
     )
 }
@@ -3406,7 +3983,9 @@ fn is_struct_tag(word: &str) -> bool {
 /// Rewrite a declaration: `T name = init;`, `T name;`, `T a, b;`,
 /// `T *name = ...;`, `struct s_... *name = (struct s_...)x;`.
 fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<LineOutcome> {
-    for skip in ["return", "goto", "if", "while", "for", "else", "do", "switch", "case"] {
+    for skip in [
+        "return", "goto", "if", "while", "for", "else", "do", "switch", "case",
+    ] {
         if let Some(rest) = core.strip_prefix(skip)
             && !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
         {
@@ -3438,7 +4017,8 @@ fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<Li
             return None;
         }
         let start = index;
-        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+        {
             index += 1;
         }
         let word = &core[start..index];
@@ -3512,7 +4092,11 @@ fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<Li
             if let Some(inner) = value
                 .strip_prefix("(uint64_t)")
                 .or_else(|| value.strip_prefix("(uint64_t) "))
-                .or_else(|| value.strip_prefix("UInt64(").and_then(|rest| rest.strip_suffix(')')))
+                .or_else(|| {
+                    value
+                        .strip_prefix("UInt64(")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                })
             {
                 let inner = inner.trim();
                 if !inner.is_empty() && !inner.contains([' ', '(', ')', '?', ':']) {
@@ -3527,9 +4111,15 @@ fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<Li
             }
         }
         let from_self = value.starts_with("self.");
-        let annotated = (is_struct || c_type.contains('*') || !is_type_word(c_base.first().copied().unwrap_or("")))
+        let annotated = (is_struct
+            || c_type.contains('*')
+            || !is_type_word(c_base.first().copied().unwrap_or("")))
             && !from_self;
-        let binding = if facts.reassigned.contains(name) { "var" } else { "let" };
+        let binding = if facts.reassigned.contains(name) {
+            "var"
+        } else {
+            "let"
+        };
         let line = if annotated {
             format!("{indent}{binding} {name}: {swift_type} = {value}")
         } else {
@@ -3539,7 +4129,9 @@ fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<Li
     }
     // `T name;`
     if tail.is_empty() || tail == ";" {
-        return Some(LineOutcome::Keep(format!("{indent}var {name}: {swift_type}")));
+        return Some(LineOutcome::Keep(format!(
+            "{indent}var {name}: {swift_type}"
+        )));
     }
     // `T a, b, c;`
     if tail.starts_with(',') && !tail.contains('=') {
@@ -3550,14 +4142,19 @@ fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<Li
             .collect();
         if names.len() > 1 && names.iter().all(|name| is_decl_name(name)) {
             let joined = names.join(", ");
-            return Some(LineOutcome::Keep(format!("{indent}var {joined}: {swift_type}")));
+            return Some(LineOutcome::Keep(format!(
+                "{indent}var {joined}: {swift_type}"
+            )));
         }
     }
     None
 }
 
 fn trim_decl_name(part: &str) -> &str {
-    part.trim().split(['[', ' ', '*']).next().unwrap_or(part.trim())
+    part.trim()
+        .split(['[', ' ', '*'])
+        .next()
+        .unwrap_or(part.trim())
 }
 
 /// Whether `text` has an assignment `=` at top level (not `==`, `!=`,
@@ -3572,7 +4169,23 @@ fn has_top_level_assign(text: &str) -> bool {
             b'=' if depth == 0 => {
                 let before = index.checked_sub(1).and_then(|i| bytes.get(i)).copied();
                 let after = bytes.get(index + 1).copied();
-                if after != Some(b'=') && !matches!(before, Some(b'!') | Some(b'<') | Some(b'>') | Some(b'=') | Some(b'+') | Some(b'-') | Some(b'*') | Some(b'/') | Some(b'%') | Some(b'&') | Some(b'|') | Some(b'^')) {
+                if after != Some(b'=')
+                    && !matches!(
+                        before,
+                        Some(b'!')
+                            | Some(b'<')
+                            | Some(b'>')
+                            | Some(b'=')
+                            | Some(b'+')
+                            | Some(b'-')
+                            | Some(b'*')
+                            | Some(b'/')
+                            | Some(b'%')
+                            | Some(b'&')
+                            | Some(b'|')
+                            | Some(b'^')
+                    )
+                {
                     return true;
                 }
             }
@@ -3694,15 +4307,16 @@ fn collapse_initializer_calls(text: &str) -> String {
 /// to Objective-C bridges implicitly, and the bridge call is a runtime
 /// detail.
 fn collapse_string_bridges(text: &str) -> String {
-    const HEADS: [&str; 2] = [
-        "String.bridgeToObjectiveC(",
-        "String._bridgeToObjectiveC(",
-    ];
+    const HEADS: [&str; 2] = ["String.bridgeToObjectiveC(", "String._bridgeToObjectiveC("];
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     while let Some((start, head)) = HEADS
         .iter()
-        .filter_map(|head| text[cursor..].find(head).map(|offset| (cursor + offset, *head)))
+        .filter_map(|head| {
+            text[cursor..]
+                .find(head)
+                .map(|offset| (cursor + offset, *head))
+        })
         .min_by_key(|(start, _)| *start)
     {
         let open = start + head.len();
@@ -3714,6 +4328,17 @@ fn collapse_string_bridges(text: &str) -> String {
         if inner.starts_with('"') && inner.ends_with('"') && string_literal(inner).is_some() {
             out.push_str(&text[cursor..start]);
             out.push_str(inner);
+            cursor = close;
+            continue;
+        }
+        // Two-argument bridge (`String._bridgeToObjectiveC("text", vFlags)`)
+        // whose first argument is the literal: the literal is the whole
+        // string, the second argument is a leftover word argument.
+        let first = split_args(inner).into_iter().next().unwrap_or_default();
+        let first = first.trim();
+        if first.starts_with('"') && first.ends_with('"') && string_literal(first).is_some() {
+            out.push_str(&text[cursor..start]);
+            out.push_str(first);
             cursor = close;
             continue;
         }
@@ -4088,9 +4713,7 @@ fn wrap_float_ternary(operand: &str) -> Option<String> {
     let (trimmed, trailing) = trimmed.split_at(trimmed.trim_end().len());
     // A parenthesised expression (`(cond ? 0x... : 0x...)`) is the same
     // value: unwrap it so the conditional's branches are found.
-    if trimmed.starts_with('(')
-        && matching_close(&trimmed[1..]) == Some(trimmed.len() - 1)
-    {
+    if trimmed.starts_with('(') && matching_close(&trimmed[1..]) == Some(trimmed.len() - 1) {
         let inner = &trimmed[1..trimmed.len() - 1];
         let wrapped = wrap_float_ternary(inner)?;
         // A conditional's own syntax groups it; the cast's outer
@@ -4127,7 +4750,9 @@ fn wrap_float_ternary(operand: &str) -> Option<String> {
     let else_branch = trimmed[colon + 1..].trim();
     let then_wrapped = wrap_float_branch(then_branch)?;
     let else_wrapped = wrap_float_branch(else_branch)?;
-    Some(format!("{prefix}{head}? {then_wrapped} : {else_wrapped}{trailing}"))
+    Some(format!(
+        "{prefix}{head}? {then_wrapped} : {else_wrapped}{trailing}"
+    ))
 }
 
 /// Whether the lane-marked operand carries a 64-bit double bit pattern: a
@@ -4178,7 +4803,11 @@ fn wrap_float_branch(branch: &str) -> Option<String> {
 /// Whether `literal` is a hex pattern of the 64-bit double width: more
 /// than eight hex digits (a 32-bit `Float` pattern has at most eight).
 fn is_double_bit_pattern(literal: &str) -> bool {
-    let Some(hex) = literal.trim().strip_prefix("0x").or_else(|| literal.trim().strip_prefix("0X")) else {
+    let Some(hex) = literal
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| literal.trim().strip_prefix("0X"))
+    else {
         return false;
     };
     hex.len() > 8 && is_hex_u64_literal(literal)
@@ -4241,7 +4870,9 @@ fn pointer_cast_end(text: &str, open: usize) -> Option<usize> {
                 .all(|word| is_type_word(word) || is_qualifier(word) || is_struct_tag(word))
         {
             let next = bytes.get(close + 1).copied()?;
-            if next.is_ascii_alphanumeric() || matches!(next, b'(' | b'*' | b'&' | b'"' | b'_' | b'$') {
+            if next.is_ascii_alphanumeric()
+                || matches!(next, b'(' | b'*' | b'&' | b'"' | b'_' | b'$')
+            {
                 return Some(close + 1);
             }
         }
@@ -4283,11 +4914,25 @@ fn deref_pointee(text: &str) -> String {
             let previous = out.trim_end().as_bytes().last().copied();
             let unary = match previous {
                 None => true,
-                Some(p) => matches!(
-                    p,
-                    b'(' | b'[' | b'{' | b'=' | b',' | b';' | b'+' | b'-' | b'!' | b'<' | b'>'
-                        | b'&' | b'|' | b'?' | b':'
-                ) || out.trim_end().ends_with("return"),
+                Some(p) => {
+                    matches!(
+                        p,
+                        b'(' | b'['
+                            | b'{'
+                            | b'='
+                            | b','
+                            | b';'
+                            | b'+'
+                            | b'-'
+                            | b'!'
+                            | b'<'
+                            | b'>'
+                            | b'&'
+                            | b'|'
+                            | b'?'
+                            | b':'
+                    ) || out.trim_end().ends_with("return")
+                }
             };
             if unary {
                 let mut look = index + 1;
@@ -4328,17 +4973,18 @@ fn deref_pointee(text: &str) -> String {
                     .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
                 {
                     let mut end = look;
-                    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
                         end += 1;
                     }
                     // Only a plain pointer variable dereference: what
                     // follows `*name` must be an operator, a closer or
                     // the end (not a call or a subscript).
-                    let after = bytes
-                        .get(end)
-                        .copied()
-                        .unwrap_or(b' ');
-                    if !(after.is_ascii_alphanumeric() || matches!(after, b'(' | b'[' | b'.' | b'_' | b'$')) {
+                    let after = bytes.get(end).copied().unwrap_or(b' ');
+                    if !(after.is_ascii_alphanumeric()
+                        || matches!(after, b'(' | b'[' | b'.' | b'_' | b'$'))
+                    {
                         out.push_str(&text[look..end]);
                         out.push_str(".pointee");
                         index = end;
@@ -4370,7 +5016,9 @@ fn simplify_pointee(text: &str) -> String {
             if let Some(start) = out.rfind("self.") {
                 let tail = &out[start..];
                 if tail.starts_with("self.")
-                    && tail[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && tail[5..]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     && tail.len() > 5
                 {
                     index += ".pointee".len();
@@ -4441,7 +5089,9 @@ fn strip_self_pointee(text: &str) -> String {
             .unwrap_or(0);
         let chain = &before[start..];
         let simple = chain.starts_with("self.")
-            && chain[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && chain[5..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && chain.len() > 5;
         if simple {
             out.push_str(&text[cursor..at]);
@@ -4740,7 +5390,9 @@ fn rewrite_names_and_fields(text: &str, facts: &Facts<'_>) -> String {
         if (b.is_ascii_alphabetic() || b == b'_' || b == b'$') && digit_guard {
             let start = index;
             while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'$')
             {
                 index += 1;
             }
@@ -4845,7 +5497,9 @@ fn spell_call(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String> 
     let args: Vec<String> = split_args(args_text);
     if is_instantiate_concrete_type_name(name, facts) {
         let rewritten = mangled_name_call_arguments(&args, facts).unwrap_or_else(|| {
-            args.iter().map(|arg| rewrite_names_and_fields(arg, facts)).collect()
+            args.iter()
+                .map(|arg| rewrite_names_and_fields(arg, facts))
+                .collect()
         });
         return Some(format!(
             "Swift.instantiateConcreteTypeFromMangledName({})",
@@ -5006,8 +5660,8 @@ fn mangled_name_call_arguments(args: &[String], facts: &Facts<'_>) -> Option<Vec
     // tables do not spell: its metatype. The module name the emitter
     // prints for a nominal type (`&Dispatch`, the function's own module)
     // is not a type and keeps the printed call.
-    let trimmed = type_path_argument(first, facts)
-        .or_else(|| type_path_argument(rewritten_first, facts))?;
+    let trimmed =
+        type_path_argument(first, facts).or_else(|| type_path_argument(rewritten_first, facts))?;
     Some(vec![format!("{trimmed}.self")])
 }
 
@@ -5022,7 +5676,9 @@ fn type_path_argument(arg: &str, facts: &Facts<'_>) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.len() > 160
         || !trimmed.starts_with(|c: char| c.is_ascii_uppercase())
-        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || facts.module_name == trimmed
         || swift_runtime_module_name(trimmed)
     {
@@ -5089,7 +5745,10 @@ fn metadata_address_argument(arg: &str) -> bool {
     let text = without_comments(&text);
     let inner = strip_address_cast(text.trim());
     let inner = strip_leading_reference(inner);
-    if let Some(hex) = inner.strip_prefix("0x").or_else(|| inner.strip_prefix("0X")) {
+    if let Some(hex) = inner
+        .strip_prefix("0x")
+        .or_else(|| inner.strip_prefix("0X"))
+    {
         return !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
     if let Some(rest) = inner.strip_prefix("g_") {
@@ -5369,7 +6028,11 @@ fn descriptive_candidate(name: &str) -> bool {
 /// the lowercase label columns. Labels pair with the arguments when the
 /// count fits; a column no argument accounts for (`specialized`) is not a
 /// label. The function's own class is spelled `Self.member`.
-fn descriptive_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<(String, Vec<String>)> {
+fn descriptive_call(
+    name: &str,
+    args: &[String],
+    facts: &Facts<'_>,
+) -> Option<(String, Vec<String>)> {
     if !descriptive_candidate(name) {
         return None;
     }
@@ -5402,8 +6065,7 @@ fn descriptive_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<(S
         return None;
     }
     let type_columns = &columns[owner_start..position];
-    let owner = reconstruct_type_columns(type_columns)
-        .unwrap_or_else(|| type_columns.join("."));
+    let owner = reconstruct_type_columns(type_columns).unwrap_or_else(|| type_columns.join("."));
     let member = columns[position];
     position += 1;
     // Lowercase columns after the member are argument labels; capitalized
@@ -5426,13 +6088,7 @@ fn descriptive_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<(S
             .collect()
     };
     let own = module.is_none()
-        && facts
-            .entry
-            .symbol
-            .context
-            .last()
-            .map(String::as_str)
-            == Some(owner.as_str());
+        && facts.entry.symbol.context.last().map(String::as_str) == Some(owner.as_str());
     let path = if own {
         format!("Self.{member}")
     } else {
@@ -5448,8 +6104,15 @@ fn descriptive_call(name: &str, args: &[String], facts: &Facts<'_>) -> Option<(S
 /// `Dictionary`, ...).
 fn stdlib_type_arity(name: &str) -> Option<usize> {
     Some(match name {
-        "Array" | "Set" | "Optional" | "ContiguousArray" | "ArraySlice"
-        | "Range" | "ClosedRange" | "CollectionOfOne" | "UnsafeBufferPointer"
+        "Array"
+        | "Set"
+        | "Optional"
+        | "ContiguousArray"
+        | "ArraySlice"
+        | "Range"
+        | "ClosedRange"
+        | "CollectionOfOne"
+        | "UnsafeBufferPointer"
         | "UnsafeMutableBufferPointer" => 1,
         "Dictionary" | "Result" | "KeyValuePairs" => 2,
         _ => return None,
@@ -5706,9 +6369,7 @@ fn remove_self_register_prefix(text: &str, facts: &Facts<'_>) -> String {
                 let unmatched = open.saturating_sub(close);
                 let mut closers = 0usize;
                 let trailing = &out[after_tail..];
-                let start = trailing
-                    .find(|c: char| c != ' ')
-                    .unwrap_or(trailing.len());
+                let start = trailing.find(|c: char| c != ' ').unwrap_or(trailing.len());
                 for byte in trailing.as_bytes()[start..].iter() {
                     if *byte == b')' {
                         closers += 1;
@@ -5741,8 +6402,8 @@ fn remove_self_register_prefix(text: &str, facts: &Facts<'_>) -> String {
             };
             let at = search + offset;
             let bytes = out.as_bytes();
-            let before_ok = at == 0
-                || (!bytes[at - 1].is_ascii_alphanumeric() && bytes[at - 1] != b'_');
+            let before_ok =
+                at == 0 || (!bytes[at - 1].is_ascii_alphanumeric() && bytes[at - 1] != b'_');
             let after_src = at + source.len();
             let after_ok = bytes
                 .get(after_src)
@@ -5904,10 +6565,7 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
             }
         }
     }
-    if name.starts_with("_s")
-        && name.len() > 3
-        && name.as_bytes()[2].is_ascii_alphanumeric()
-    {
+    if name.starts_with("_s") && name.len() > 3 && name.as_bytes()[2].is_ascii_alphanumeric() {
         // A protocol witness table accessor or cache variable
         // (`...Wl`, `...WL`, merged `...WlTm`/`...WLTm`): the runtime
         // table reads the demangled record and names the table
@@ -5991,7 +6649,10 @@ fn global_identifier(name: &str) -> Option<String> {
     if name.len() > 200 || !name.contains('_') {
         return None;
     }
-    let columns: Vec<&str> = name.split('_').filter(|column| !column.is_empty()).collect();
+    let columns: Vec<&str> = name
+        .split('_')
+        .filter(|column| !column.is_empty())
+        .collect();
     if columns.len() < 3 {
         return None;
     }
@@ -6150,9 +6811,7 @@ fn swift_storage_spelling(raw: &str, facts: &Facts<'_>, depth: u8) -> Option<Str
     // The data table prints Swift mangled names through the identifier
     // rules (`_s10FixtureApp...`, `$s...`); recover the `_$s` spelling.
     let recovered;
-    let raw = if raw.starts_with("_s")
-        && raw.len() > 3
-        && raw.as_bytes()[2].is_ascii_alphanumeric()
+    let raw = if raw.starts_with("_s") && raw.len() > 3 && raw.as_bytes()[2].is_ascii_alphanumeric()
     {
         recovered = format!("_${}", &raw[1..]);
         recovered.as_str()
@@ -6203,7 +6862,11 @@ fn swift_storage_spelling(raw: &str, facts: &Facts<'_>, depth: u8) -> Option<Str
             let ty = ty.split(" (").next().unwrap_or(ty).trim();
             let ty = ty.strip_prefix("Swift.").unwrap_or(ty);
             let short = ty.rsplit('.').next().unwrap_or(ty);
-            if !short.is_empty() && short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            if !short.is_empty()
+                && short
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
                 return Some(format!("{short}.self"));
             }
         }
@@ -6352,14 +7015,14 @@ fn enum_case_witness_path(raw: &str) -> Option<String> {
     if tail.is_empty() || tail.len() > 8 {
         return None;
     }
-    if !tail
-        .iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    {
+    if !tail.iter().all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }) {
         return None;
     }
     let short_module = matches!(module, "Swift" | "Foundation" | "__C");
-    if !short_module && (module.is_empty() || !module.starts_with(|c: char| c.is_ascii_uppercase())) {
+    if !short_module && (module.is_empty() || !module.starts_with(|c: char| c.is_ascii_uppercase()))
+    {
         return None;
     }
     Some(tail.join("."))
@@ -6407,7 +7070,11 @@ fn extension_call(name: &str) -> Option<String> {
     // A Clang-imported class receiver is printed with its pseudo-module
     // (`__C_OS_dispatch_queue`): its columns are the class name itself.
     let receiver = if let Some(class) = left.strip_prefix("__C_") {
-        if class.is_empty() || !class.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if class.is_empty()
+            || !class
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
             return None;
         }
         class
@@ -6420,7 +7087,9 @@ fn extension_call(name: &str) -> Option<String> {
     };
     let member = right.split("___").next()?;
     if member.is_empty()
-        || !member.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !member
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || !member.starts_with(|c: char| c.is_ascii_lowercase())
     {
         return None;
@@ -6460,7 +7129,11 @@ fn reconstructed_swift(name: &str) -> Option<String> {
         .unwrap_or(type_name);
     let short = type_name.rsplit(['.', '<']).next()?.trim_end_matches('>');
     let short = short.trim_start_matches('_');
-    if short.is_empty() || !short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if short.is_empty()
+        || !short
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return None;
     }
     Some(format!("{short}_{operation}"))
@@ -6567,7 +7240,10 @@ fn stdlib_member(name: &str) -> Option<String> {
     // by the outlined-member reader; the generic type-column fallback must
     // not turn its type word (`FixtureApp`) into a call name.
     let core = name.strip_suffix("Tm").unwrap_or(name);
-    if core.len() >= 3 && core.as_bytes()[core.len() - 3] == b'W' && core.as_bytes()[core.len() - 2] == b'O' {
+    if core.len() >= 3
+        && core.as_bytes()[core.len() - 3] == b'W'
+        && core.as_bytes()[core.len() - 2] == b'O'
+    {
         return None;
     }
     // Lazy/direct protocol witness table accessors (`...Wl`, `...WL`) are
@@ -6597,7 +7273,9 @@ fn stdlib_member(name: &str) -> Option<String> {
     if member.is_empty()
         || member.len() > 40
         || member.starts_with(|c: char| c.is_ascii_digit())
-        || !member.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !member
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return None;
     }
@@ -6737,8 +7415,16 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
         "objc_msgSend_stret" | "objc_msgSend_fpret" | "objc_msgSend_fp2ret"
     ) || name == "objc_msgSend"
     {
-        let selector_index = if name == "objc_msgSend_stret" { 2usize } else { 1usize };
-        let receiver_index = if name == "objc_msgSend_stret" { 1usize } else { 0usize };
+        let selector_index = if name == "objc_msgSend_stret" {
+            2usize
+        } else {
+            1usize
+        };
+        let receiver_index = if name == "objc_msgSend_stret" {
+            1usize
+        } else {
+            0usize
+        };
         let selector = args
             .get(selector_index)
             .and_then(|arg| string_literal(arg).or_else(|| selector_global(arg, facts)));
@@ -6913,14 +7599,20 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
     let known_receiver = printed_receiver == facts.self_register
         || printed_receiver == "self"
         || printed_receiver.starts_with("self.")
-        || facts.param_names.values().any(|name| name == printed_receiver)
+        || facts
+            .param_names
+            .values()
+            .any(|name| name == printed_receiver)
         || facts.instance_vars.contains_key(printed_receiver)
         || facts.instance_vars.contains_key(receiver.as_str())
         || facts.class_vars.contains_key(printed_receiver)
         || facts.import_vars.contains_key(receiver.as_str())
         || facts.param_names.contains_key(printed_receiver)
         || facts.param_names.contains_key(receiver.as_str())
-        || facts.param_names.values().any(|name| name == receiver.as_str())
+        || facts
+            .param_names
+            .values()
+            .any(|name| name == receiver.as_str())
         || facts.locals.contains_key(printed_receiver)
         || facts.locals.contains_key(receiver.as_str())
         || line_fact.as_ref().is_some_and(|fact| fact.class.is_some());
@@ -7255,13 +7947,8 @@ fn ordered_declared_arguments(
 /// dropped from a Swift method call rather than printed as an argument.
 fn is_folded_constant(arg: &str) -> bool {
     let arg = arg.trim();
-    if let Some(hex) = arg
-        .strip_prefix("0x")
-        .or_else(|| arg.strip_prefix("0X"))
-    {
-        return !hex.is_empty()
-            && hex.len() >= 9
-            && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(hex) = arg.strip_prefix("0x").or_else(|| arg.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.len() >= 9 && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
     false
 }
@@ -7306,12 +7993,7 @@ fn mechanical_send(
             .unwrap_or_default(),
     };
     Some(render_method_send_typed(
-        &receiver,
-        &name,
-        &labels,
-        selector,
-        call_args,
-        &declared,
+        &receiver, &name, &labels, selector, call_args, &declared,
     ))
 }
 
@@ -7386,7 +8068,9 @@ fn class_reference_name(arg: &str) -> Option<String> {
     (!class.is_empty()
         && class.len() <= 80
         && class.starts_with(|c: char| c.is_ascii_uppercase())
-        && class.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        && class
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     .then(|| class.to_owned())
 }
 
@@ -7463,7 +8147,11 @@ fn stub_selector_candidates(stub: &str) -> Vec<String> {
         return out;
     }
     let trailing = stub.ends_with('_');
-    let core = if trailing { &stub[..stub.len() - 1] } else { stub };
+    let core = if trailing {
+        &stub[..stub.len() - 1]
+    } else {
+        stub
+    };
     if core.is_empty() {
         return out;
     }
@@ -7601,8 +8289,12 @@ fn printed_message_selectors(text: &str) -> Vec<Vec<String>> {
         let args_text = &text[open + 1..close - 1];
         if matches!(
             name,
-            "objc_msgSend" | "objc_msgSend_stret" | "objc_msgSend_fpret" | "objc_msgSend_fp2ret"
-                | "objc_msgSendSuper" | "objc_msgSendSuper2"
+            "objc_msgSend"
+                | "objc_msgSend_stret"
+                | "objc_msgSend_fpret"
+                | "objc_msgSend_fp2ret"
+                | "objc_msgSendSuper"
+                | "objc_msgSendSuper2"
         ) {
             let args = split_args(args_text);
             let index = if name == "objc_msgSend_stret" { 2 } else { 1 };
@@ -7653,12 +8345,7 @@ fn string_literal(text: &str) -> Option<String> {
 /// with readable Swift identifiers, never dropped (the overflow test is
 /// real).
 fn rewrite_compiler_helpers(text: &str) -> String {
-    let mut out = text.to_owned();
-    // Alignment masks produced by stack-allocation code (`(size + 0xf) &
-    // 0xfffffffffffffff0`) read as the bitwise complement of the low nibble.
-    out = out
-        .replace("0xfffffffffffffff0", "~0xf")
-        .replace("0xfffffffffffffff8", "~0x7");
+    let mut out = complement_stack_masks(text);
     out = out
         .replace("__result_rdx()", "result_rdx")
         .replace("__result_rax()", "result_rax")
@@ -7722,8 +8409,14 @@ fn rewrite_compiler_helpers(text: &str) -> String {
     for (head, tail) in [
         ("__x86_cond_o(__flags_x86_add_add64(", "overflow_add64("),
         ("__x86_cond_vs(__flags_x86_add_add64(", "overflow_add64("),
-        ("__a64_cond_vs(__flags_aarch64_add_add64(", "overflow_add64("),
-        ("__a64_cond_vs(__flags_aarch64_adds_add64(", "overflow_add64("),
+        (
+            "__a64_cond_vs(__flags_aarch64_add_add64(",
+            "overflow_add64(",
+        ),
+        (
+            "__a64_cond_vs(__flags_aarch64_adds_add64(",
+            "overflow_add64(",
+        ),
     ] {
         out = unwrap_nested_call(&out, head, tail);
     }
@@ -7732,6 +8425,145 @@ fn rewrite_compiler_helpers(text: &str) -> String {
         .replace("__x86_cond_", "cond_")
         .replace("__a64_cond_", "cond_a64_");
     rename_runtime_calls(&out)
+}
+
+/// Stack-allocation alignment masks: a 64-bit `0x<hex>` literal directly
+/// on the right of a bitwise `&` whose high bits are all ones and whose low
+/// `k` bits (`1 <= k <= 32`) are all zero is the complement of that low
+/// field: `x & 0xfffffffffffffff0` → `x & ~0xf`,
+/// `x & 0xfffffffffffffff8` → `x & ~0x7`,
+/// `x & 0xffffffffff000000` → `x & ~0xffffff`. Only an `&` operand is
+/// rewritten; a comparison (`x == 0xfffffffffffffff0`), an addition
+/// (`x + 0xfffffffffffffff0`), another bitwise operator (`|`, `^`), a call
+/// argument and a `&`-left operand keep the literal. The `0x` must start a
+/// token (not the tail of a longer number or identifier) and the literal
+/// must be 16 hex digits (a 32-bit `~0xf`-style mask is not a 64-bit
+/// complement) ending at the line or before whitespace, `;`, `,` or `)`.
+fn complement_stack_masks(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    // Text before `cursor` has already been written to `out`.
+    let mut cursor = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'&' {
+            index += 1;
+            continue;
+        }
+        // Only a single `&` can be the bitwise binary operator; a logical
+        // `&&` is skipped whole.
+        if bytes.get(index + 1) == Some(&b'&') {
+            index += 2;
+            continue;
+        }
+        // What precedes the `&` decides whether it can be a bitwise binary
+        // operator: a value ends before it (`v1 &`, `) &`, `0x.. &`).
+        if !bitwise_and_after_operand(text, index) {
+            index += 1;
+            continue;
+        }
+        // The right operand: whitespace, then `0x` + 16 hex digits that
+        // ends the operand (end of line, whitespace, `;`, `,` or `)`).
+        let mut start = index + 1;
+        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        let end = start + 18;
+        if end > bytes.len()
+            || bytes.get(start) != Some(&b'0')
+            || !matches!(bytes.get(start + 1), Some(b'x') | Some(b'X'))
+        {
+            index += 1;
+            continue;
+        }
+        let digits = &text[start + 2..end];
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            index += 1;
+            continue;
+        }
+        let after = bytes.get(end).copied();
+        let ends_operand =
+            after.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b';' | b',' | b')'));
+        if !ends_operand {
+            index += 1;
+            continue;
+        }
+        let Some(mask) = mask_complement_value(digits) else {
+            index += 1;
+            continue;
+        };
+        out.push_str(&text[cursor..index]);
+        out.push_str(&text[index..start]);
+        out.push_str("~0x");
+        out.push_str(&format!("{mask:x}"));
+        cursor = end;
+        index = end;
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Whether the `&` at `at` can be the bitwise binary operator: the
+/// preceding token (ignoring whitespace) is a value-like token (an
+/// identifier, number, `)` or `]`), not an operator or an opening bracket.
+/// A `&` at the start of an expression (bitwise-and `&x` not produced by
+/// the emitter) and one after `(`, `,`, `=`, an operator or a keyword such
+/// as `return` stay untouched.
+fn bitwise_and_after_operand(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut end = at;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end == 0 {
+        return false;
+    }
+    let last = bytes[end - 1];
+    if last == b')' || last == b']' {
+        return true;
+    }
+    if !(last.is_ascii_alphanumeric() || last == b'_') {
+        return false;
+    }
+    // The word before the `&` (a number or an identifier; keywords such as
+    // `return` or `in` do not end a value).
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let word = &text[start..end];
+    if word.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    !matches!(
+        word,
+        "return" | "case" | "if" | "while" | "in" | "else" | "not" | "true" | "false" | "nil"
+    )
+}
+
+/// The complement masks for a 64-bit all-ones-high/zero-low field: the low
+/// `k` bits (`1 <= k <= 32`) are zero and all higher bits are one. Returns
+/// the low field (`2^k - 1`) to spell `~0x<field>`. `None` for any other
+/// value (not a mask: trailing ones, e.g. `0xfffffffffffffff1`).
+fn mask_complement_value(digits: &str) -> Option<u64> {
+    let value = u64::from_str_radix(digits, 16).ok()?;
+    let zeros = value.trailing_zeros();
+    if zeros == 0 || zeros > 32 {
+        return None;
+    }
+    let inverted = !value;
+    // The low `zeros` bits are the whole complement: no one bit may remain
+    // above them (`0xfffffff0fffffff0` is not a field mask).
+    if inverted != (1u64 << zeros) - 1 {
+        return None;
+    }
+    Some(inverted)
 }
 
 /// Any remaining callee the runtime table classifies (`runtime_evidence`:
@@ -7755,7 +8587,9 @@ fn rename_runtime_calls(text: &str) -> String {
         if (b.is_ascii_alphabetic() || b == b'_' || b == b'$') && digit_guard {
             let start = index;
             while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'$')
             {
                 index += 1;
             }
@@ -7775,7 +8609,8 @@ fn rename_runtime_calls(text: &str) -> String {
                     .strip_prefix("swift_")
                     .or_else(|| symbol.strip_prefix("objc_"))
                     .unwrap_or(symbol);
-                if !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     out.push_str("Swift.");
                     out.push_str(base);
                     continue;
@@ -7791,64 +8626,477 @@ fn rename_runtime_calls(text: &str) -> String {
     out
 }
 
-/// SSE scalar bit-max/min helpers (`__x86_float_bits64_maximum__xmm4(mxcsr=...,
-/// xmm4=0x..., src=...)`) spelled as Swift `max` / `min` of the two values.
-fn rewrite_float_bits_helpers(text: &str) -> String {
-    let mut out = text.to_owned();
-    for (prefix, op) in [
-        ("__x86_float_bits64_maximum__", "max"),
-        ("__x86_float_bits64_minimum__", "min"),
-    ] {
-        let mut cursor = 0usize;
-        while let Some(offset) = out[cursor..].find(prefix) {
-            let start = cursor + offset;
-            let mut name_end = start + prefix.len();
-            let bytes = out.as_bytes();
-            while name_end < bytes.len()
-                && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
-            {
-                name_end += 1;
-            }
-            let Some(open) = out[name_end..].find('(').map(|at| name_end + at) else {
-                break;
-            };
-            let Some(len) = matching_close(&out[open + 1..]) else {
-                break;
-            };
-            let close = open + 1 + len;
-            let args = split_args(&out[open + 1..close - 1]);
-            let mut value = None;
-            let mut source = None;
-            for arg in &args {
-                let Some((key, raw)) = arg.split_once('=') else {
-                    continue;
-                };
-                let key = key.trim();
-                let raw = raw.trim();
-                if key.starts_with("xmm") {
-                    if let Some(bits) = raw
-                        .strip_prefix("0x")
-                        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-                    {
-                        let float = f64::from_bits(bits);
-                        if float.is_finite() {
-                            value = Some(format!("{float:?}"));
-                        }
-                    }
-                } else if key == "src" {
-                    source = Some(raw.to_owned());
+/// The `key=value` operands of a helper call text, in argument order.
+fn float_helper_operands(args: &[String]) -> Vec<(String, String)> {
+    args.iter()
+        .filter_map(|arg| {
+            let (key, raw) = arg.split_once('=')?;
+            Some((key.trim().to_owned(), raw.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// Whether an identity control argument (`fpcr=fpcr`, `mxcsr=mxcsr`,
+/// `fpsr=fpsr`, `nzcv=nzcv`) repeats the register's own name: it adds no
+/// value the Swift spelling would lose.
+fn is_identity_control(key: &str, value: &str) -> bool {
+    matches!(key, "fpcr" | "fpsr" | "nzcv" | "mxcsr" | "mxcsr_status") && key == value
+}
+
+/// Whether `key` is an x86 lane register key (`xmm0`..`xmm15`).
+fn is_xmm_key(key: &str) -> bool {
+    key.strip_prefix("xmm")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `key` is an AArch64 lane register key (`v0`..`v31`, `s0`..,
+/// `d0`..).
+fn is_a64_lane_key(key: &str) -> bool {
+    let rest = key
+        .strip_prefix('v')
+        .or_else(|| key.strip_prefix('d'))
+        .or_else(|| key.strip_prefix('s'));
+    rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `key` is an AArch64 integer register key (`x0`..`x30`,
+/// `w0`..`w30`).
+fn is_gpr_key(key: &str) -> bool {
+    let rest = key.strip_prefix('x').or_else(|| key.strip_prefix('w'));
+    rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `operand` may stand as an operand of an infix arithmetic
+/// expression written without parentheses: a plain value — an identifier
+/// or member chain, a call or subscript chain, a numeric literal, or a
+/// fully parenthesised expression (with any postfix chain). A top-level
+/// operator, ternary, assignment or unary prefix is not, so its helper
+/// keeps the named call form.
+fn float_infix_operand(operand: &str) -> bool {
+    let trimmed = operand.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
                 }
             }
-            let (Some(value), Some(source)) = (value, source) else {
-                cursor = name_end;
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'0'..=b'9' | b'.' => {}
+            _ if depth > 0 => {}
+            // A unary sign belongs to a numeric literal (`-24.0`).
+            b'-' | b'+' if index == 0 => {}
+            _ => return false,
+        }
+    }
+    depth == 0
+}
+
+/// An arithmetic helper call as an infix expression when both operands can
+/// stand unparenthesised, otherwise as the named call `floatAdd` etc.
+fn float_arithmetic(symbol: &str, left: &str, right: &str) -> String {
+    if float_infix_operand(left) && float_infix_operand(right) {
+        // A negative literal operand keeps its own parentheses so the
+        // expression never reads as an operator pair (`a + -b`).
+        let parenthesise = |operand: &str| {
+            let trimmed = operand.trim();
+            if trimmed.starts_with('-') {
+                format!("({trimmed})")
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        return format!("{} {symbol} {}", parenthesise(left), parenthesise(right));
+    }
+    let name = match symbol {
+        "+" => "floatAdd",
+        "-" => "floatSubtract",
+        "*" => "floatMultiply",
+        _ => "floatDivide",
+    };
+    format!("{name}({left}, {right})")
+}
+
+/// The register suffix a helper name ends with (`__xmm3`, `__v14`,
+/// `__flags`): the text after the last `__`.
+fn helper_register_suffix(name: &str) -> &str {
+    name.rsplit("__").next().unwrap_or("")
+}
+
+/// The readable Swift spelling of one scalar floating-point helper call,
+/// or `None` to keep the call as printed. `name` is the identifier as
+/// printed and `args` the trimmed arguments.
+///
+/// Each rule is stated by the helper's own name and IR definition, keeps
+/// the instruction's operand order (left first, as the effect defines it,
+/// never the register-set order) and keeps every semantic it cannot
+/// express:
+///
+/// * arithmetic: `__x86_float_bits64_{add,subtract,multiply,divide}__xmmN(xmmN=a, src=b)`
+///   and `__aarch64_float_bits64_{add,subtract,multiply,divide}__vN(src1=a, src2=b)`
+///   become `a + b` etc. when both operands are plain values, otherwise
+///   `floatAdd(a, b)` and so on (every operand is a 64-bit double lane);
+/// * AArch64 min/max: `__aarch64_float_bits64_maximum__vN(src1=a, src2=b)`
+///   becomes `floatMax(a, b)` and `minimum` `floatMin(a, b)` (IEEE
+///   propagate-NaN form), `maximum_number`/`minimum_number` (the NaN-
+///   ignoring `fmaxnm`/`fminnm`) `floatMaxNumber(a, b)` /
+///   `floatMinNumber(a, b)`: the NaN rule is kept distinct, never folded
+///   into a propagating or Scala-style spelling;
+/// * x86 comparisons:
+///   `__x86_float_bits64_compare_{unordered,ordered}__flags(xmmN=a, src=b)`
+///   become `floatCompareUnorderedFlags(a, b)` /
+///   `floatCompareOrderedFlags(a, b)`: the result is the flag tuple the
+///   following `cond_*` reads, unordered sets ZF/CF/PF, ordered clears
+///   them without NaN; the names state both operand order and that the
+///   value is flags;
+/// * AArch64 unary: `abs__vN` (source operand) becomes `abs(x)`,
+///   `negate__vN` becomes `-x` when `x` is a plain value and
+///   `floatNegate(x)` otherwise;
+/// * integer-to-float lane conversions: `__x86_float_bits64_integer_bits{64,32}_from_signed__xmmN`
+///   become `doubleFromSignedInt64(src)` / `doubleFromSignedInt32(src)`,
+///   and `__aarch64_float_fixed_bits64_from_{i,u}{64,32}_frac0_fpcr__vN`
+///   `doubleFromSignedInt64` / `doubleFromUnsignedInt64` (32-bit integer
+///   sources likewise) of the source register operand: only the unscaled
+///   `frac0` form, so a fixed-point scale is never lost;
+/// * `__float_<pred>(a, b)` (the two operands in instruction order; the
+///   source layer has dropped an identity `fpcr`/`arm_fpscr`) becomes
+///   `floatCompare<Pred>(a, b)` with the predicate letters the emitter's
+///   recipe gives (`uge`, `olt`, ...; the leading `u`/`o` is the
+///   unordered/ordered rule). A call with a separate control word or with
+///   it first (`__float_uge(fpcr, a, b)`, the register-set order) is kept
+///   as printed.
+///
+/// A call with a missing or repeated operand, an extra non-identity
+/// control argument (`mxcsr=other`, `fpcr=other`), or a helper outside
+/// these families returns `None` and stays as printed.
+fn readable_float_helper(name: &str, args: &[String]) -> Option<String> {
+    let operands = float_helper_operands(args);
+    if operands.len() != args.len() {
+        // A positional call (the `__float_` predicates): handled last.
+        if let Some(pred) = name.strip_prefix("__float_") {
+            const PREDICATES: [&str; 12] = [
+                "oeq", "olt", "ole", "ogt", "oge", "ord", "une", "ult", "ule", "ugt", "uge", "uno",
+            ];
+            if !PREDICATES.contains(&pred) {
+                return None;
+            }
+            // A control word first (`__float_uge(fpcr, v0, v1)`) is the
+            // older register-set order: the operands are not in the
+            // comparison's order, so it stays as printed.
+            if args
+                .first()
+                .is_some_and(|arg| matches!(arg.trim(), "fpcr" | "arm_fpscr"))
+            {
+                return None;
+            }
+            if args.iter().any(|arg| arg.contains('=')) {
+                return None;
+            }
+            // An explicit control word (when not the identity one the
+            // source layer hid) is the caller's rounding state; the call
+            // keeps it rather than dropping it.
+            if args.len() != 2 {
+                return None;
+            }
+            let (first, second) = (args.first()?.trim(), args.get(1)?.trim());
+            let mut chars = pred.chars();
+            let upper = chars.next()?.to_ascii_uppercase();
+            return Some(format!(
+                "floatCompare{upper}{}({first}, {second})",
+                chars.as_str()
+            ));
+        }
+        return None;
+    }
+    // Every key must be a register/lane key, an operand name or an
+    // identity control; anything else (a non-identity control word, an
+    // unknown role) keeps the original call.
+    let ordinary = |key: &str| {
+        is_xmm_key(key)
+            || is_a64_lane_key(key)
+            || is_gpr_key(key)
+            || matches!(key, "src" | "src1" | "src2" | "src3")
+    };
+    if operands
+        .iter()
+        .any(|(key, value)| !ordinary(key) && !is_identity_control(key, value))
+    {
+        return None;
+    }
+    let value_of = |keys: &[&str]| -> Option<Vec<String>> {
+        let mut found: Vec<Option<String>> = vec![None; keys.len()];
+        for (key, value) in &operands {
+            if let Some(index) = keys.iter().position(|wanted| *wanted == key) {
+                if found[index].replace(value.clone()).is_some() {
+                    return None;
+                }
+            }
+        }
+        found.into_iter().collect()
+    };
+    let suffix = helper_register_suffix(name);
+    let a64 = |op: &str| name.starts_with(&format!("__aarch64_float_bits64_{op}__"));
+    // Arithmetic.
+    for (prefix, symbol) in [
+        ("__x86_float_bits64_add__", "+"),
+        ("__x86_float_bits64_subtract__", "-"),
+        ("__x86_float_bits64_multiply__", "*"),
+        ("__x86_float_bits64_divide__", "/"),
+    ] {
+        if name.starts_with(prefix) {
+            if !is_xmm_key(suffix) {
+                return None;
+            }
+            let values = value_of(&[suffix, "src"])?;
+            return Some(float_arithmetic(symbol, &values[0], &values[1]));
+        }
+    }
+    for (op, symbol) in [
+        ("add", "+"),
+        ("subtract", "-"),
+        ("multiply", "*"),
+        ("divide", "/"),
+    ] {
+        if a64(op) {
+            let values = value_of(&["src1", "src2"])?;
+            return Some(float_arithmetic(symbol, &values[0], &values[1]));
+        }
+    }
+    // AArch64 min/max: the NaN rule stays in the name.
+    for (op, readable) in [
+        ("maximum", "floatMax"),
+        ("minimum", "floatMin"),
+        ("maximum_number", "floatMaxNumber"),
+        ("minimum_number", "floatMinNumber"),
+    ] {
+        if a64(op) {
+            let values = value_of(&["src1", "src2"])?;
+            return Some(format!("{readable}({}, {})", values[0], values[1]));
+        }
+    }
+    // x86 ordered/unordered comparisons: the result is the flag tuple
+    // (`__flags` suffix), the operands are the lane register and `src=`.
+    for (op, readable) in [
+        ("compare_unordered", "floatCompareUnorderedFlags"),
+        ("compare_ordered", "floatCompareOrderedFlags"),
+    ] {
+        let prefix = format!("__x86_float_bits64_{op}__");
+        if name.starts_with(&prefix) {
+            if suffix != "flags" {
+                return None;
+            }
+            // The lane operand's key varies with the register read (`xmm0`,
+            // `xmm1`, ...); the result is the flag tuple, not a register.
+            let lane = operands
+                .iter()
+                .find(|(key, _)| is_xmm_key(key))
+                .map(|(key, _)| key.clone())?;
+            let values = value_of(&[lane.as_str(), "src"])?;
+            return Some(format!("{readable}({}, {})", values[0], values[1]));
+        }
+    }
+    // AArch64 unary abs/negate: the source is the one operand register
+    // that is not the helper's result register (or the result register
+    // itself when it is the only one).
+    for (op, unary) in [("abs", "abs"), ("negate", "negate")] {
+        if a64(op) {
+            if !is_a64_lane_key(suffix) {
+                return None;
+            }
+            let input = operands
+                .iter()
+                .find(|(key, _)| key != suffix && is_a64_lane_key(key))
+                .or_else(|| operands.iter().find(|(key, _)| key == suffix))
+                .map(|(_, value)| value.clone())?;
+            return Some(if unary == "abs" {
+                format!("abs({input})")
+            } else if float_infix_operand(&input) {
+                format!("-{input}")
+            } else {
+                format!("floatNegate({input})")
+            });
+        }
+    }
+    // Integer-to-float conversions: a constructor call takes the whole
+    // source expression as its parenthesised argument.
+    let conversion = |name: &str, src: &str| -> String { format!("{name}({src})") };
+    for (lane, ty) in [("bits64", "double"), ("bits32", "float")] {
+        let stem = format!("__x86_float_{lane}_integer_bits");
+        if name.starts_with(&stem) && name.contains("_from_signed__") && is_xmm_key(suffix) {
+            let width = name.strip_prefix(&stem)?.split_once("_from_signed__")?.0;
+            let src = value_of(&["src"])?.remove(0);
+            return match width {
+                "64" => Some(conversion(&format!("{ty}FromSignedInt64"), &src)),
+                "32" => Some(conversion(&format!("{ty}FromSignedInt32"), &src)),
+                _ => None,
+            };
+        }
+    }
+    for (width, ty) in [("64", "double"), ("32", "float")] {
+        for (op, source) in [
+            ("from_i64", "SignedInt64"),
+            ("from_i32", "SignedInt32"),
+            ("from_u64", "UnsignedInt64"),
+            ("from_u32", "UnsignedInt32"),
+        ] {
+            let prefix = format!("__aarch64_float_fixed_bits{width}_{op}_frac0_fpcr__");
+            if name.starts_with(&prefix) {
+                if !is_a64_lane_key(suffix) {
+                    return None;
+                }
+                let input = operands
+                    .iter()
+                    .find(|(key, _)| key != suffix && ordinary(key))
+                    .or_else(|| operands.iter().find(|(key, _)| key == suffix))
+                    .map(|(_, value)| value.clone())?;
+                return Some(conversion(&format!("{ty}From{source}"), &input));
+            }
+        }
+    }
+    None
+}
+
+/// The legacy x86 bit-max/min rewrite: an `xmmN` argument holding a
+/// finite double bit pattern and a `src=` argument print as
+/// `max(value, src)` / `min(value, src)`. Kept for the spellings earlier
+/// tests pin; other helpers go through [`readable_float_helper`].
+fn rewrite_x86_bit_max_min(text: &str, prefix: &str, op: &str) -> String {
+    let mut out = text.to_owned();
+    let mut cursor = 0usize;
+    while let Some(offset) = out[cursor..].find(prefix) {
+        let start = cursor + offset;
+        let mut name_end = start + prefix.len();
+        let bytes = out.as_bytes();
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
+        {
+            name_end += 1;
+        }
+        let Some(open) = out[name_end..].find('(').map(|at| name_end + at) else {
+            break;
+        };
+        let Some(len) = matching_close(&out[open + 1..]) else {
+            break;
+        };
+        let close = open + 1 + len;
+        let args = split_args(&out[open + 1..close - 1]);
+        let mut value = None;
+        let mut source = None;
+        for arg in &args {
+            let Some((key, raw)) = arg.split_once('=') else {
                 continue;
             };
-            let replacement = format!("{op}({value}, {source})");
-            out.replace_range(start..close, &replacement);
-            cursor = start + replacement.len();
+            let key = key.trim();
+            let raw = raw.trim();
+            if key.starts_with("xmm") {
+                if let Some(bits) = raw
+                    .strip_prefix("0x")
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                {
+                    let float = f64::from_bits(bits);
+                    if float.is_finite() {
+                        value = Some(format!("{float:?}"));
+                    }
+                }
+            } else if key == "src" {
+                source = Some(raw.to_owned());
+            }
+        }
+        let (Some(value), Some(source)) = (value, source) else {
+            cursor = name_end;
+            continue;
+        };
+        let replacement = format!("{op}({value}, {source})");
+        out.replace_range(start..close, &replacement);
+        cursor = start + replacement.len();
+    }
+    out
+}
+
+/// One scan of floating-point helper calls in `text`, rewriting each call
+/// whose arguments (themselves rewritten first, innermost out) a
+/// [`readable_float_helper`] rule accepts. A call with no rule keeps its
+/// text; the scan continues inside its argument list so a nested helper
+/// there is still rewritten.
+fn rewrite_float_helpers_at_depth(text: &str, depth: u8) -> String {
+    const PREFIXES: [&str; 8] = [
+        "__x86_float_",
+        "__aarch64_float_",
+        "__float_",
+        "__arm32_float_",
+        "__aarch64_vector_float_",
+        "__x86_vector_float_",
+        "__x86_float_bits",
+        "__aarch64_float_bits",
+    ];
+    if depth > 6 {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    let mut cursor = 0usize;
+    while let Some(at) = out[cursor..].find("__") {
+        let start = cursor + at;
+        let bytes = out.as_bytes();
+        // The `__` must begin an identifier, not sit inside another name.
+        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            cursor = start + 2;
+            continue;
+        }
+        let mut name_end = start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
+        {
+            name_end += 1;
+        }
+        let name = &out[start..name_end];
+        if !PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
+            cursor = name_end;
+            continue;
+        }
+        if out.as_bytes().get(name_end) != Some(&b'(') {
+            cursor = name_end;
+            continue;
+        }
+        let open = name_end;
+        let Some(len) = matching_close(&out[open + 1..]) else {
+            break;
+        };
+        let close = open + 1 + len;
+        let args: Vec<String> = split_args(&out[open + 1..close - 1])
+            .into_iter()
+            .map(|arg| rewrite_float_helpers_at_depth(&arg, depth + 1))
+            .collect();
+        match readable_float_helper(name, &args) {
+            Some(replacement) => {
+                out.replace_range(start..close, &replacement);
+                cursor = start + replacement.len();
+            }
+            // Unknown or malformed: keep the call; the scan goes on inside
+            // its arguments so a nested helper is still rewritten.
+            None => cursor = name_end,
         }
     }
     out
+}
+
+/// Readable Swift spellings of scalar floating-point helpers: the x86
+/// bit-max/min as `max`/`min` with a constant lane, and the arithmetic,
+/// min/max, compare, unary and integer-conversion helpers of both
+/// architectures by [`readable_float_helper`]. Nested helper calls in an
+/// argument are rewritten before the outer call, so an infix result pasted
+/// into an outer expression is never misread (it keeps its own spaces and
+/// so takes the named-call form). A helper outside those families is left
+/// as printed.
+fn rewrite_float_bits_helpers(text: &str) -> String {
+    let mut out = rewrite_x86_bit_max_min(text, "__x86_float_bits64_maximum__", "max");
+    out = rewrite_x86_bit_max_min(&out, "__x86_float_bits64_minimum__", "min");
+    rewrite_float_helpers_at_depth(&out, 0)
 }
 
 /// Replace a nested flag call `head<args>)` (the head ending in `(` and
@@ -7898,9 +9146,12 @@ fn decode_small_strings(text: &str, facts: &Facts<'_>) -> String {
             && bytes
                 .get(index + 1)
                 .is_some_and(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'x'))
-            && !(index > 0 && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'));
-        if (bytes[index] == b'0' && bytes.get(index + 1) == Some(&b'x')
-            && !(index > 0 && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_')))
+            && !(index > 0
+                && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'));
+        if (bytes[index] == b'0'
+            && bytes.get(index + 1) == Some(&b'x')
+            && !(index > 0
+                && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_')))
             || bare_zero
         {
             let first_start = index;
@@ -7928,8 +9179,8 @@ fn decode_small_strings(text: &str, facts: &Facts<'_>) -> String {
                     && bytes[second] == b'0'
                     && bytes.get(second + 1) == Some(&b'x')
                     && let Some((high, second_end)) = parse_hex_u64(text, second)
-                    && let Some(decoded) = small_string_pair(low, high)
-                        .or_else(|| large_string_pair(low, high, facts))
+                    && let Some(decoded) =
+                        small_string_pair(low, high).or_else(|| large_string_pair(low, high, facts))
                 {
                     out.push('"');
                     out.push_str(&decoded.replace('\\', "\\\\").replace('"', "\\\""));
@@ -8101,14 +9352,18 @@ fn map_tokens(line: &SourceLine, new_text: &str, line_origin: OriginId) -> Vec<T
         let start = index;
         let class = if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
             while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'$')
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'$')
             {
                 index += 1;
             }
             LexClass::Word
         } else if b.is_ascii_digit() {
             while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'.')
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'.')
             {
                 index += 1;
             }
@@ -8146,7 +9401,11 @@ fn map_tokens(line: &SourceLine, new_text: &str, line_origin: OriginId) -> Vec<T
             let index = candidates.remove(0);
             consumed[index] = true;
             let token = &line.tokens[index];
-            origin = if token.origin != 0 { token.origin } else { line_origin };
+            origin = if token.origin != 0 {
+                token.origin
+            } else {
+                line_origin
+            };
             entity = token.entity;
             assumption = token.assumption;
             basis = token.basis;
@@ -8155,18 +9414,17 @@ fn map_tokens(line: &SourceLine, new_text: &str, line_origin: OriginId) -> Vec<T
             }
         } else if class == LexClass::Word
             && !word_keyword
-            && bytes[index..]
-                .iter()
-                .find(|b| !b.is_ascii_whitespace())
-                == Some(&b'(')
-            && let Some(position) = call_entities
-                .iter()
-                .position(|&index| !consumed[index])
+            && bytes[index..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(')
+            && let Some(position) = call_entities.iter().position(|&index| !consumed[index])
         {
             let index = call_entities[position];
             consumed[index] = true;
             let token = &line.tokens[index];
-            origin = if token.origin != 0 { token.origin } else { line_origin };
+            origin = if token.origin != 0 {
+                token.origin
+            } else {
+                line_origin
+            };
             entity = token.entity;
             assumption = token.assumption;
             basis = token.basis;
