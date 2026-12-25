@@ -1343,3 +1343,90 @@ fn comparisons_and_arrows_are_not_generic_arguments() {
     // A dereference-cast operand with an unclosed generic is not split.
     assert_eq!(swift_expr("*(uint64_t*)Array<Int"), "*(uint64_t*)Array<Int");
 }
+
+#[test]
+fn wide_integer_cast_of_dereference_is_pointee() {
+    // The emitter's 128-bit xmm-pair result: `(uint128_t)*v11`.
+    assert_eq!(swift_expr("(uint128_t)*v11"), "v11.pointee");
+    assert_eq!(swift_expr("(int128_t)*v11"), "v11.pointee");
+    assert_eq!(swift_expr("(uint128_t)*self.field"), "self.field.pointee");
+    assert_eq!(swift_expr("(uint128_t)*arr[i]"), "arr[i].pointee");
+    assert_eq!(swift_expr("(uint128_t)*foo()"), "foo().pointee");
+    assert_eq!(swift_expr("(uint128_t)*(a + 8)"), "(a + 8).pointee");
+    assert_eq!(swift_expr("(uint128_t)*(v11)"), "v11.pointee");
+    assert_eq!(
+        swift_expr("(uint128_t)*&someSymbol"),
+        "(&someSymbol).pointee"
+    );
+    // A pointer-cast operand takes the existing deref-cast path: the
+    // 128-bit cast wraps the `UInt64` dereference.
+    assert_eq!(
+        swift_expr("(uint128_t)*(uint64_t*)v13"),
+        "UInt128(v13.pointee)"
+    );
+    // Inside expressions, declarations and call arguments with spacing.
+    assert_eq!(
+        swift_expr("foo(a, (uint128_t)*v11, b)"),
+        "foo(a, v11.pointee, b)"
+    );
+    assert_eq!(swift_expr("x ^ (uint128_t)*v11"), "x ^ v11.pointee");
+    assert_eq!(
+        swift_decl("uint128_t v14 = (uint128_t)*v11;"),
+        "let v14: UInt128 = v11.pointee"
+    );
+    assert_eq!(
+        swift_expr("__aarch64_float_bits64_subtract__v0(src1=v1, src2=(uint128_t)*v2)"),
+        "__aarch64_float_bits64_subtract__v0(src1=v1, src2=v2.pointee)"
+    );
+    assert_eq!(swift_expr("(uint128_t)*v11 + 1"), "v11.pointee + 1");
+    // Not a dereference: a cast of a plain value keeps its constructor.
+    assert_eq!(swift_expr("(uint128_t)v11"), "UInt128(v11)");
+    assert_eq!(swift_expr("(uint128_t)0x10"), "UInt128(0x10)");
+    assert_eq!(
+        swift_expr("(uint128_t)x * (uint128_t)*y"),
+        "UInt128(x) * y.pointee"
+    );
+    // Narrower casts keep the rewrite pass's existing spelling: a scalar
+    // cast whose operand is a bare pointer dereference `*x` was not
+    // rewritten before (only `*(T*)` pointer-cast operands were), so it
+    // passes through here and the source layer's later dereference pass
+    // spells the `*`.
+    assert_eq!(swift_expr("(uint64_t)*v11"), "(uint64_t)*v11");
+    assert_eq!(swift_expr("(uint32_t)*v11"), "(uint32_t)*v11");
+    assert_eq!(swift_expr("(uint8_t)*v11"), "(uint8_t)*v11");
+    assert_eq!(swift_expr("(int64_t)*v11"), "(int64_t)*v11");
+    assert_eq!(swift_expr("(int32_t)*v11"), "(int32_t)*v11");
+    assert_eq!(swift_expr("(int16_t)*v11"), "(int16_t)*v11");
+    assert_eq!(swift_expr("(uint16_t)*v11"), "(uint16_t)*v11");
+    assert_eq!(swift_expr("(int8_t)*v11"), "(int8_t)*v11");
+    assert_eq!(swift_expr("(uintptr_t)*v11"), "(uintptr_t)*v11");
+    assert_eq!(swift_expr("(intptr_t)*v11"), "(intptr_t)*v11");
+    assert_eq!(swift_expr("(size_t)*v11"), "(size_t)*v11");
+    assert_eq!(swift_expr("(unsigned __int128)*v11"), "v11.pointee");
+    assert_eq!(swift_expr("(int128_t)*v11"), "v11.pointee");
+    // A pointer-cast dereference is untouched by this rule.
+    assert_eq!(swift_expr("*(uint128_t*)v11"), "v11.pointee");
+    // A binary operator before the cast is not an operand end: the cast of
+    // the dereference still rewrites after it.
+    assert_eq!(swift_expr("x * (uint128_t)*v11"), "x * v11.pointee");
+    assert_eq!(swift_expr("a ? (uint128_t)*v11 : b"), "a ? v11.pointee : b");
+    assert_eq!(swift_expr("-(uint128_t)*v11"), "-v11.pointee");
+    // A cast directly after an operand is not a cast (`f (T)x`).
+    assert_eq!(swift_expr("f (uint128_t)*v11"), "f (uint128_t)*v11");
+}
+
+#[test]
+fn nested_uint128_constructor_is_left_as_written() {
+    // `UInt128(UInt64(x))` truncates then widens: not identity for a
+    // negative or garbage upper half, so it stays visible.
+    assert_eq!(swift_expr("UInt128(UInt64(v9))"), "UInt128(UInt64(v9))");
+    assert_eq!(
+        swift_expr("UInt128(UInt64(v14 != 0 ? 0x4048000000000000 : 0x4008000000000000))"),
+        "UInt128(UInt64(v14 != 0 ? 0x4048000000000000 : 0x4008000000000000))"
+    );
+    // The scrollWheel arm with the 128-bit load and a pointer-index offset.
+    assert_eq!(
+        swift_expr("UInt128((UInt64(UInt8(v12 == 0)) * 8 + 0x100046d60).pointee)"),
+        "UInt128((UInt64(UInt8(v12 == 0)) * 8 + 0x100046d60).pointee)"
+    );
+}

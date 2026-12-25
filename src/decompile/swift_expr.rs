@@ -1399,6 +1399,9 @@ fn scalar_type(ty: &str) -> Option<&'static str> {
         return None;
     }
     let swift = swift_primitive(ty)?;
+    // `Void` has no constructor; `CGRect`/`CGPoint`/... and `Selector`/`Self`
+    // are not integer constructors either. The integer widths and the
+    // 128-bit pair (`uint128_t`/`int128_t`/`__int128`) rewrite.
     (swift != "Void").then_some(swift)
 }
 
@@ -2062,14 +2065,16 @@ fn rewrite_deref_address(tokens: &[Token], star: usize) -> Option<(usize, Vec<To
 /// damaged line), is returned unchanged: a rewrite that drops the closing
 /// parenthesis of a leading cast must never add to an imbalance.
 ///
-/// Two expression-level normalizations run on the rewritten tokens: a
-/// `Double(bitPattern: 0x...)` / `Float(bitPattern: 0x...)` /
-/// `CGFloat(bitPattern: 0x...)` constructor with a finite hex bit pattern
-/// (optionally wrapped in `UInt64(...)` / `UInt32(...)`) becomes a decimal
-/// literal, and `*&chain` / `(chain + 0)` / `(chain - 0)` collapse to the
-/// bare chain. A bare hex literal, including one on a ternary branch, is
-/// left as printed: floating-point context has to come from a constructor
-/// or a lane label the source layer turns into one.
+/// Normalizations run on the rewritten tokens: a `Double(bitPattern: 0x...)`
+/// / `Float(bitPattern: 0x...)` / `CGFloat(bitPattern: 0x...)` constructor
+/// with a finite hex bit pattern (optionally wrapped in `UInt64(...)` /
+/// `UInt32(...)`) becomes a decimal literal; `*&chain` / `(chain + 0)` /
+/// `(chain - 0)` collapse to the bare chain; and a 128-bit cast of a
+/// dereference, `(uint128_t)*v11` / `(int128_t)*v11`, prints the value at
+/// the pointer (`v11.pointee`, `(&symbol).pointee`). A bare hex literal,
+/// including one on a ternary branch, is left as printed: floating-point
+/// context has to come from a constructor or a lane label the source layer
+/// turns into one.
 pub fn swift_expr(text: &str) -> String {
     if text.len() > MAX_TEXT {
         return text.to_owned();
@@ -2192,7 +2197,10 @@ pub fn swift_decl_local(line: &str, assigned_later: bool) -> String {
 ///   constructor (`Float(0.5)`) so the type is preserved. Infinite, NaN
 ///   and out-of-width bit patterns are left as written;
 /// * `(chain + 0)` / `(chain - 0)` → `chain` for a bare identifier or
-///   member chain (`(self + 0)` → `self`).
+///   member chain (`(self + 0)` → `self`);
+/// * `(uint128_t)*X` / `(int128_t)*X` → `X.pointee` (or `(&sym).pointee`):
+///   the emitter prints a 128-bit xmm-pair result as a scalar cast of the
+///   pointer it loads through. See [`rewrite_wide_cast_deref`].
 ///
 /// A bare hex literal outside a floating-point constructor is never
 /// converted: a raw 64-bit constant in an expression without a lane or
@@ -2205,6 +2213,11 @@ fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
     let mut index = 0usize;
     while index < tokens.len() {
         if let Some((consumed, replacement)) = bit_pattern_call(tokens, index) {
+            out.extend(replacement);
+            index += consumed;
+            continue;
+        }
+        if let Some((consumed, replacement)) = rewrite_wide_cast_deref(tokens, index) {
             out.extend(replacement);
             index += consumed;
             continue;
@@ -2225,6 +2238,132 @@ fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
         index += 1;
     }
     out
+}
+
+/// Rewrite `(uint128_t)*X` / `(int128_t)*X` → `X.pointee` for a 128-bit
+/// cast of a unary dereference. The emitter prints an xmm-pair result as a
+/// width cast of the pointer (`Class::Flags`: `(uint128_t)*v11`), and the
+/// Swift spelling of the value at the pointer is `v11.pointee` (the
+/// `UInt128` cast is the width the ABI names, not a Swift conversion; a
+/// 128-bit wide load cannot be read through a `UInt64` pointer).
+///
+/// The operand is the unary dereference that follows the cast: `*name`,
+/// `*a.b`, `*arr[i]`, `*foo()`, `*&sym` and `*(expr)` all become
+/// `<operand>.pointee` / `(&sym).pointee`. A cast directly after an
+/// operand (`f (uint128_t)*p`, a call's parenthesised argument) is not a
+/// cast and is rejected by the previous-token check; a binary operator
+/// before the cast (`x * (uint128_t)*y`) is fine. Every narrower cast
+/// (`(uint64_t)*p` keeps its existing spelling) and a cast not followed
+/// by `*` (`(uint128_t)v`) are left alone. The pointer cast `*(T*)` is a
+/// different token shape handled by the main pass.
+fn rewrite_wide_cast_deref(tokens: &[Token], start: usize) -> Option<(usize, Vec<Token>)> {
+    let (consumed, ty) = cast_at(tokens, start)?;
+    let swift = scalar_type(&ty)?;
+    if !matches!(swift, "UInt128" | "Int128") {
+        return None;
+    }
+    if let Some(previous) = start.checked_sub(1).and_then(|i| tokens.get(i))
+        && ends_operand(previous)
+    {
+        return None;
+    }
+    let star = start + consumed;
+    let token = tokens.get(star)?;
+    if token.kind != TokenKind::Punct || token.text != "*" {
+        return None;
+    }
+    let space_before = tokens[start].space_before;
+    let operand_index = star + 1;
+    let operand = tokens.get(operand_index)?;
+    let mut out: Vec<Token> = Vec::new();
+    let next_index = if operand.text == "(" {
+        // `(uint128_t)*(expr)`: the operand is a parenthesised expression.
+        // A pointer-cast operand `*(uint64_t*)p` inside the parentheses was
+        // already rewritten to `p.pointee` by the main pass, so it arrives
+        // here as a normal group.
+        let close = closing_paren(tokens, operand_index)?;
+        let inner = &tokens[operand_index + 1..close - 1];
+        if inner.len() == 1 && inner[0].kind == TokenKind::Ident {
+            out.push(Token {
+                kind: TokenKind::Ident,
+                text: inner[0].text.clone(),
+                space_before,
+            });
+        } else {
+            out.push(Token {
+                kind: TokenKind::Punct,
+                text: "(".to_owned(),
+                space_before,
+            });
+            extend_inner(&mut out, rewrite_tokens(inner));
+            out.push(Token {
+                kind: TokenKind::Punct,
+                text: ")".to_owned(),
+                space_before: false,
+            });
+        }
+        let end = postfix_after(tokens, close);
+        if end > close {
+            extend_inner(&mut out, rewrite_tokens(&tokens[close..end]));
+        }
+        end
+    } else if operand.text == "&" {
+        let value = tokens.get(operand_index + 1)?;
+        if value.kind != TokenKind::Ident {
+            return None;
+        }
+        out.push(Token {
+            kind: TokenKind::Punct,
+            text: "(".to_owned(),
+            space_before,
+        });
+        out.push(Token {
+            kind: TokenKind::Punct,
+            text: "&".to_owned(),
+            space_before: false,
+        });
+        let end = postfix_end(tokens, operand_index + 1);
+        let mut chain = rewrite_tokens(&tokens[operand_index + 1..end]);
+        if let Some(first) = chain.first_mut() {
+            first.space_before = false;
+        }
+        out.extend(chain);
+        out.push(Token {
+            kind: TokenKind::Punct,
+            text: ")".to_owned(),
+            space_before: false,
+        });
+        end
+    } else if operand.kind == TokenKind::Ident {
+        let end = postfix_end(tokens, operand_index);
+        if postfix_stops_on_open_angle(tokens, end) {
+            return None;
+        }
+        let mut chain = rewrite_tokens(&tokens[operand_index..end]);
+        if let Some(first) = chain.first_mut() {
+            first.space_before = space_before;
+        }
+        out.extend(chain);
+        end
+    } else if operand.kind == TokenKind::Number {
+        let mut number = operand.clone();
+        number.space_before = space_before;
+        out.push(number);
+        operand_index + 1
+    } else {
+        return None;
+    };
+    out.push(Token {
+        kind: TokenKind::Punct,
+        text: ".".to_owned(),
+        space_before: false,
+    });
+    out.push(Token {
+        kind: TokenKind::Ident,
+        text: "pointee".to_owned(),
+        space_before: false,
+    });
+    Some((next_index - start, out))
 }
 
 /// Match `Double(bitPattern: value)`, `Float(bitPattern: value)` or
