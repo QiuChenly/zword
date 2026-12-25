@@ -3866,17 +3866,20 @@ fn arm64_source_float_bank(
     let mut args = Vec::new();
     for root in super::xmm_results::FloatConvention::Aapcs64.argument_registers() {
         let Some(var) = register(function, root) else {
-            break;
+            continue;
         };
+        // A register the call site does not list (an earlier one the
+        // caller did not set) is skipped: the bank of an HFA or a
+        // whole-register copy can begin at a later V register.
         let Some(arg) = site
             .args
             .iter()
             .find(|arg| arg.loc == ArgLoc::Register(var))
         else {
-            break;
+            continue;
         };
         if float_held(function, arg) != Held::Set {
-            break;
+            continue;
         }
         let (value, lane) = match float_lane(function, arg.value) {
             Some(found) => found,
