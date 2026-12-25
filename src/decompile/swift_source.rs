@@ -6858,16 +6858,6 @@ fn render_send(name: &str, args_text: &str, facts: &Facts<'_>) -> Option<String>
     None
 }
 
-fn render_method_send(
-    receiver: &str,
-    name: &str,
-    labels: &[String],
-    selector: &str,
-    call_args: &[&String],
-) -> String {
-    render_method_send_typed(receiver, name, labels, selector, call_args, &[])
-}
-
 /// The declared parameter types (`objc_api` spelling) of the SDK selector
 /// `selector` on `class` or its nearest declared ancestor: the class's own
 /// row for `is_class_method`, the instance row otherwise. Empty when the
@@ -6880,6 +6870,43 @@ fn declared_parameter_types(
     objc_api::method(class, is_class_method, selector)
         .map(|method| method.arguments.to_vec())
         .unwrap_or_default()
+}
+
+/// The declared parameter types of `selector` when the built-in SDK table
+/// states the same list on every row of `is_class_method`'s kind that
+/// declares it, regardless of which class the receiver is: a selector the
+/// table declares once (`convertPoint:fromView:` on NSView only) has one
+/// declared parameter order. Returns `None` when no row of that kind
+/// declares the selector; `Some(None)` when two rows disagree in count or
+/// types (the parameter order is then unknown, and the printed
+/// register-bank order stands); `Some(Some(list))` when they agree.
+///
+/// Used when the receiver's class is not settled (a Swift `self` send,
+/// whose class the Objective-C metadata names only under its mangled
+/// runtime name): the SDK declaration still proves the float bank's
+/// parameter order, the same evidence `calls::sdk_selector_parameters`
+/// rests on.
+fn declared_parameter_types_any_class(
+    selector: &str,
+    is_class_method: bool,
+) -> Option<Option<Vec<&'static str>>> {
+    let mut found: Option<&'static [&'static str]> = None;
+    let mut conflict = false;
+    for method in objc_api::all_methods()
+        .iter()
+        .filter(|method| method.selector == selector && method.class_method == is_class_method)
+    {
+        match found {
+            Some(previous) if previous != method.arguments => conflict = true,
+            _ => found = Some(method.arguments),
+        }
+    }
+    if conflict {
+        // Rows of this kind exist and disagree: do not fall through to the
+        // other kind's rows, which describe different methods.
+        return Some(None);
+    }
+    found.map(|arguments| Some(arguments.to_vec()))
 }
 
 /// The Swift spelling of a two-double SDK struct parameter type: `NSPoint`
@@ -7191,7 +7218,27 @@ fn mechanical_send(
     }
     let name = swift_expr::swift_base_name(selector);
     let labels = swift_expr::swift_labels(selector);
-    Some(render_method_send(&receiver, &name, &labels, selector, call_args))
+    // No receiver class settled this send (a Swift `self` send, or a
+    // receiver whose class the metadata does not name): the SDK table's
+    // selector-wide declaration still proves the declared parameter order
+    // when every row of the receiver's kind agrees on it. Without a class
+    // the instance rows are tried first (the common case); the class rows
+    // apply only when no instance row declares the selector. Conflicting
+    // rows leave the declaration empty and the printed order stands.
+    let declared: Vec<&'static str> = match declared_parameter_types_any_class(selector, false) {
+        Some(conflicting_or_agreed) => conflicting_or_agreed.unwrap_or_default(),
+        None => declared_parameter_types_any_class(selector, true)
+            .flatten()
+            .unwrap_or_default(),
+    };
+    Some(render_method_send_typed(
+        &receiver,
+        &name,
+        &labels,
+        selector,
+        call_args,
+        &declared,
+    ))
 }
 
 /// A message receiver as the member call spells it: a fresh stack-slot

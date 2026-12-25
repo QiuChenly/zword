@@ -1983,13 +1983,10 @@ fn native_forked(
                         super::xmm_results::FloatConvention::SysVAmd64
                             | super::xmm_results::FloatConvention::Aapcs64
                     );
-                if source_arguments && convention == super::xmm_results::FloatConvention::SysVAmd64
-                {
+                if source_arguments {
                     super::float_calls::source_written_sites(entries)
-                } else if (source_arguments
-                    && convention == super::xmm_results::FloatConvention::Aapcs64)
-                    || (profile.has_floats_and_saves()
-                        && convention == super::xmm_results::FloatConvention::SysVAmd64)
+                } else if profile.has_floats_and_saves()
+                    && convention == super::xmm_results::FloatConvention::SysVAmd64
                 {
                     super::float_calls::written_sites(entries)
                 } else {

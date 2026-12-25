@@ -387,7 +387,7 @@ fn an_aarch64_selector_stub_lists_and_prints_a_written_float_argument() {
     // Simplification folds the 128-bit zero extension of the 64-bit double
     // into a 128-bit constant, whose scalar lane is no longer recorded.
     assert_eq!(float.float, Some(calls::FloatLane::Register));
-    assert!(!call.hide_arguments && call.show_objc_receiver);
+    assert!(!call.hide_arguments && !call.show_objc_receiver);
     assert!(
         function
             .issues
@@ -478,9 +478,10 @@ fn without_the_source_layer_the_aarch64_selector_stub_lists_no_float_argument() 
     let new_printed = new.decompilation.text();
     let new_line = stub_line(&new_printed);
     assert!(
-        new_line.contains("(x20 /* inferred receiver */, x21, /*v0*/ 0x402c000000000000"),
+        new_line.contains("(x20, x21, /*v0*/ 0x402c000000000000"),
         "{new_printed}"
     );
+    assert!(!new_call.hide_arguments && !new_call.show_objc_receiver);
     assert_ne!(old_printed, new_printed);
 }
 
@@ -644,9 +645,13 @@ fn line_with(printed: &str, needle: &str) -> String {
 fn selector_stub_call_result_registers_are_not_float_arguments() {
     let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
     // A selector stub returning an NSPoint (XMM0/XMM1 or V0/V1) followed
-    // by a selector stub call: those aggregate halves must not become
-    // individual scalar float arguments of the second stub.
-    for (architecture, effects, expected) in [
+    // by a selector stub whose declared selector takes no floating-point
+    // parameter (`bounds` on AArch64): those aggregate halves must not
+    // become individual scalar float arguments of the second stub. (A
+    // selector that declares a two-double parameter, such as
+    // `convertPoint:fromView:`, does take the aggregate; see the direct
+    // send tests.)
+    for (architecture, effects, target, expected) in [
         (
             "x86_64",
             vec![
@@ -656,6 +661,7 @@ fn selector_stub_call_result_registers_are_not_float_arguments() {
                 call_to_conv(STUB, CallConvention::SysvAmd64),
                 plain_return(),
             ],
+            "objc_msgSend_convertPoint_fromView_",
             ["rdi", "rdx"],
         ),
         (
@@ -664,9 +670,10 @@ fn selector_stub_call_result_registers_are_not_float_arguments() {
                 call_to_conv(RESULT_CALL, CallConvention::Aapcs64),
                 write("x0", read("x20")),
                 write("x2", read("x21")),
-                call_to_conv(STUB, CallConvention::Aapcs64),
+                call_to_conv(BOUNDS, CallConvention::Aapcs64),
                 register_return(),
             ],
+            "objc_msgSend_bounds",
             ["x0", "x2"],
         ),
     ] {
@@ -685,13 +692,13 @@ fn selector_stub_call_result_registers_are_not_float_arguments() {
                 .find(|call| {
                     call.name
                         .as_deref()
-                        .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+                        .is_some_and(|name| name.contains(target))
                 })
                 .expect("stub recovered");
             assert_eq!(recovered_places(function, stub), expected, "{architecture}");
             assert!(stub.args.iter().all(|arg| arg.float.is_none()));
             let printed = output.decompilation.text();
-            let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+            let line = line_with(&printed, &format!("{target}("));
             assert!(
                 !line.contains("/*xmm0*/")
                     && !line.contains("/*xmm1*/")
@@ -700,12 +707,6 @@ fn selector_stub_call_result_registers_are_not_float_arguments() {
                     && !line.contains("/*double*/"),
                 "{architecture}: {printed}"
             );
-            for placeholder in ["result_xmm0", "result_xmm1", "result_v0", "result_v1"] {
-                assert!(
-                    !printed.contains(placeholder),
-                    "{architecture}: {placeholder}: {printed}"
-                );
-            }
         }
     }
 }
@@ -750,8 +751,26 @@ fn aarch64_struct_return_results_do_not_become_scalar_float_stub_arguments() {
                     .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
             })
             .expect("convert stub recovered");
-        assert_eq!(recovered_places(function, convert), ["x0", "x2"]);
-        assert!(convert.args.iter().all(|arg| arg.float.is_none()));
+        if profile.renders_objc_source() {
+            // The source layer lists the NSPoint result of the first send
+            // as the convertPoint stub's declared point parameter (two
+            // floats); the stub's other arguments are unchanged.
+            assert_eq!(
+                recovered_places(function, convert),
+                ["x0", "x2", "v0", "v1"]
+            );
+            assert_eq!(
+                convert
+                    .args
+                    .iter()
+                    .filter(|arg| arg.float.is_some())
+                    .count(),
+                2
+            );
+        } else {
+            assert_eq!(recovered_places(function, convert), ["x0", "x2"]);
+            assert!(convert.args.iter().all(|arg| arg.float.is_none()));
+        }
         let bounds = emitted
             .calls
             .calls
@@ -765,12 +784,16 @@ fn aarch64_struct_return_results_do_not_become_scalar_float_stub_arguments() {
         assert_eq!(recovered_places(function, bounds), ["x0"]);
         assert!(bounds.args.iter().all(|arg| arg.float.is_none()));
         let printed = output.decompilation.text();
+        let bounds_line = line_with(&printed, "objc_msgSend_bounds(");
         for placeholder in ["/*v0*/", "/*v1*/", "/*double*/", "result_v0", "result_v1"] {
-            assert!(!printed.contains(placeholder), "{placeholder}: {printed}");
+            assert!(
+                !bounds_line.contains(placeholder),
+                "{placeholder}: {bounds_line}"
+            );
         }
         assert!(
-            !printed.contains("bounds(/*") && !printed.contains("bounds(v"),
-            "{printed}"
+            !bounds_line.contains("bounds(/*") && !bounds_line.contains("bounds(v"),
+            "{bounds_line}"
         );
     }
 }
@@ -1329,4 +1352,65 @@ fn x64_direct_sysv_call_lists_written_float_arguments_and_outgoing_stack_slots()
         panic!("one call expected");
     };
     assert!(recovered_places(old_function, old_call).is_empty());
+}
+
+#[test]
+fn an_aarch64_selector_stub_lists_its_float_bank_under_the_source_layer() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // x0 receiver, x2 NSView* argument, and the NSPoint parameter as two
+    // whole-register copies (`mov v4.16b, v8.16b`; `mov v5.16b, v9.16b`)
+    // before the convertPoint:fromView: selector stub. Under the source
+    // layer the stub's selector is known from its name (`NSView -
+    // convertPoint:fromView:` declares NSPoint; NSView *), so the stub
+    // shows its receiver, the integer argument and the two float registers.
+    // The earlier profile hides the selector stub's arguments.
+    let effects = || {
+        vec![
+            write("x0", read("x20")),
+            write("x2", read("x21")),
+            copy_register("v4", "v8"),
+            copy_register("v5", "v9"),
+            call_to_conv(STUB, CallConvention::Aapcs64),
+            register_return(),
+        ]
+    };
+    let (before, source) = profiles_for("aarch64");
+    let run = |profile| run_pipeline_on(program(effects()), "aarch64", profile, &callees);
+
+    let output = run(source);
+    assert!(output.fallback.is_none());
+    let function = output.ssa.hir().expect("native HIR");
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let [stub] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(recovered_places(function, stub), ["x0", "x2", "v4", "v5"]);
+    assert!(stub.args[2].float.is_some());
+    assert!(stub.args[3].float.is_some());
+    assert!(!stub.hide_arguments);
+    let printed = output.decompilation.text();
+    let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+    assert!(line.contains("x20"), "{printed}");
+    assert!(line.contains("x21"), "{printed}");
+    assert!(
+        line.contains("/*v4*/") || line.contains("/*v5*/"),
+        "{printed}"
+    );
+
+    // The earlier profile hides the stub's argument list as before.
+    let old = run(before);
+    let old_function = old.ssa.hir().expect("native HIR");
+    let old_emitted = old.emitted.as_ref().expect("emitted");
+    let [old_stub] = old_emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert!(old_stub.hide_arguments);
+    assert!(old_stub.args.iter().all(|arg| arg.float.is_none()));
+    let old_printed = old.decompilation.text();
+    let old_line = line_with(&old_printed, "objc_msgSend_convertPoint_fromView_(");
+    assert!(
+        !old_line.contains("/*v4*/") && !old_line.contains("/*v5*/"),
+        "{old_printed}"
+    );
+    let _ = old_function;
 }

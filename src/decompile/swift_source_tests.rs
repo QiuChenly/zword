@@ -3379,9 +3379,9 @@ fn unknown_selector_arguments_are_not_reordered() {
     let entry = fixture_entry();
     let unknown = facts_unknown(&entry);
     assert_eq!(
-        render_send("objc_msgSend", "v1, \"convertPoint:fromView:\", 0, /*xmm0*/ v2", &unknown)
+        render_send("objc_msgSend", "v1, \"frobnicate:fromView:\", 0, /*xmm0*/ v2", &unknown)
             .as_deref(),
-        Some("v1.convert(point: 0, fromView: /*xmm0*/ v2)")
+        Some("v1.frobnicate(0, fromView: /*xmm0*/ v2)")
     );
     // A selector with integer parameters only keeps the printed order.
     let mut entry_facts = facts(&entry);
@@ -3407,6 +3407,62 @@ fn unknown_selector_arguments_are_not_reordered() {
         )
         .as_deref(),
         Some("self.convert(point: CGPoint(x: /*xmm0*/ v1, y: /*xmm1*/ v2), fromView: 0)")
+    );
+}
+
+#[test]
+fn unresolved_class_send_uses_the_selector_table_declaration() {
+    // A Swift `self` send whose class the Objective-C metadata does not
+    // name (its runtime name is `_TtC...`): no send fact, no instance
+    // variable. The selector's SDK rows still state one declared parameter
+    // order, so the printed register-bank list groups and reorders the
+    // same way the resolved-class path does.
+    let entry = fixture_entry();
+    let facts = facts_unknown(&entry);
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertPoint:fromView:\", /*xmm0*/ v1, 0, /*xmm1*/ v2",
+            &facts
+        )
+        .as_deref(),
+        Some("self.convert(point: CGPoint(x: /*xmm0*/ v1, y: /*xmm1*/ v2), fromView: 0)")
+    );
+    // The register-bank order (`0, /*xmm0*/, /*xmm1*/`) groups the same.
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertPoint:fromView:\", 0, /*xmm0*/ v1, /*xmm1*/ v2",
+            &facts
+        )
+        .as_deref(),
+        Some("self.convert(point: CGPoint(x: /*xmm0*/ v1, y: /*xmm1*/ v2), fromView: 0)")
+    );
+    // The real half-recovered shape: one float and the integer view. The
+    // missing high half keeps the marker, the view keeps its `0`.
+    assert_eq!(
+        render_send(
+            "objc_msgSend",
+            "r13, \"convertPoint:fromView:\", /*xmm0*/ v1, 0",
+            &facts
+        )
+        .as_deref(),
+        Some(
+            "self.convert(point: CGPoint(x: /*xmm0*/ v1, y: /* arguments not recovered */), fromView: 0)"
+        )
+    );
+    // A selector the table declares with conflicting parameter types
+    // (`setLength:` is NSUInteger on one class and CGFloat on another)
+    // has no settled declaration: the printed order stands.
+    assert_eq!(
+        render_send("objc_msgSend", "v1, \"setLength:\", /*xmm0*/ v2", &facts).as_deref(),
+        Some("v1.setLength(/*xmm0*/ v2)")
+    );
+    // A selector no SDK row declares keeps the printed order.
+    assert_eq!(
+        render_send("objc_msgSend", "v1, \"frobnicate:fromView:\", 0, /*xmm0*/ v2", &facts)
+            .as_deref(),
+        Some("v1.frobnicate(0, fromView: /*xmm0*/ v2)")
     );
 }
 

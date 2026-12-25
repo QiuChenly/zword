@@ -284,14 +284,14 @@ pub(crate) fn written_sites(entries: &[super::xmm_results::Hidden]) -> super::xm
     sites
 }
 
-/// [`written_sites`] for the System V AMD64 Objective-C source layer: the
-/// places also keep an argument register whose value the text does not
-/// show when it is a load into the register (`WRITTEN`) or a call result
-/// (`RESULT`) of a direct `objc_msgSend` whose declared selector returns a
-/// point or size pair (`source_call_results`). The AAPCS64 source layer
-/// keeps [`written_sites`]: a returned HFA occupies several V registers,
-/// and listing those aggregate halves as scalar float arguments would
-/// mislabel one struct value.
+/// [`written_sites`] for the Objective-C source layer (System V AMD64
+/// and AAPCS64): the places also keep an argument register whose value the
+/// text does not show when it is a load into the register (`WRITTEN`) or a
+/// call result (`RESULT`) of a selector call whose declared return is a
+/// point, size or rect (`source_call_results`). The call recovery of the
+/// source layer limits the float bank to the receiving selector's declared
+/// parameters (and skips registers an instruction read), so a returned
+/// aggregate half is shown only where it is passed as an argument.
 pub(crate) fn source_written_sites(
     entries: &[super::xmm_results::Hidden],
 ) -> super::xmm_results::Sites {
@@ -322,12 +322,16 @@ pub(crate) fn source_written_sites(
 /// selector, required to agree across every declared class; a 32-byte
 /// aggregate (`NSRect`/`CGRect`) returns in memory and lists nothing.
 ///
-/// A selector stub's call and an AAPCS64 HFA result (`V0-V1` or `V0-V3`)
-/// are not listed: those aggregate halves are several 128-bit registers,
-/// while selector-stub call recovery places a floating-point register bank
-/// as individual scalar arguments; listing them would print one struct as
-/// unrelated scalar parameters. Every other call and every earlier profile
-/// keeps an empty map.
+/// On AAPCS64 the HFA result of a selector call (`V0-V1` for a point or
+/// size, `V0-V3` for a rect) is listed for both selector stubs and direct
+/// sends: the Source layer's ARM64 float bank is limited to the registers
+/// the receiving selector's declared parameters consume and skips values
+/// an instruction already read, so the aggregate halves reach only the
+/// call that takes them as arguments (the Swift source layer groups them
+/// into the declared struct initializer). System V selector-stub results
+/// stay unlisted: on x64 the compiler reaches the direct `objc_msgSend`
+/// entry instead. Every other call and every earlier profile keeps an
+/// empty map.
 pub(crate) fn source_call_results(
     ir: &FunctionIr,
     convention: super::xmm_results::FloatConvention,
@@ -387,6 +391,8 @@ pub(crate) fn source_call_results(
             }
             let mask = match (convention, members) {
                 (FloatConvention::SysVAmd64, Some(2)) if direct_send => 0b11,
+                (FloatConvention::Aapcs64, Some(2)) => 0b11,
+                (FloatConvention::Aapcs64, Some(4)) => 0b1111,
                 _ => 0,
             };
             if mask != 0 {

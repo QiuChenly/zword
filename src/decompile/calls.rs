@@ -3750,6 +3750,7 @@ fn selector_stub_arguments(
     convention: CallConvention,
     calls_at: &BTreeSet<InsnIx>,
     source_layer: bool,
+    float_limit: Option<usize>,
 ) -> Option<Vec<RecoveredArg>> {
     if !matches!(
         convention,
@@ -3794,7 +3795,12 @@ fn selector_stub_arguments(
         args.push(recovered(var, arg));
     }
     if source_layer && convention == CallConvention::Aapcs64 {
-        args.extend(arm64_source_float_bank(function, site, calls_at));
+        args.extend(arm64_source_float_bank(
+            function,
+            site,
+            calls_at,
+            float_limit,
+        ));
     } else {
         args.extend(float_bank_arguments(function, site, convention, calls_at));
     }
@@ -3862,8 +3868,12 @@ fn arm64_source_float_bank(
     function: &Function,
     site: &CallSite,
     calls_at: &BTreeSet<InsnIx>,
+    float_limit: Option<usize>,
 ) -> Vec<RecoveredArg> {
     let mut args = Vec::new();
+    if float_limit == Some(0) {
+        return args;
+    }
     for root in super::xmm_results::FloatConvention::Aapcs64.argument_registers() {
         let Some(var) = register(function, root) else {
             continue;
@@ -3878,7 +3888,7 @@ fn arm64_source_float_bank(
         else {
             continue;
         };
-        if float_held(function, arg) != Held::Set {
+        if float_held(function, arg) != Held::Set || arg.spare {
             continue;
         }
         let (value, lane) = match float_lane(function, arg.value) {
@@ -3891,6 +3901,9 @@ fn arm64_source_float_bank(
             value: narrow_argument(function, value, calls_at),
             confidence: Confidence::Medium,
         });
+        if float_limit.is_some_and(|limit| args.len() >= limit) {
+            break;
+        }
     }
     args
 }
@@ -4037,7 +4050,11 @@ fn direct_send_arguments(
     args: &[RecoveredArg],
     reorder: bool,
 ) -> Option<Vec<RecoveredArg>> {
-    let bank = float_bank_arguments(function, site, convention, calls_at);
+    let bank = if convention == CallConvention::Aapcs64 {
+        arm64_source_float_bank(function, site, calls_at, None)
+    } else {
+        float_bank_arguments(function, site, convention, calls_at)
+    };
     if bank.is_empty() {
         return None;
     }
@@ -5608,8 +5625,16 @@ fn describe(
     // caller signature. On AAPCS64 the selector stub's list hides the
     // method's argument count (its receiver, x0, stays observed); System V
     // AMD64 prints the list recovered here.
-    let hide_arguments =
-        selector_stub && site.convention == Some(CallConvention::Aapcs64) && !source_layer;
+    let selector_float_limit = selector_stub
+        .then(|| name.as_deref().and_then(stub_selector_float_slots))
+        .flatten();
+    // A selector stub on AAPCS64 hides its argument list in earlier
+    // profiles. Under the source layer the stub's selector is known from
+    // its own name (an unambiguous SDK declaration), so its recovered list
+    // is shown; a name no SDK row declares keeps the hidden list.
+    let hide_arguments = selector_stub
+        && site.convention == Some(CallConvention::Aapcs64)
+        && (!source_layer || selector_float_limit.is_none());
     if hide_arguments {
         arity = Source::Heuristic;
         for argument in &mut args {
@@ -5623,8 +5648,14 @@ fn describe(
     // skipping the selector slot.
     if selector_stub
         && let Some(convention) = site.convention
-        && let Some(mut recovered) =
-            selector_stub_arguments(function, site, convention, calls_at, source_layer)
+        && let Some(mut recovered) = selector_stub_arguments(
+            function,
+            site,
+            convention,
+            calls_at,
+            source_layer,
+            selector_float_limit,
+        )
     {
         // Stack arguments the generic scan placed past the registers follow
         // the rebuilt register list.
@@ -5704,7 +5735,7 @@ fn describe(
     {
         let before = args.len();
         let bank = if convention == CallConvention::Aapcs64 {
-            arm64_source_float_bank(function, site, calls_at)
+            arm64_source_float_bank(function, site, calls_at, None)
         } else {
             float_bank_arguments(function, site, convention, calls_at)
         };
@@ -6313,6 +6344,51 @@ fn sdk_param_kind(ty: &str) -> SdkParamKind {
         "NSPoint" | "CGPoint" | "NSSize" | "CGSize" => SdkParamKind::FloatPair,
         _ => SdkParamKind::Integer,
     }
+}
+
+/// The number of floating-point argument slots the built-in SDK
+/// declaration of a selector stub's selector consumes (`objc_msgSend_<sel>`
+/// with colons spelled as underscores). `None` when the name is not a
+/// selector stub or its selector has no unambiguous SDK declaration.
+fn stub_selector_float_slots(name: &str) -> Option<usize> {
+    let stub = name.strip_prefix("objc_msgSend_")?;
+    if matches!(stub, "fpret" | "fp2ret" | "stret") {
+        return None;
+    }
+    let trimmed = stub.trim_end_matches('_');
+    let mut candidates: Vec<String> = Vec::new();
+    if stub.contains(':') {
+        candidates.push(stub.to_owned());
+    }
+    if !trimmed.is_empty() {
+        if trimmed.contains('_') {
+            // `convertPoint_fromView` → `convertPoint:fromView:` (a
+            // trailing underscore, when the printer kept it, meant the
+            // selector's last colon).
+            let parts: Vec<&str> = trimmed.split('_').filter(|part| !part.is_empty()).collect();
+            if !parts.is_empty() {
+                let joined_on = parts.join(":");
+                candidates.push(format!("{joined_on}:"));
+                candidates.push(joined_on);
+            }
+        } else {
+            candidates.push(format!("{trimmed}:"));
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    candidates
+        .iter()
+        .find_map(|selector| sdk_selector_parameters(selector))
+        .map(|kinds| {
+            kinds
+                .iter()
+                .map(|kind| match kind {
+                    SdkParamKind::Integer => 0,
+                    SdkParamKind::Float => 1,
+                    SdkParamKind::FloatPair => 2,
+                })
+                .sum()
+        })
 }
 
 /// The parameter kinds of `selector` from every SDK declaration of it, or

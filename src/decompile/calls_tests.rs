@@ -3409,3 +3409,184 @@ fn explicit_call_arguments_list_direct_sysv_float_and_stack_arguments() {
         "{printed}"
     );
 }
+
+#[test]
+fn explicit_call_arguments_list_aapcs64_float_arguments_under_the_source_layer() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    // An AAPCS64 call whose caller wrote a double into V0 (`fmov d0, #14.0`,
+    // built as the low-64 lane of a 128-bit vector with a surviving V8
+    // half: `mov v0.16b, v8.16b; fmov d0, #14.0`). Without a selector
+    // declaration the source layer lists the low lane (V0) as the
+    // floating-point argument; the earlier profile keeps the hidden
+    // argument and lists none.
+    let (nop, ret_insn): (&[u8], &[u8]) = (&[0x1f, 0x20, 0x03, 0xd5], &[0xc0, 0x03, 0x5f, 0xd6]);
+    let bytes: &[&[u8]] = &[nop, ret_insn];
+    let graph = crate::decompile::system_float_values_tests::graph(
+        "macho",
+        "aarch64",
+        0x1000,
+        &[(bytes, &[])],
+    );
+    let source = profile::for_graph(profile::current(), &graph);
+    let before = profile::for_graph(profile::before_objc_source(), &graph);
+    let effects = || {
+        vec![
+            call(CallConvention::Aapcs64, None),
+            Effect::Write {
+                destination: location("v0", 0, 128),
+                value: Value::Read {
+                    location: Box::new(location("v8", 0, 128)),
+                },
+                zero_extend_upper: false,
+            },
+            Effect::Write {
+                destination: location("v0", 0, 64),
+                value: constant(0x402c_0000_0000_0000),
+                zero_extend_upper: false,
+            },
+            set("x2", 1),
+            call(CallConvention::Aapcs64, None),
+            register_return(),
+        ]
+    };
+    let run = |profile: &'static profile::SemanticProfile| {
+        pipeline::native(
+            program(effects()),
+            Some(side("macho", "aarch64")),
+            profile,
+            &BuildOptions {
+                call_results: true,
+                ..BuildOptions::default()
+            },
+            &NamedStub("objc_msgSend_setRowSpacing"),
+        )
+    };
+    let output = run(source);
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let function = output.ssa.hir().unwrap();
+    let calls: Vec<_> = emitted
+        .calls
+        .calls
+        .iter()
+        .filter(|call| {
+            call.name
+                .as_deref()
+                .is_some_and(|name| name.contains("objc_msgSend_setRowSpacing"))
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    // The first call has no argument; the second has the written float
+    // register V0 listed after its integer argument.
+    assert_eq!(places(function, calls[1]), ["x0", "x2", "v0"]);
+    assert!(calls[1].args.iter().any(|arg| arg.float.is_some()));
+
+    let old = run(before);
+    let old_emitted = old.emitted.as_ref().expect("emitted");
+    let old_calls: Vec<_> = old_emitted
+        .calls
+        .calls
+        .iter()
+        .filter(|call| {
+            call.name
+                .as_deref()
+                .is_some_and(|name| name.contains("objc_msgSend_setRowSpacing"))
+        })
+        .collect();
+    assert_eq!(old_calls.len(), 2);
+    assert!(old_calls[1].args.len() < calls[1].args.len());
+}
+
+#[test]
+fn explicit_call_arguments_show_aapcs64_selector_stub_arguments_only_under_the_source_layer() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    // `objc_msgSend_convertPoint_fromView_` is an AAPCS64 selector stub
+    // whose selector's SDK row (`NSView - convertPoint:fromView:`) declares
+    // an NSPoint parameter: under the source layer the stub's receiver,
+    // integer argument and two float registers are shown; the earlier
+    // profile hides its argument list.
+    let copy = |destination: &str, source: &str| Effect::Write {
+        destination: location(destination, 0, 128),
+        value: Value::Read {
+            location: Box::new(location(source, 0, 128)),
+        },
+        zero_extend_upper: false,
+    };
+    let (nop, ret_insn): (&[u8], &[u8]) = (&[0x1f, 0x20, 0x03, 0xd5], &[0xc0, 0x03, 0x5f, 0xd6]);
+    let bytes: &[&[u8]] = &[nop, ret_insn];
+    let graph = crate::decompile::system_float_values_tests::graph(
+        "macho",
+        "aarch64",
+        0x1000,
+        &[(bytes, &[])],
+    );
+    let source = profile::for_graph(profile::current(), &graph);
+    let before = profile::for_graph(profile::before_objc_source(), &graph);
+    let effects = || {
+        vec![
+            write("x0", read("x20")),
+            set("x2", 7),
+            copy("v4", "v8"),
+            copy("v5", "v9"),
+            call(CallConvention::Aapcs64, None),
+            register_return(),
+        ]
+    };
+    let run = |profile: &'static profile::SemanticProfile| {
+        pipeline::native(
+            program(effects()),
+            Some(side("macho", "aarch64")),
+            profile,
+            &BuildOptions {
+                call_results: true,
+                ..BuildOptions::default()
+            },
+            &NamedStub("objc_msgSend_convertPoint_fromView_"),
+        )
+    };
+    let output = run(source);
+    let function = output.ssa.hir().unwrap();
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let [stub] = emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert_eq!(places(function, stub), ["x0", "x2", "v4", "v5"], "source");
+    assert!(!stub.hide_arguments);
+    assert!(!stub.show_objc_receiver);
+    assert!(
+        stub.args[2].float.is_some() && stub.args[3].float.is_some(),
+        "source float args"
+    );
+    let printed = text(&output);
+    let line = printed
+        .lines()
+        .find(|line| line.contains("objc_msgSend_convertPoint_fromView_("))
+        .unwrap_or_else(|| panic!("no stub line in {printed}"));
+    assert!(line.contains("x20") && line.contains("7"), "{printed}");
+
+    let old = run(before);
+    let old_emitted = old.emitted.as_ref().expect("emitted");
+    let [old_stub] = old_emitted.calls.calls.as_slice() else {
+        panic!("one call expected");
+    };
+    assert!(old_stub.hide_arguments);
+    assert!(old_stub.show_objc_receiver);
+    assert!(
+        old_stub.args.iter().all(|arg| arg.float.is_none()),
+        "old float args"
+    );
+    let old_printed = text(&old);
+    let old_line = old_printed
+        .lines()
+        .find(|line| line.contains("objc_msgSend_convertPoint_fromView_("))
+        .unwrap_or_else(|| panic!("no old stub line in {old_printed}"));
+    assert!(
+        old_line.contains("/* inferred receiver */"),
+        "{old_printed}"
+    );
+    assert!(
+        !old_line.contains("/*v4*/") && !old_line.contains("/*v5*/") && !old_line.contains("x21"),
+        "{old_printed}"
+    );
+}
