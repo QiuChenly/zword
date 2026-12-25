@@ -772,3 +772,459 @@ fn dropped_prologue_save_leaves_no_slot_for_alias_and_keeps_later_read() {
     );
 }
 
+#[test]
+fn chained_slot_stores_register_every_target() {
+    // `A = B = v5`: both slots hold v5, and the inner target on the chain
+    // line is never rewritten by an earlier store of that slot.
+    let mut lines = vec![
+        line("*(uint64_t*)(rsp - 0x38) = v1;", 1),
+        line(
+            "*(uint64_t*)(rsp - 0xa8) = *(uint64_t*)(rsp - 0x38) = v5;",
+            2,
+        ),
+        line("uint64_t v6 = *(uint64_t*)(rsp - 0x38);", 3),
+        line("uint64_t v7 = *(uint64_t*)(rsp - 0xa8);", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut lines), 2);
+    assert_eq!(
+        lines[1].text,
+        "*(uint64_t*)(rsp - 0xa8) = *(uint64_t*)(rsp - 0x38) = v5;"
+    );
+    assert_eq!(lines[2].text, "uint64_t v6 = v5;");
+    assert_eq!(lines[3].text, "uint64_t v7 = v5;");
+
+    // A later store to one target only changes that target's reads.
+    let mut split = vec![
+        line(
+            "*(uint64_t*)(rsp - 0xa8) = *(uint64_t*)(rsp - 0x38) = v5;",
+            1,
+        ),
+        line("*(uint64_t*)(rsp - 0x38) = v9;", 2),
+        line("uint64_t v6 = *(uint64_t*)(rsp - 0xa8);", 3),
+        line("uint64_t v7 = *(uint64_t*)(rsp - 0x38);", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut split), 2);
+    assert_eq!(split[2].text, "uint64_t v6 = v5;");
+    assert_eq!(split[3].text, "uint64_t v7 = v9;");
+
+    // A chained one-line conditional store is an intervening write.
+    let mut conditional_chain = vec![
+        line("*(uint64_t*)(rsp - 0x38) = v1;", 1),
+        line(
+            "if (v2 != 0) { *(uint64_t*)(rsp - 0xa8) = *(uint64_t*)(rsp - 0x38) = v9; }",
+            2,
+        ),
+        line("uint64_t v6 = *(uint64_t*)(rsp - 0x38);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut conditional_chain), 0);
+}
+
+#[test]
+fn uint128_slot_stores_alias_and_neighbouring_words_do_not_overlap() {
+    // A 128-bit value spilled to `sp - 0xb0` and reloaded.
+    let mut lines = vec![
+        line("uint128_t v13 = *(uint128_t*)&g_10003fd80;", 1),
+        line("*(uint128_t*)(sp - 0xb0) = v13;", 2),
+        line("*(uint128_t*)(v71 + 2) = *(uint128_t*)(sp - 0xb0);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut lines), 1);
+    assert_eq!(lines[1].text, "*(uint128_t*)(sp - 0xb0) = v13;");
+    assert_eq!(lines[2].text, "*(uint128_t*)(v71 + 2) = v13;");
+
+    // The same read inside a branch is dominated.
+    let mut nested = vec![
+        line("*(uint128_t*)(sp - 0xb0) = v13;", 1),
+        line("if (v2 != 0) {", 2),
+        line("    *(uint128_t*)(v71 + 2) = *(uint128_t*)(sp - 0xb0);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut nested), 1);
+    assert_eq!(nested[2].text, "    *(uint128_t*)(v71 + 2) = v13;");
+
+    // The adjacent 64-bit word `sp - 0xa0` does not overlap the 16-byte
+    // slot; a 64-bit write at `sp - 0xb0` does and blocks the alias.
+    let mut adjacent = vec![
+        line("*(uint128_t*)(sp - 0xb0) = v13;", 1),
+        line("*(uint64_t*)(sp - 0xa0) = v9;", 2),
+        line("uint128_t v14 = *(uint128_t*)(sp - 0xb0);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut adjacent), 1);
+    assert_eq!(adjacent[2].text, "uint128_t v14 = v13;");
+
+    let mut overlapping = vec![
+        line("*(uint128_t*)(sp - 0xb0) = v13;", 1),
+        line("*(uint64_t*)(sp - 0xb0) = v9;", 2),
+        line("uint128_t v14 = *(uint128_t*)(sp - 0xb0);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut overlapping), 0);
+    assert_eq!(
+        overlapping[2].text,
+        "uint128_t v14 = *(uint128_t*)(sp - 0xb0);"
+    );
+
+    // A 64-bit read of a 16-byte store (width mismatch) is not aliased.
+    let mut width_mismatch = vec![
+        line("*(uint128_t*)(sp - 0xb0) = v13;", 1),
+        line("uint64_t v14 = *(uint64_t*)(sp - 0xb0);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut width_mismatch), 0);
+
+    // A 128-bit chained store registers the inner target as well.
+    let mut chained = vec![
+        line(
+            "*(uint128_t*)(sp - 0x80) = *(uint128_t*)(sp - 0x70) = v7;",
+            1,
+        ),
+        line("uint128_t v8 = *(uint128_t*)(sp - 0x70);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut chained), 1);
+    assert_eq!(chained[1].text, "uint128_t v8 = v7;");
+}
+
+#[test]
+fn entry_register_and_cast_stores_alias_their_reads() {
+    // A parameter register store reaches its read; Swift renders the
+    // register as the parameter name later.
+    let mut arm = vec![
+        line("*(uint64_t*)(sp - 0xb8) = x0;", 1),
+        line("uint64_t v11 = *(uint64_t*)(sp - 0xb8);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut arm), 1);
+    assert_eq!(arm[1].text, "uint64_t v11 = x0;");
+
+    let mut x64 = vec![
+        line("*(uint64_t *)(rsp - 0x38) = rdi;", 1),
+        line("v9->field_18 = *(uint64_t*)(rsp - 0x38);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut x64), 1);
+    assert_eq!(x64[1].text, "v9->field_18 = rdi;");
+
+    // An unmapped entry register is still its entry value.
+    let mut unmapped = vec![
+        line("*(uint64_t*)(rsp - 0x50) = rsi;", 1),
+        line("uint64_t v10 = *(uint64_t*)(rsp - 0x50);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut unmapped), 1);
+    assert_eq!(unmapped[1].text, "uint64_t v10 = rsi;");
+
+    // A width-matching cast of a local is kept as written; reassigning the
+    // local still defeats the alias.
+    let mut cast = vec![
+        line("*(uint64_t*)(sp - 0x68) = (uint64_t)v10;", 1),
+        line("uint64_t v15 = *(uint64_t*)(sp - 0x68);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut cast), 1);
+    assert_eq!(cast[1].text, "uint64_t v15 = (uint64_t)v10;");
+
+    let mut cast_reassigned = vec![
+        line("*(uint64_t*)(sp - 0x68) = (uint64_t)v10;", 1),
+        line("uint64_t v15 = *(uint64_t*)(sp - 0x68);", 2),
+        line("v10 = v11;", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut cast_reassigned), 0);
+
+    // A cast of another width is not the slot's value.
+    let mut wrong_cast = vec![
+        line("*(uint64_t*)(sp - 0x68) = (uint32_t)v10;", 1),
+        line("uint64_t v15 = *(uint64_t*)(sp - 0x68);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut wrong_cast), 0);
+}
+
+#[test]
+fn dropped_self_register_save_resolves_c_register_reads() {
+    // `x20` (AArch64 self) and `r13` (x86_64 self) entry saves are dropped,
+    // and reads of their slots resolve to the register instead of an
+    // unknown slot; the Swift rewrite maps the register to `self`.
+    let mut arm = vec![
+        line("func buildPanel() {", 1),
+        line("    *(uint64_t*)(sp - 0x70) = x20;", 2),
+        line("    uint64_t v9 = *(uint64_t*)(sp - 0x70);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut arm), 2);
+    assert_eq!(
+        arm.iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["func buildPanel() {", "    uint64_t v9 = x20;", "}"]
+    );
+
+    let mut x64 = vec![
+        line("uint64_t sub_1000(uint64_t rdi) {", 1),
+        line("    *(uint64_t*)(rsp - 0x50) = r13;", 2),
+        line("    uint64_t v20 = *(uint64_t*)(rsp - 0x50);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut x64), 2);
+    assert_eq!(
+        x64.iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    uint64_t v20 = r13;",
+            "}"
+        ]
+    );
+
+    // A non-self callee-saved save stays ambiguous: its slot read is left
+    // as printed, while the save line is still dropped.
+    let mut other = vec![
+        line("func buildPanel() {", 1),
+        line("    *(uint64_t*)(sp - 0x68) = x19;", 2),
+        line("    uint64_t v10 = *(uint64_t*)(sp - 0x68);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut other), 1);
+    assert_eq!(other[1].text, "    uint64_t v10 = *(uint64_t*)(sp - 0x68);");
+}
+
+#[test]
+fn multi_write_dominance_crosses_branches_and_loops_but_not_loop_writes() {
+    // A slot written twice: reads before the second store resolve to the
+    // first, even inside nested branches after a loop that does not write
+    // the slot; reads after the second store resolve to the second.
+    let mut lines = vec![
+        line("*(uint64_t*)(rsp - 0x40) = v28;", 1),
+        line("while (true) {", 2),
+        line("    if (v33 == 0xa) { break; }", 3),
+        line("}", 4),
+        line("if (v2 != 0) {", 5),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x40);", 6),
+        line("} else {", 7),
+        line("    uint64_t v4 = *(uint64_t*)(rsp - 0x40);", 8),
+        line("}", 9),
+        line("*(uint64_t*)(rsp - 0x40) = v187;", 10),
+        line("uint64_t v5 = *(uint64_t*)(rsp - 0x40);", 11),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut lines), 3);
+    assert_eq!(lines[5].text, "    uint64_t v3 = v28;");
+    assert_eq!(lines[7].text, "    uint64_t v4 = v28;");
+    assert_eq!(lines[10].text, "uint64_t v5 = v187;");
+
+    // Store before an if, read inside both branches.
+    let mut both = vec![
+        line("*(uint64_t*)(rsp - 0x48) = v11;", 1),
+        line("if (v2 != 0) {", 2),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 3),
+        line("} else {", 4),
+        line("    uint64_t v4 = *(uint64_t*)(rsp - 0x48);", 5),
+        line("}", 6),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut both), 2);
+    assert_eq!(both[2].text, "    uint64_t v3 = v11;");
+    assert_eq!(both[4].text, "    uint64_t v4 = v11;");
+
+    // A loop that writes the slot after the read defeats a store before the
+    // loop: the next iteration can observe the loop's write.
+    let mut back_edge = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("while (v2 != 0) {", 2),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 3),
+        line("    *(uint64_t*)(rsp - 0x68) = v9;", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut back_edge), 0);
+
+    // A read in a loop header sees the loop's body write on later
+    // iterations.
+    let mut header = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("while (*(uint64_t*)(rsp - 0x68) != 0) {", 2),
+        line("    *(uint64_t*)(rsp - 0x68) = v9;", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut header), 0);
+    assert_eq!(header[1].text, "while (*(uint64_t*)(rsp - 0x68) != 0) {");
+
+    // Without a loop write the header read and a body read alias.
+    let mut clean = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("while (*(uint64_t*)(rsp - 0x68) != 0) {", 2),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut clean), 2);
+    assert_eq!(clean[1].text, "while (v1 != 0) {");
+    assert_eq!(clean[2].text, "    uint64_t v3 = v1;");
+}
+
+#[test]
+fn dominating_store_does_not_fall_back_past_a_conditional_or_computed_store() {
+    // Latest store is brace-less conditional: older store is not used.
+    let mut conditional = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("if (v2 != 0)", 2),
+        line("*(uint64_t*)(rsp - 0x68) = v9;", 3),
+        line("uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut conditional), 0);
+
+    // Latest store has a computed value: no fallback to the older local.
+    let mut computed = vec![
+        line("*(uint64_t*)(rsp - 0x70) = v1;", 1),
+        line("*(uint64_t*)(rsp - 0x70) = *(uint64_t*)(rsp - 0x60);", 2),
+        line("uint64_t v3 = *(uint64_t*)(rsp - 0x70);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut computed), 0);
+
+    // A store inside a branch dominates a nested read in the same branch,
+    // while a read in a later sibling branch is not dominated.
+    let mut nested = vec![
+        line("if (v1 != 0) {", 1),
+        line("    *(uint64_t*)(rsp - 0x68) = v2;", 2),
+        line("    if (v3 != 0) {", 3),
+        line("        uint64_t v4 = *(uint64_t*)(rsp - 0x68);", 4),
+        line("    }", 5),
+        line("}", 6),
+        line("if (v5 != 0) {", 7),
+        line("    uint64_t v6 = *(uint64_t*)(rsp - 0x68);", 8),
+        line("}", 9),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut nested), 1);
+    assert_eq!(nested[3].text, "        uint64_t v4 = v2;");
+    assert_eq!(
+        nested[7].text,
+        "    uint64_t v6 = *(uint64_t*)(rsp - 0x68);"
+    );
+
+    // A store in an `if` branch does not dominate a read in the `else if`
+    // condition (evaluated in the enclosing block after the branch).
+    let mut else_if = vec![
+        line("if (v1 != 0) {", 1),
+        line("    *(uint64_t*)(rsp - 0x68) = v2;", 2),
+        line("} else if (*(uint64_t*)(rsp - 0x68) != 0) {", 3),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut else_if), 0);
+}
+
+#[test]
+fn named_frame_slot_entry_saves_are_dropped_and_later_stores_kept() {
+    // AArch64 scrollWheel/mouseUp: entry saves to named frame slots with
+    // SIMD register roots (`v8`..`v15`) are prologue saves inside a header.
+    let mut arm = vec![
+        line(
+            "// assumes: aapcs64 at 9 calls; saves of x22, x21, x20, x19, x29, x30 not shown",
+            1,
+        ),
+        line("uint64_t LaunchOS_Grid_scrollWheel(uint64_t x0) {", 2),
+        line("    uint64_t local_40, local_38;", 3),
+        line("    extern uint64_t direct_field_offset;", 4),
+        line("    uint64_t v19;", 5),
+        line("    uint128_t v8;", 6),
+        line("    local_40 = v9;", 7),
+        line("    local_38 = v8;", 8),
+        line("    if (v1 < 2) return;", 9),
+        line("    uint64_t v9 = x20->field;", 10),
+        line("}", 11),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut arm), 2);
+    assert_eq!(
+        arm.iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "// assumes: aapcs64 at 9 calls; saves of x22, x21, x20, x19, x29, x30 not shown",
+            "uint64_t LaunchOS_Grid_scrollWheel(uint64_t x0) {",
+            "    uint64_t local_40, local_38;",
+            "    extern uint64_t direct_field_offset;",
+            "    uint64_t v19;",
+            "    uint128_t v8;",
+            "    if (v1 < 2) return;",
+            "    uint64_t v9 = x20->field;",
+            "}",
+        ]
+    );
+
+    // Callee-saved GPR saves to named frame slots keep their origins on the
+    // next kept line; `var_<hex>` and split-width `local_<hex>_<bits>` and
+    // `local_res<hex>` names are frame slots too.
+    let mut origins = OriginTable::new();
+    let mut gpr = vec![
+        line_with(&mut origins, "uint64_t sub_1000(uint64_t rdi) {", 1),
+        line_with(&mut origins, "    uint64_t local_40, local_38;", 2),
+        line_with(&mut origins, "    local_40 = x22;", 3),
+        line_with(&mut origins, "    local_38 = x21;", 4),
+        line_with(&mut origins, "    uint64_t v1 = add(rdi, 1);", 5),
+        line_with(&mut origins, "}", 6),
+    ];
+    let first = origins.single(3);
+    let second = origins.single(4);
+    assert_eq!(rewrite_spill_reads(&mut gpr), 2);
+    assert_eq!(
+        gpr.iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    uint64_t local_40, local_38;",
+            "    uint64_t v1 = add(rdi, 1);",
+            "}"
+        ]
+    );
+    let tokens: Vec<u32> = gpr[2].tokens.iter().map(|token| token.origin).collect();
+    assert!(tokens.contains(&first), "{tokens:?}");
+    assert!(tokens.contains(&second), "{tokens:?}");
+
+    let mut other_names = vec![
+        line("uint64_t sub_1000(uint64_t rdi) {", 1),
+        line("    uint64_t var_20, local_40_64, local_res8;", 2),
+        line("    var_20 = rbx;", 3),
+        line("    local_40_64 = r12;", 4),
+        line("    local_res8 = r13;", 5),
+        line("    uint64_t v1 = add(rdi, 1);", 6),
+        line("}", 7),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut other_names), 3);
+    assert_eq!(
+        other_names
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    uint64_t var_20, local_40_64, local_res8;",
+            "    uint64_t v1 = add(rdi, 1);",
+            "}"
+        ]
+    );
+
+    // A constant, a non-saved register, and any store after the first
+    // statement are kept, even to a frame-slot name.
+    let mut constant = vec![
+        line("uint64_t sub_1000(uint64_t rdi) {", 1),
+        line("    uint64_t local_40;", 2),
+        line("    local_40 = 5;", 3),
+        line("    local_40 = x22;", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut constant), 0);
+
+    let mut later = vec![
+        line("uint64_t sub_1000(uint64_t rdi) {", 1),
+        line("    uint64_t local_40;", 2),
+        line("    uint64_t v1 = add(rdi, 1);", 3),
+        line("    local_40 = x22;", 4),
+        line("    local_40 = v9;", 5),
+        line("}", 6),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut later), 0);
+
+    // Without a printed header, `v8`..`v15` are ordinary locals and are not
+    // dropped; a headerless callee-saved GPR store still is a save.
+    let mut headerless_vector = vec![line("local_40 = v9;", 1), line("let v1 = run();", 2)];
+    assert_eq!(rewrite_spill_reads(&mut headerless_vector), 0);
+
+    let mut headerless_gpr = vec![line("local_40 = x22;", 1), line("let v1 = run();", 2)];
+    assert_eq!(rewrite_spill_reads(&mut headerless_gpr), 1);
+    assert_eq!(
+        headerless_gpr
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["let v1 = run();"]
+    );
+}

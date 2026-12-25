@@ -1,108 +1,164 @@
 //! Stack-slot spill aliases for the Swift source renderer.
 //!
 //! The emitter spills a value into a stack slot (`*(uint64_t*)(rsp - 0x68) =
-//! v25` on x86_64, `*(uint64_t*)(sp - 0x70) = v9` on AArch64) and later
+//! v25` on x86_64, `*(uint128_t*)(sp - 0xb0) = v12` on AArch64) and later
 //! reloads it (`objc_msgSend(*(uint64_t*)(rsp - 0x68), "labelColor")`).
 //! Swift source has no such unnamed slot: the reload is a use of the spilled
-//! value. The slot key keeps the stack-pointer base (`rsp-0x68` and `sp-0x68`
-//! are distinct slots). That store's value may be spelled by a plain local
-//! (`vN`) only when the local is never assigned again as a plain statement
-//! and the store is unconditional (not the brace-less body of a control
-//! line).
+//! value. The slot key is the whitespace-free address including the stack
+//! base and the width in bytes (`rsp-0x68`/8, `sp-0xb0`/16); neighbouring
+//! words do not overlap. A stored value may be spelled by a plain local
+//! (`vN`), a bare entry register (`x0`, `rdi`, `r13`, `x20`; every register
+//! name denotes its entry value and never changes) or a width-matching cast
+//! of one (`(uint64_t)v10`), when the local is never assigned again as a
+//! plain statement and the store is unconditional (not the brace-less body
+//! of a control line). Chained stores (`a = b = v`) register every slot
+//! target on the line.
+//!
+//! A read resolves to the latest preceding store of the same slot and width
+//! whose enclosing brace blocks are a prefix of the read's (the store
+//! dominates the read's region), provided no jump label or `goto` precedes
+//! that store, no `goto`, `return`, `break`, `continue` or label line sits
+//! between, and no intervening line writes a slot overlapping it (a chained
+//! target, a one-line conditional store or another width). For a loop that
+//! encloses the read (or is opened by a read in its condition) but lies
+//! outside the store, a later write inside the loop defeats the alias
+//! because the loop can run again and observe it. Anything else (a computed
+//! value, a slot read before any store, a conditional store, a reassigned
+//! local, a width mismatch) stays as printed. Rewrites preserve the covered
+//! tokens' origins so provenance stays complete.
 //!
 //! An entry-block stack store of a bare callee-saved register
-//! (`x19`..`x30`, `rbx`, `rbp`, `r12`..`r15`; and, inside a function
-//! header, AArch64's SIMD callee-saved `v8`..`v15`, which the emitter
-//! prints as `vN`) at the start of the function body is a prologue
-//! register save, not a Swift statement: the header's `saves of ... not
-//! shown` already accounts for it. Such stores are dropped before alias
-//! analysis, with their origins merged onto the next kept line; the slot
-//! then behaves as unwritten, so a read with no other store stays as
-//! printed.
-//!
-//! A slot written exactly once aliases every later read that lies in the
-//! store's own block or in a block nested inside it: the single store
-//! dominates the read even across loops and branches, as long as no jump
-//! label or `goto` precedes the store (it could jump past it), no `goto`,
-//! `return`, `break`, `continue` or label line sits between store and read,
-//! and no intervening line assigns the slot. A slot written more than once
-//! stays conservative: each read resolves to the nearest preceding store at
-//! the same brace depth, and only with no control-flow boundary line (`if`,
-//! `else`, `while`, `for`, `switch`, `do`, `goto`, `return`, `break`,
-//! `continue`, labels, or any brace) between the store and the read.
-//!
-//! Two-word values spilled into adjacent slots (`rsp - 0x90` and `rsp - 0x88`)
-//! are independent slots: each aliases its own single-write store, so a
-//! later read naming both slots resolves both. Only the text the emitter
-//! printed is used: the store line, the slot width (`uint64_t`), and the
-//! stored name. Anything else (a computed value, a slot read before any
-//! store, a branch between store and read, a reassigned local) stays as
-//! printed. Rewrites preserve the covered tokens' origins so provenance
-//! stays complete.
+//! (`x19`..`x30`, `rbx`, `rbp`, `r12`..`r15`; and, inside a function header,
+//! AArch64's SIMD callee-saved `v8`..`v15`, which the emitter prints as `vN`)
+//! at the start of the function body is a prologue register save, not a
+//! Swift statement: the header's `saves of ... not shown` accounts for it.
+//! Such stores are dropped with their origins merged onto the next kept
+//! line. A read of a dropped self-register save (`r13` / `x20`) resolves to
+//! that register; other dropped saves (and the ambiguous SIMD names, which
+//! collide with `vN` locals) leave reads as printed.
 
 use super::origin::{Basis, OriginId};
 use super::tokens::{Token, TokenKind};
 use super::SourceLine;
 
-/// Rewrite dominating stack-slot reloads to the stored local. Returns the
-/// number of lines changed.
+/// Rewrite dominating stack-slot reloads to the stored local and drop
+/// prologue register saves. Returns the number of lines changed or dropped.
 pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
-    let removed = suppress_prologue_saves(lines);
-    removed + rewrite_spill_aliases(lines)
+    let suppressed = plan_prologue_saves(lines);
+    let dropped = suppressed.iter().filter(|&&drop| drop).count();
+    let changed = rewrite_spill_aliases(lines, &suppressed);
+    if dropped > 0 {
+        remove_suppressed_lines(lines, &suppressed);
+    }
+    dropped + changed
 }
 
-fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>) -> usize {
+fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>, suppressed: &[bool]) -> usize {
     let mut meta: Vec<LineMeta> = Vec::with_capacity(lines.len());
     let mut stores: Vec<SlotStore> = Vec::new();
+    let mut writes: Vec<SlotWrite> = Vec::new();
     let mut depth = 0i32;
     let mut block_stack: Vec<usize> = Vec::new();
+    let mut loop_flags: Vec<bool> = vec![false];
     let mut next_block = 0usize;
     for (index, line) in lines.iter().enumerate() {
         let text = line.text.as_str();
         let trimmed = text.trim();
         let before = depth;
-        let block_path = block_stack.clone();
         let (opens, closes) = brace_delta(text);
+        let mut block_path = block_stack.clone();
+        if trimmed.starts_with('}')
+            && trimmed
+                .trim_start_matches('}')
+                .trim_start()
+                .starts_with("else")
+        {
+            // A `} else if (...)` condition is evaluated in the enclosing
+            // block after the closed branch, not in that branch.
+            let pop = (closes.max(0) as usize).min(block_path.len());
+            block_path.truncate(block_path.len() - pop);
+        }
+        let enclosing_loops: Vec<usize> = block_path
+            .iter()
+            .copied()
+            .filter(|&id| loop_flags.get(id).copied().unwrap_or(false))
+            .collect();
         let boundary = is_control_boundary(trimmed);
         let hard_boundary = is_hard_boundary(trimmed);
         let jump = is_jump_line(trimmed);
+        let dropped = suppressed.get(index).copied().unwrap_or(false);
         let mut rhs_start = None;
         if let Some(parts) = parse_store_line(text) {
             rhs_start = Some(parts.rhs_start);
-            stores.push(SlotStore {
-                key: parts.key,
-                value: parts.value,
+            for target in &parts.targets {
+                let mut value = parts.value.clone();
+                if dropped
+                    && !value
+                        .as_ref()
+                        .is_some_and(|value| is_self_register_name(&value.name))
+                {
+                    value = None;
+                }
+                stores.push(SlotStore {
+                    key: target.key.clone(),
+                    base: target.base.clone(),
+                    start: target.start,
+                    width: target.width,
+                    value,
+                    line: index,
+                    conditional: preceded_by_bare_control(lines, index),
+                    reassigned: false,
+                });
+            }
+        }
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for write in compact_slot_writes(&compact) {
+            writes.push(SlotWrite {
                 line: index,
-                depth: before,
-                conditional: preceded_by_bare_control(lines, index),
-                reassigned: false,
+                base: write.base,
+                start: write.start,
+                width: write.width,
             });
         }
-        let after = (before + opens - closes).max(0);
+        let opens_loop = line_opens_loop(trimmed);
         // Track which brace blocks enclose each line. A one-line block
         // (`if (c) { ... }`) leaves the enclosing stack unchanged; a line
         // such as `} else {` closes one block and opens a new one.
         let self_contained = opens > 0 && closes > 0 && !trimmed.starts_with('}');
+        let after = (before + opens - closes).max(0);
+        let target = after as usize;
+        let mut opened_loops: Vec<usize> = Vec::new();
         if !self_contained {
             let pop = (closes.max(0) as usize).min(block_stack.len());
             block_stack.truncate(block_stack.len() - pop);
         }
-        let target = after as usize;
         while block_stack.len() < target {
             next_block += 1;
+            loop_flags.push(opens_loop);
             block_stack.push(next_block);
+            if opens_loop {
+                opened_loops.push(next_block);
+            }
         }
-        block_stack.truncate(target);
+        if block_stack.len() > target {
+            block_stack.truncate(target);
+        }
+        if self_contained && opens > 0 && opens_loop && opened_loops.is_empty() {
+            // A one-line loop body does not enclose later lines, but a read
+            // in its condition still sees the loop back-edge.
+            next_block += 1;
+            loop_flags.push(true);
+            opened_loops.push(next_block);
+        }
         depth = after;
-        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
         meta.push(LineMeta {
-            depth: before,
             boundary,
             hard_boundary,
             jump,
             rhs_start,
-            compact,
             block_path,
+            enclosing_loops,
+            opened_loops,
         });
     }
     if stores.is_empty() {
@@ -111,18 +167,29 @@ fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>) -> usize {
     // A local assigned again as a plain statement after its store no longer
     // holds the spilled value.
     for store in &mut stores {
-        if let Some(value) = store.value.as_deref() {
+        if let Some(value) = store.value.as_ref() {
             store.reassigned = lines
                 .iter()
                 .skip(store.line + 1)
-                .any(|line| is_plain_assignment_to(line.text.trim(), value));
+                .any(|line| is_plain_assignment_to(line.text.trim(), &value.name));
         }
     }
-    let mut keys: Vec<&str> = stores.iter().map(|store| store.key.as_str()).collect();
+    let mut keys: Vec<KeySpec> = stores
+        .iter()
+        .map(|store| KeySpec {
+            key: store.key.clone(),
+            width: store.width,
+            base: store.base.clone(),
+            start: store.start,
+        })
+        .collect();
     keys.sort_unstable();
     keys.dedup();
     let mut changed = 0usize;
     for (index, line) in lines.iter_mut().enumerate() {
+        if suppressed.get(index).copied().unwrap_or(false) {
+            continue;
+        }
         let info = &meta[index];
         // Reads on a store line are only on its right side; reads on a
         // control-flow line are only allowed inside a header condition.
@@ -137,55 +204,20 @@ fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>) -> usize {
             continue;
         }
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        for key in &keys {
-            let mut count = 0usize;
-            let mut only: Option<&SlotStore> = None;
-            let mut nearest: Option<&SlotStore> = None;
-            for store in &stores {
-                if store.key.as_str() != *key {
-                    continue;
-                }
-                count += 1;
-                only = Some(store);
-                if store.line >= index || store.depth != info.depth {
-                    continue;
-                }
-                if nearest.is_none_or(|best| store.line > best.line) {
-                    nearest = Some(store);
-                }
-            }
-            if count == 1 {
-                let Some(store) = only else {
-                    continue;
-                };
-                let Some(value) = store.value.as_deref() else {
-                    continue;
-                };
-                if !sole_store_dominates(store, index, info, &meta, *key) {
-                    continue;
-                }
-                collect_reads(&line.text, *key, value, &mut replacements);
-                continue;
-            }
-            // A slot written more than once stays conservative: nearest
-            // preceding store at the same brace depth and a straight-line
-            // path only.
-            let Some(store) = nearest else {
+        for spec in &keys {
+            let Some(store) = dominating_store(&stores, &writes, spec, index, info, &meta) else {
                 continue;
             };
-            let Some(value) = store.value.as_deref() else {
+            let Some(value) = store.value.as_ref() else {
                 continue;
             };
-            if store.conditional || store.reassigned {
-                continue;
-            }
-            let crossed = ((store.line + 1)..index).any(|line_index| {
-                meta[line_index].boundary || meta[line_index].depth != info.depth
-            });
-            if crossed {
-                continue;
-            }
-            collect_reads(&line.text, *key, value, &mut replacements);
+            collect_reads(
+                &line.text,
+                &spec.key,
+                spec.width,
+                &value.text,
+                &mut replacements,
+            );
         }
         replacements.retain(|(start, end, _)| *start >= min_start && *end <= max_end);
         if replacements.is_empty() {
@@ -201,13 +233,11 @@ fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>) -> usize {
     changed
 }
 
-/// Drop stack stores of a bare callee-saved register at the very start of
+/// Mark stack stores of a bare callee-saved register at the very start of
 /// the function body (entry depth, before the first statement that is not
 /// a declaration). Such stores are prologue register saves, already
-/// accounted for by the header's `saves of ... not shown`. Their tokens'
-/// origins move onto the next kept line so provenance stays complete.
-/// Returns the number of lines dropped.
-fn suppress_prologue_saves(lines: &mut Vec<SourceLine>) -> usize {
+/// accounted for by the header's `saves of ... not shown`.
+fn plan_prologue_saves(lines: &[SourceLine]) -> Vec<bool> {
     // Entry scope: inside the function header when one is printed,
     // otherwise the top level of the table.
     let mut depth = 0i32;
@@ -249,17 +279,21 @@ fn suppress_prologue_saves(lines: &mut Vec<SourceLine>) -> usize {
         }
         index += 1;
     }
-    let dropped_count = dropped.iter().filter(|&&flag| flag).count();
-    if dropped_count == 0 {
-        return 0;
-    }
+    dropped
+}
+
+/// Remove the marked prologue-save lines, carrying their origins onto the
+/// next kept line (or the last kept line when the function ends) as
+/// zero-length tokens, so every instruction the dropped line cited stays
+/// cited.
+fn remove_suppressed_lines(lines: &mut Vec<SourceLine>, dropped: &[bool]) {
     // Carry the dropped lines' origins onto the next kept line (or the last
     // kept line when the function ends): zero-length tokens, so every
     // instruction the dropped line cited stays cited.
     let mut pending: Vec<Token> = Vec::new();
-    let mut kept: Vec<SourceLine> = Vec::with_capacity(lines.len() - dropped_count);
+    let mut kept: Vec<SourceLine> = Vec::with_capacity(lines.len());
     for (index, mut line) in std::mem::take(lines).into_iter().enumerate() {
-        if dropped[index] {
+        if dropped.get(index).copied().unwrap_or(false) {
             for token in &line.tokens {
                 if token.origin == 0 || pending.iter().any(|held| held.origin == token.origin) {
                     continue;
@@ -294,7 +328,6 @@ fn suppress_prologue_saves(lines: &mut Vec<SourceLine>) -> usize {
         }
     }
     *lines = kept;
-    dropped_count
 }
 
 /// Whether `trimmed` is a function definition line (`T Name(params) {`,
@@ -333,15 +366,45 @@ fn is_prologue_register_save(trimmed: &str, has_header: bool) -> bool {
         return false;
     };
     let lhs = lhs.trim();
-    let slot = parse_slot_store(lhs).or_else(|| parse_pointee_slot(lhs));
+    let rhs = rhs.trim();
+    if is_named_frame_slot(lhs) {
+        if is_callee_saved_register(rhs) {
+            return true;
+        }
+        return has_header && is_vector_register(rhs);
+    }
+    let slot = parse_slot_deref(lhs)
+        .map(|deref| deref.slot)
+        .or_else(|| parse_pointee_slot(lhs));
     let Some(slot) = slot else {
         return false;
     };
-    let rhs = rhs.trim();
     if is_callee_saved_register(rhs) {
         return true;
     }
     has_header && is_vector_register(rhs) && normalize_slot(&slot).starts_with("sp-")
+}
+
+/// A named stack-frame slot the emitter prints: `local_<hex>`,
+/// `local_<hex>_<bits>`, `var_<hex>[_<bits>]` (frame-pointer relative) or
+/// `local_res<hex>[_<bits>]` (Microsoft home space).
+fn is_named_frame_slot(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("local_res")
+        .or_else(|| name.strip_prefix("local_"))
+        .or_else(|| name.strip_prefix("var_"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+    if digits == 0 {
+        return false;
+    }
+    let tail = &rest[digits..];
+    tail.is_empty()
+        || tail
+            .strip_prefix('_')
+            .is_some_and(|bits| !bits.is_empty() && bits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `(sp - 0x70).pointee` → the slot text `sp - 0x70`.
@@ -422,38 +485,113 @@ fn is_declaration_line(trimmed: &str) -> bool {
         )
 }
 
-/// Whether the sole store of a slot dominates a read on line `index`.
-/// A single unconditional store at an enclosing or equal brace scope runs
-/// on every fallthrough path to a read inside its own block or a block
-/// nested below it. It is defeated by a jump label or `goto` before the
-/// store (which could jump past it), by a hard control-flow boundary
-/// between store and read, and by any intervening line that assigns the
-/// slot (such as a one-line conditional store the store parser does not
-/// split out).
-fn sole_store_dominates(
-    store: &SlotStore,
+/// The latest preceding store of `spec` that dominates a read on line
+/// `index`, or `None` when no store dominates or the dominating store is
+/// unusable. The dominating store's enclosing brace blocks are a prefix of
+/// the read's; a jump label or `goto` before it, a hard control-flow line
+/// or an overlapping write between, and a later write inside a loop that
+/// encloses the read but not the store each defeat the alias.
+fn dominating_store<'a>(
+    stores: &'a [SlotStore],
+    writes: &[SlotWrite],
+    spec: &KeySpec,
     index: usize,
     info: &LineMeta,
     meta: &[LineMeta],
-    key: &str,
-) -> bool {
-    if store.line >= index || store.conditional || store.reassigned {
-        return false;
+) -> Option<&'a SlotStore> {
+    let mut candidate: Option<&SlotStore> = None;
+    for store in stores {
+        if store.key != spec.key || store.width != spec.width || store.line >= index {
+            continue;
+        }
+        if !info.block_path.starts_with(&meta[store.line].block_path) {
+            continue;
+        }
+        if candidate.is_none_or(|best| store.line > best.line) {
+            candidate = Some(store);
+        }
     }
-    if !info.block_path.starts_with(&meta[store.line].block_path) {
-        return false;
+    let store = candidate?;
+    if store.conditional || store.reassigned || store.value.is_none() {
+        return None;
     }
     if meta[..store.line].iter().any(|line| line.jump) {
-        return false;
+        return None;
     }
-    !((store.line + 1)..index).any(|line_index| {
-        let line = &meta[line_index];
-        line.hard_boundary || line.jump || compact_writes_slot(&line.compact, key)
-    })
+    if meta[(store.line + 1)..index]
+        .iter()
+        .any(|line| line.hard_boundary || line.jump)
+    {
+        return None;
+    }
+    if writes.iter().any(|write| {
+        write.line > store.line
+            && write.line < index
+            && spans_overlap(
+                &write.base,
+                write.start,
+                write.width,
+                &spec.base,
+                spec.start,
+                spec.width,
+            )
+    }) {
+        return None;
+    }
+    // A loop that encloses (or is opened by) the read but not the store can
+    // run again and observe a later write to the slot.
+    let mut hazard_loops: Vec<usize> = Vec::new();
+    for &id in info.enclosing_loops.iter().chain(info.opened_loops.iter()) {
+        if !meta[store.line].block_path.contains(&id) && !hazard_loops.contains(&id) {
+            hazard_loops.push(id);
+        }
+    }
+    if !hazard_loops.is_empty()
+        && writes.iter().any(|write| {
+            spans_overlap(
+                &write.base,
+                write.start,
+                write.width,
+                &spec.base,
+                spec.start,
+                spec.width,
+            ) && write.line >= index
+                && (meta[write.line]
+                    .block_path
+                    .iter()
+                    .any(|id| hazard_loops.contains(id))
+                    || (write.line == index
+                        && info.opened_loops.iter().any(|id| hazard_loops.contains(id))))
+        })
+    {
+        return None;
+    }
+    Some(store)
+}
+
+/// Whether two stack-slot byte spans at the same stack base overlap.
+fn spans_overlap(
+    base_a: &str,
+    start_a: i128,
+    width_a: u8,
+    base_b: &str,
+    start_b: i128,
+    width_b: u8,
+) -> bool {
+    base_a == base_b
+        && start_a < start_b + i128::from(width_b)
+        && start_b < start_a + i128::from(width_a)
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct KeySpec {
+    key: String,
+    width: u8,
+    base: String,
+    start: i128,
 }
 
 struct LineMeta {
-    depth: i32,
     boundary: bool,
     /// A jump, return, break/continue or jump label: control can bypass
     /// the linear order, so no earlier store is known to dominate a read.
@@ -461,46 +599,225 @@ struct LineMeta {
     /// A jump label or `goto` line; before the store it could jump past it.
     jump: bool,
     rhs_start: Option<usize>,
-    /// The line with whitespace removed, for slot write detection.
-    compact: String,
     /// Enclosing brace blocks, outermost first; each block is identified by
     /// the order in which its opening brace was seen.
     block_path: Vec<usize>,
+    /// Loop blocks among `block_path`.
+    enclosing_loops: Vec<usize>,
+    /// Loop blocks opened on this line (including a one-line loop body,
+    /// which does not enclose later lines).
+    opened_loops: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct StoredValue {
+    /// Text written in place of a read of the slot (`v11`, `x0`,
+    /// `(uint64_t)v10`).
+    text: String,
+    /// The local or register assigned by the store, for reassignment checks.
+    name: String,
 }
 
 struct SlotStore {
     key: String,
-    /// `None` when the stored right side is not a plain local.
-    value: Option<String>,
+    base: String,
+    start: i128,
+    width: u8,
+    /// `None` when the stored value is not a plain local, bare entry
+    /// register or width-matching cast of one.
+    value: Option<StoredValue>,
     line: usize,
-    depth: i32,
     /// True when the store is the brace-less body of a preceding control line.
     conditional: bool,
     /// True when the stored local is assigned again as a plain statement.
     reassigned: bool,
 }
 
+struct SlotWrite {
+    line: usize,
+    base: String,
+    start: i128,
+    width: u8,
+}
+
 struct StoreParts {
-    key: String,
-    value: Option<String>,
+    targets: Vec<StoreTarget>,
+    value: Option<StoredValue>,
     rhs_start: usize,
 }
 
-/// `*(uint64_t*)(rsp - 0x68) = rhs;` → slot key, stored value and the byte
-/// offset where `rhs` starts.
+struct StoreTarget {
+    key: String,
+    base: String,
+    start: i128,
+    width: u8,
+}
+
+/// `*(uint64_t*)(rsp - 0x68) = rhs;` and slot store chains
+/// (`*(uint64_t*)(rsp - 0xa8) = *(uint64_t*)(rsp - 0x38) = v5;`) → every
+/// slot target on the line, the shared stored value and the byte offset
+/// where the final value expression starts.
 fn parse_store_line(text: &str) -> Option<StoreParts> {
     let lead = text.len() - text.trim_start().len();
     let trimmed = text[lead..].trim_end();
     let body = trimmed.trim_end_matches(';').trim_end();
-    let (lhs, rhs) = body.split_once(" = ")?;
-    let slot = parse_slot_store(lhs.trim())?;
-    let rhs = rhs.trim();
-    let value = is_plain_local(rhs).then(|| rhs.to_owned());
+    let first = parse_slot_deref(body)?;
+    let mut pos = first.len + assignment_rhs_start(&body[first.len..])?;
+    let mut targets = vec![StoreTarget {
+        key: first.key,
+        base: first.base,
+        start: first.start,
+        width: first.width,
+    }];
+    while let Some(next) = parse_slot_deref(&body[pos..]) {
+        let Some(rel) = assignment_rhs_start(&body[pos + next.len..]) else {
+            break;
+        };
+        targets.push(StoreTarget {
+            key: next.key,
+            base: next.base,
+            start: next.start,
+            width: next.width,
+        });
+        pos += next.len + rel;
+    }
+    let width = targets[0].width;
+    let uniform = targets.iter().all(|target| target.width == width);
+    let value = if uniform {
+        stored_value(body[pos..].trim(), width)
+    } else {
+        None
+    };
     Some(StoreParts {
-        key: normalize_slot(&slot),
+        targets,
         value,
-        rhs_start: lead + lhs.len() + 3,
+        rhs_start: lead + pos,
     })
+}
+
+/// Byte offset just after an assignment operator (`=`, not `==`) following
+/// a slot dereference; `None` when the dereference is read rather than
+/// assigned.
+fn assignment_rhs_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos == 0 || bytes.get(pos) != Some(&b'=') || bytes.get(pos + 1) == Some(&b'=') {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    Some(pos)
+}
+
+/// The value a slot store may be spelled by: a plain local, a bare entry
+/// register (every register name denotes its entry value and never
+/// changes), or a width-matching cast of either (`(uint64_t)v10`).
+fn stored_value(text: &str, width: u8) -> Option<StoredValue> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if is_plain_local(text) {
+        return Some(StoredValue {
+            text: text.to_owned(),
+            name: text.to_owned(),
+        });
+    }
+    if width >= 8 && is_entry_register(text) {
+        return Some(StoredValue {
+            text: text.to_owned(),
+            name: text.to_owned(),
+        });
+    }
+    let rest = text.strip_prefix('(')?;
+    let close = rest.find(')')?;
+    if type_width(rest[..close].trim()) != Some(width) {
+        return None;
+    }
+    let inner = rest[close + 1..].trim();
+    if !(is_plain_local(inner) || (width >= 8 && is_entry_register(inner))) {
+        return None;
+    }
+    Some(StoredValue {
+        text: text.to_owned(),
+        name: inner.to_owned(),
+    })
+}
+
+/// Width in bytes of a scalar slot type spelling.
+fn type_width(ty: &str) -> Option<u8> {
+    match ty {
+        "uint128_t" => Some(16),
+        "uint64_t" => Some(8),
+        "uint32_t" => Some(4),
+        "uint16_t" => Some(2),
+        "uint8_t" => Some(1),
+        _ => None,
+    }
+}
+
+/// A bare register name the emitter prints for a register's entry value.
+fn is_entry_register(text: &str) -> bool {
+    matches!(
+        text,
+        "rax"
+            | "rbx"
+            | "rcx"
+            | "rdx"
+            | "rsi"
+            | "rdi"
+            | "rbp"
+            | "r8"
+            | "r9"
+            | "r10"
+            | "r11"
+            | "r12"
+            | "r13"
+            | "r14"
+            | "r15"
+            | "x0"
+            | "x1"
+            | "x2"
+            | "x3"
+            | "x4"
+            | "x5"
+            | "x6"
+            | "x7"
+            | "x8"
+            | "x9"
+            | "x10"
+            | "x11"
+            | "x12"
+            | "x13"
+            | "x14"
+            | "x15"
+            | "x16"
+            | "x17"
+            | "x18"
+            | "x19"
+            | "x20"
+            | "x21"
+            | "x22"
+            | "x23"
+            | "x24"
+            | "x25"
+            | "x26"
+            | "x27"
+            | "x28"
+            | "x29"
+            | "x30"
+    )
+}
+
+/// The Swift self registers by architecture (`r13` on x86_64, `x20` on
+/// AArch64); a dropped entry save of one resolves reads to it.
+fn is_self_register_name(text: &str) -> bool {
+    matches!(text, "r13" | "x20")
 }
 
 /// A jump, return, break/continue or jump label line.
@@ -526,31 +843,49 @@ fn is_jump_line(text: &str) -> bool {
         .any(|word| word == "goto")
 }
 
-/// Whether the whitespace-free `compact` line assigns to the slot `key`,
-/// including a one-line conditional body the store parser does not see as
-/// a standalone store line and assignments of another width. A comparison
+struct CompactWrite {
+    base: String,
+    start: i128,
+    width: u8,
+}
+
+/// Every stack-slot assignment in a whitespace-free line, including chained
+/// targets, one-line conditional bodies the store parser does not see as a
+/// standalone store line, and widths other than `uint64_t`. A comparison
 /// (`==`) or a plain read of the slot is not an assignment.
-fn compact_writes_slot(compact: &str, key: &str) -> bool {
-    let needle = format!("({key})");
+fn compact_slot_writes(compact: &str) -> Vec<CompactWrite> {
+    let mut out = Vec::new();
     let mut search = 0usize;
-    while let Some(offset) = compact[search..].find(&needle) {
-        let after = search + offset + needle.len();
-        let rest = &compact[after..];
-        if rest.starts_with("==") {
+    while let Some(offset) = compact[search..].find("*(uint") {
+        let start = search + offset;
+        if let Some(deref) = parse_slot_deref(&compact[start..]) {
+            let after = start + deref.len;
+            if is_assignment_after(&compact[after..]) {
+                out.push(CompactWrite {
+                    base: deref.base,
+                    start: deref.start,
+                    width: deref.width,
+                });
+            }
             search = after;
-            continue;
+        } else {
+            search = start + 1;
         }
-        if [
-            "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--",
-        ]
-        .iter()
-        .any(|operator| rest.starts_with(operator))
-        {
-            return true;
-        }
-        search = after;
     }
-    false
+    out
+}
+
+/// Whether `rest` begins with an assignment operator (`=`, `+=`, ... or
+/// `++`/`--`) rather than a comparison (`==`).
+fn is_assignment_after(rest: &str) -> bool {
+    if rest.starts_with("==") {
+        return false;
+    }
+    [
+        "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--",
+    ]
+    .iter()
+    .any(|operator| rest.starts_with(operator))
 }
 
 /// Whether `text` is a plain assignment (or increment) to `name`.
@@ -652,6 +987,16 @@ fn is_control_boundary(text: &str) -> bool {
     )
 }
 
+/// Whether a brace line opens a loop block (`while`, `for`, `do`,
+/// `repeat`); `} else` is not a loop.
+fn line_opens_loop(trimmed: &str) -> bool {
+    let core = trimmed.trim_start_matches('}').trim_start();
+    if core.starts_with("else") {
+        return false;
+    }
+    matches!(first_word(core), "while" | "for" | "do" | "repeat")
+}
+
 fn first_word(text: &str) -> &str {
     let end = text
         .bytes()
@@ -734,19 +1079,74 @@ fn preceded_by_bare_control(lines: &[SourceLine], index: usize) -> bool {
     matches!(first_word(head), "if" | "else" | "while" | "for" | "do" | "switch")
 }
 
-/// `*(uint64_t*)(rsp - 0x68)` or `*(uint64_t*)(sp - 0x70)` on a store's
-/// left side → the slot text `rsp - 0x68` / `sp - 0x70`.
-fn parse_slot_store(lhs: &str) -> Option<String> {
-    let after = lhs
-        .strip_prefix("*(uint64_t*)")
-        .or_else(|| lhs.strip_prefix("*(uint64_t *)"))?;
-    let inner = after.strip_prefix('(')?.strip_suffix(')')?;
-    let inner = inner.trim();
-    let (base, offset) = inner.rsplit_once("- ")?;
-    if !is_stack_base(base.trim()) || !is_hex_offset(offset.trim()) {
+/// A stack-slot dereference `*(uint64_t*)(rsp - 0x68)` or
+/// `*(uint128_t *)(sp - 0xb0)` at the start of `text`: the slot text,
+/// whitespace-free key, stack base, negative byte offset and width (bytes),
+/// plus the bytes consumed.
+struct ParsedDeref {
+    slot: String,
+    key: String,
+    base: String,
+    start: i128,
+    width: u8,
+    len: usize,
+}
+
+fn parse_slot_deref(text: &str) -> Option<ParsedDeref> {
+    let rest = text.strip_prefix("*(uint")?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let width = match &rest[..digits_len] {
+        "128" => 16,
+        "64" => 8,
+        "32" => 4,
+        "16" => 2,
+        "8" => 1,
+        _ => return None,
+    };
+    let after_type = rest[digits_len..].strip_prefix("_t")?;
+    let after_star = after_type
+        .strip_prefix("*)")
+        .or_else(|| after_type.strip_prefix(" *)"))?;
+    if !after_star.starts_with('(') {
         return None;
     }
-    Some(inner.to_owned())
+    let close = super_matching_close(after_star)?;
+    let inner = &after_star[1..close - 1];
+    let parsed = parse_slot_inner(inner)?;
+    Some(ParsedDeref {
+        slot: parsed.inner,
+        key: parsed.key,
+        base: parsed.base,
+        start: parsed.start,
+        width,
+        len: text.len() - after_star.len() + close,
+    })
+}
+
+struct ParsedSlot {
+    inner: String,
+    key: String,
+    base: String,
+    start: i128,
+}
+
+/// `sp - 0x70` / `rsp-0x68` → trimmed text, whitespace-free key, stack base
+/// and negative byte offset.
+fn parse_slot_inner(inner: &str) -> Option<ParsedSlot> {
+    let trimmed = inner.trim();
+    let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let (base, offset) = compact.split_once('-')?;
+    if !is_stack_base(base) || !is_hex_offset(offset) {
+        return None;
+    }
+    let value = i128::from_str_radix(offset.strip_prefix("0x")?, 16).ok()?;
+    let base = base.to_owned();
+    Some(ParsedSlot {
+        inner: trimmed.to_owned(),
+        key: compact,
+        base,
+        start: -value,
+    })
 }
 
 /// Stack pointer register names printed in slot addresses. x86_64 uses
@@ -789,29 +1189,25 @@ fn is_plain_local(text: &str) -> bool {
     !RESERVED.contains(&text)
 }
 
-/// Find reads of the slot `key` in `text` and push `(start, end, value)`.
-fn collect_reads(text: &str, key: &str, value: &str, out: &mut Vec<(usize, usize, String)>) {
-    let bytes = text.as_bytes();
-    for prefix in ["*(uint64_t*)", "*(uint64_t *)"] {
-        let mut search = 0usize;
-        while let Some(offset) = text[search..].find(prefix) {
-            let start = search + offset;
-            let open = start + prefix.len();
-            if bytes.get(open) != Some(&b'(') {
-                search = open;
-                continue;
+/// Find reads of the slot `key` at `width` in `text` and push
+/// `(start, end, value)`.
+fn collect_reads(
+    text: &str,
+    key: &str,
+    width: u8,
+    value: &str,
+    out: &mut Vec<(usize, usize, String)>,
+) {
+    let mut search = 0usize;
+    while let Some(offset) = text[search..].find("*(uint") {
+        let start = search + offset;
+        if let Some(deref) = parse_slot_deref(&text[start..]) {
+            if deref.key == key && deref.width == width {
+                out.push((start, start + deref.len, value.to_owned()));
             }
-            let Some(close_rel) = super_matching_close(&text[open..]) else {
-                break;
-            };
-            let close = open + close_rel;
-            let inner = &text[open + 1..close - 1];
-            if normalize_slot(inner) == key {
-                out.push((start, close, value.to_owned()));
-                search = close;
-            } else {
-                search = open + 1;
-            }
+            search = start + deref.len;
+        } else {
+            search = start + 1;
         }
     }
 }
