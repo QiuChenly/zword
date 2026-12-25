@@ -627,6 +627,11 @@ fn declarations_and_control_lines() {
         rewrite("KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS(String.self) + 1;"),
         "KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTS(String.self) + 1"
     );
+    // Stack-allocation alignment masks read as the bitwise complement.
+    assert_eq!(
+        rewrite("uint64_t v1 = rsp - 0x258 - ((__chkstk_darwin() + 0xf) & 0xfffffffffffffff0);"),
+        "let v1 = rsp - 0x258 - ((__chkstk_darwin() + 0xf) & ~0xf)"
+    );
     assert_eq!(rewrite("if ((v3 & 1) == 0) {"), "if (v3 & 1) == 0 {");
     assert_eq!(rewrite("if (v40 == 0 || x < v39) {"), "if v40 == 0 || x < v39 {");
     assert_eq!(rewrite("if ((int64_t)v38 > (int64_t)v37) __trap();"), "if Int64(v38) > Int64(v37) { fatalError() }");

@@ -7654,6 +7654,11 @@ fn string_literal(text: &str) -> Option<String> {
 /// real).
 fn rewrite_compiler_helpers(text: &str) -> String {
     let mut out = text.to_owned();
+    // Alignment masks produced by stack-allocation code (`(size + 0xf) &
+    // 0xfffffffffffffff0`) read as the bitwise complement of the low nibble.
+    out = out
+        .replace("0xfffffffffffffff0", "~0xf")
+        .replace("0xfffffffffffffff8", "~0x7");
     out = out
         .replace("__result_rdx()", "result_rdx")
         .replace("__result_rax()", "result_rax")
