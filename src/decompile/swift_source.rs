@@ -4034,11 +4034,39 @@ fn is_double_lane(name: &str) -> bool {
 /// top-level `?`/`:` branch that is a bare `0x...` literal becomes
 /// `Double(bitPattern: 0x...)`. A non-conditional operand with a leading
 /// hex literal is wrapped whole. Anything else is returned unchanged.
+/// The inner expression of a C integer cast of a 64-bit value
+/// (`UInt64(x)`, `uint64_t(x)`, `(uint64_t)x`): the cast keeps the bits, so a
+/// double bit pattern or conditional inside is the same value.
+fn strip_integer_cast(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let inner = text
+        .strip_prefix("UInt64(")
+        .or_else(|| text.strip_prefix("uint64_t("))
+        .and_then(|rest| rest.strip_suffix(')'));
+    if let Some(inner) = inner {
+        return Some(inner.trim());
+    }
+    for cast in ["(uint64_t)", "((uint64_t)", "(unsigned long long)"] {
+        if let Some(rest) = text.strip_prefix(cast) {
+            let rest = rest.trim();
+            if cast.starts_with("((") {
+                return rest.strip_suffix(')').map(str::trim);
+            }
+            return Some(rest);
+        }
+    }
+    None
+}
+
 fn wrap_float_ternary(operand: &str) -> Option<String> {
     let trimmed = operand.trim();
     let leading = operand.len() - operand.trim_start().len();
     let prefix = &operand[..leading];
     let (trimmed, trailing) = trimmed.split_at(trimmed.trim_end().len());
+    if let Some(inner) = strip_integer_cast(trimmed) {
+        let wrapped = wrap_float_ternary(inner)?;
+        return Some(format!("{prefix}{wrapped}{trailing}"));
+    }
     if is_hex_u64_literal(trimmed) {
         return Some(format!("{prefix}Double(bitPattern: {trimmed}){trailing}"));
     }
@@ -4074,6 +4102,11 @@ fn has_double_bit_pattern(operand: &str) -> bool {
     let trimmed = operand.trim();
     if is_hex_u64_literal(trimmed) {
         return is_double_bit_pattern(trimmed);
+    }
+    // A narrow C integer cast of a bit pattern (`UInt64(cond ? 0x... : 0x...)`,
+    // `(uint64_t)0x...`): the value is the same 64 bits.
+    if let Some(inner) = strip_integer_cast(trimmed) {
+        return has_double_bit_pattern(inner);
     }
     let bytes = trimmed.as_bytes();
     let mut depth = 0i32;

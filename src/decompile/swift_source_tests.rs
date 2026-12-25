@@ -2147,6 +2147,29 @@ fn floating_point_lane_literals_become_double_literals() {
         rewrite_expression("Self.fade(/*v0*/ 0x4000000000000000)", &facts),
         "Self.fade(2.0)"
     );
+    // A C integer cast of a double bit pattern (or a ternary of them) keeps
+    // the same 64 bits: `UInt64(cond ? 0x... : 0x...)` in a lane prints the
+    // floating literal, and so does `(uint64_t)0x...`.
+    assert_eq!(
+        rewrite_expression(
+            "Self.fade(/*double*/ UInt64(v3 != 0 ? 0x3ff11eb851eb851f : 0x3ff0000000000000))",
+            &facts
+        ),
+        "Self.fade(v3 != 0 ? 1.07 : 1.0)"
+    );
+    assert_eq!(
+        rewrite_expression("Self.fade(/*xmm0*/ UInt64(0x4000000000000000))", &facts),
+        "Self.fade(2.0)"
+    );
+    assert_eq!(
+        rewrite_expression("Self.fade(/*xmm0*/ (uint64_t)0x4000000000000000)", &facts),
+        "Self.fade(2.0)"
+    );
+    // A cast of a non-constant integer stays as printed (not a double).
+    assert_eq!(
+        rewrite_expression("Self.fade(/*xmm0*/ UInt64(v3))", &facts),
+        "Self.fade(/*xmm0*/ UInt64(v3))"
+    );
     // Without a lane label the integer bits stay as printed: the value
     // is not claimed floating-point.
     assert_eq!(
