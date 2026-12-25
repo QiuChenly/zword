@@ -213,13 +213,13 @@ fn source_layer_names_a_printed_protocol_witness_thunk_as_its_witness() {
         super::source_layer_callee_name(
             "merged_protocol_witness_for_FixtureApp_FixtureProto_run_in_conformance___C_FixtureClass_Swift_Hashable_in___C_Synthesized"
         ),
-        Some("FixtureProto.run.witness".to_owned())
+        Some("FixtureClass.run".to_owned())
     );
     assert_eq!(
         super::source_layer_callee_name(
             "protocol_witness_for_FixtureApp_FixtureProto_run_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp"
         ),
-        Some("FixtureProto.run.witness".to_owned())
+        Some("Entry.run".to_owned())
     );
     assert_eq!(super::source_layer_callee_name("plain_callee"), None);
     assert_eq!(

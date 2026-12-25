@@ -197,8 +197,9 @@ struct Entry {
     /// Whether the symbol states the parameter list (a parsed Swift
     /// function, including a zero-parameter `...yyF` method: Swift then
     /// takes no ABI argument registers). A readable identifier or a
-    /// specialization fallback says nothing about the arity, so the printed
-    /// ABI registers stand in for the parameters.
+    /// specialization fallback says nothing about the arity, so the header
+    /// prints labelled-unknown placeholders (`_: /* unknown */`) for the
+    /// ABI argument slots the C header shows, never register names.
     params_known: bool,
 }
 
@@ -235,11 +236,23 @@ impl Entry {
                             "outlinedAssignWithCopy",
                             "outlinedDestroy",
                             "outlinedCopy",
+                            "getEnumTagSinglePayload",
+                            "storeEnumTagSinglePayload",
+                            "getEnumTag",
+                            "destructiveProjectEnumData",
+                            "destructiveInjectEnumTag",
+                            "initializeBufferWithCopyOfBuffer",
+                            "destroy",
+                            "initializeWithCopy",
+                            "assignWithCopy",
+                            "initializeWithTake",
+                            "assignWithTake",
                         ];
                         METADATA_CODE_TAGS.iter().any(|tag| {
                             symbol.name == *tag || symbol.name.ends_with(&format!(".{tag}"))
                         }) || symbol.name.ends_with("ValueWitness")
                             || symbol.name.ends_with(".witness")
+                            || symbol.signature == "witness"
                     }
                     _ => false,
                 };
@@ -622,7 +635,7 @@ struct Facts<'a> {
     /// Receiver facts of the message sends printed on the line being
     /// rewritten, in that line's order (set by `rewrite_all`).
     line_sends: std::cell::RefCell<Vec<super::objc_messages::SendFact>>,
-    /// The function's Swift module name (`LaunchOS`).
+    /// The function's Swift module name (`FixtureApp`).
     module_name: String,
     /// Synthetic `g_<hex>` globals on lines that hold an Objective-C
     /// message send or `objc_msgSend` stub call: the selector/Method
@@ -1076,7 +1089,7 @@ fn instance_variables(
             class_reference_name(rhs)
         } else if rhs.contains("direct_field_offset_for_") {
             // A load from a stored-property offset: the offset slot's
-            // declared Swift type names the class (`LaunchOS.LaunchPanel`).
+            // declared Swift type names the class (`FixtureApp.LaunchPanel`).
             line.text
                 .split_once("/* 0x")
                 .and_then(|(_, rest)| rest.split(" */").next())
@@ -1175,7 +1188,7 @@ fn reassigned_names(lines: &[SourceLine]) -> BTreeSet<String> {
 }
 
 /// The type path without its leading module component
-/// (`LaunchOS.AppItem` → `AppItem`, `LaunchOS.Outer.Inner` →
+/// (`FixtureApp.AppItem` → `AppItem`, `FixtureApp.Outer.Inner` →
 /// `Outer.Inner`; a single component is kept).
 fn short_type_path(path: &str) -> String {
     // A generic type path keeps its arguments intact: the dots inside
@@ -1431,8 +1444,207 @@ fn rewrite_all(
     fold_allocated_initializers(&mut out, origins);
     inline_self_offset_stores(&mut out, origins);
     fold_alias_bindings(&mut out, origins);
+    fold_slot_metatype_receivers(&mut out, origins);
     drop_dead_selector_bindings(&mut out, origins);
     Some(out)
+}
+
+/// Fold a stack slot that only holds a metatype for a later receiver call:
+/// `(rsp - 0x68).pointee = NSLayoutConstraint.self` followed (in the same
+/// top-level block) by `(rsp - 0x68).pointee.activate(constraints: v261)`
+/// is the receiver `NSLayoutConstraint.activate(constraints: v261)` (the
+/// store is otherwise dead). Only a metatype chain (`Type.self`), a slot
+/// mentioned exactly twice in the table (the store and the one receiver
+/// read), top-level store and read with no control-flow line between them,
+/// and a read followed by `.` are folded. The store line's origins move to
+/// the line it folds into.
+fn fold_slot_metatype_receivers(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    loop {
+        let mut depths: Vec<i32> = Vec::with_capacity(lines.len());
+        let mut depth = 0i32;
+        for line in lines.iter() {
+            depths.push(depth);
+            depth += brace_depth_delta(&line.text);
+        }
+        let mut folded = false;
+        for store in 0..lines.len() {
+            let Some((slot, value)) = slot_metatype_store(&lines[store]) else {
+                continue;
+            };
+            if depths[store] != 1 || !is_metatype_chain(&value) {
+                continue;
+            }
+            // The slot must be named nowhere else than the store and one
+            // receiver read (no second write, no address taken).
+            let paren = format!("({slot})");
+            let needle = format!("({slot}).pointee");
+            let occurrences: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, line)| {
+                    (line.text.matches(paren.as_str()).count() > 0).then_some(index)
+                })
+                .collect();
+            let [a, b] = occurrences.as_slice() else {
+                continue;
+            };
+            if *a != store && *b != store {
+                continue;
+            }
+            let use_index = if *a == store { *b } else { *a };
+            if use_index <= store || depths[use_index] != 1 {
+                continue;
+            }
+            if lines[store].text.matches(paren.as_str()).count() != 1
+                || lines[use_index].text.matches(paren.as_str()).count() != 1
+                || lines[use_index].text.matches(needle.as_str()).count() != 1
+            {
+                continue;
+            }
+            // No control-flow line may sit between the store and the read
+            // at the function's top level (a branch could skip the store).
+            let control = |text: &str| {
+                let trimmed = text.trim_start();
+                ["if ", "else", "while ", "for ", "switch ", "case ", "do", "{", "}"]
+                    .iter()
+                    .any(|word| trimmed.starts_with(word))
+                    || trimmed.starts_with("// goto")
+                    || trimmed.starts_with("// L_")
+            };
+            if (store + 1..use_index).any(|line| depths[line] != 1 || control(&lines[line].text)) {
+                continue;
+            }
+            let use_line = &lines[use_index];
+            // The read must be a receiver: followed by `.` and not on the
+            // left side of an assignment.
+            let Some(at) = use_line.text.find(&needle) else {
+                continue;
+            };
+            let after = use_line.text.as_bytes().get(at + needle.len()).copied();
+            if after != Some(b'.') {
+                continue;
+            }
+            if split_top_level_assign(use_line.text.trim())
+                .is_some_and(|(lhs, _)| lhs.contains(needle.as_str()))
+            {
+                continue;
+            }
+            let receiver = value
+                .strip_suffix(".self")
+                .map(str::to_owned)
+                .unwrap_or_default();
+            if receiver.is_empty() {
+                continue;
+            }
+            let new_text = format!(
+                "{}{}{}",
+                &use_line.text[..at],
+                receiver,
+                &use_line.text[at + needle.len()..]
+            );
+            let old = lines[use_index].clone();
+            let dropped = lines.remove(store);
+            let merged = fold(
+                origins,
+                &line_origins(&old)
+                    .into_iter()
+                    .chain(line_origins(&dropped))
+                    .collect::<Vec<_>>(),
+            );
+            let mut rebuilt = build_line(&old, &new_text, origins);
+            rebuilt.tokens.clear();
+            rebuilt.tokens = map_tokens(&old, &new_text, merged);
+            rebuilt
+                .tokens
+                .push(empty_token(fold(origins, &line_origins(&dropped))));
+            lines[use_index - 1] = rebuilt;
+            folded = true;
+            break;
+        }
+        if !folded {
+            break;
+        }
+    }
+}
+
+/// `(slot).pointee = <value>` with a stack slot `rsp - 0x...` / `sp - 0x...`:
+/// the slot and the stored value text. `None` for any other line.
+fn slot_metatype_store(line: &SourceLine) -> Option<(String, String)> {
+    let trimmed = line.text.trim();
+    let rest = trimmed.strip_prefix('(')?;
+    let close = rest.find(").pointee = ")?;
+    let slot = rest[..close].trim();
+    if !is_stack_slot_text(slot) {
+        return None;
+    }
+    let value = rest[close + ").pointee = ".len()..]
+        .trim_end_matches(';')
+        .trim_end();
+    Some((slot.to_owned(), value.to_owned()))
+}
+
+/// Whether `slot` is a stack slot address (`rsp - 0x...`, `sp - 0x...`).
+fn is_stack_slot_text(slot: &str) -> bool {
+    let Some(rest) = slot.strip_prefix("rsp ").or_else(|| slot.strip_prefix("sp ")) else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix('-') else {
+        return false;
+    };
+    let Some(hex) = rest.trim_start().strip_prefix("0x") else {
+        return false;
+    };
+    !hex.is_empty()
+        && hex.len() <= 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `value` is a type metatype chain ending `.self`
+/// (`NSLayoutConstraint.self`): a capitalized identifier path.
+fn is_metatype_chain(value: &str) -> bool {
+    let Some(base) = value.strip_suffix(".self") else {
+        return false;
+    };
+    !base.is_empty()
+        && base.len() <= 120
+        && base.starts_with(|c: char| c.is_ascii_uppercase())
+        && base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && !base.ends_with('.')
+}
+
+/// Net `{` minus `}` of a line outside string/char literals.
+fn brace_depth_delta(text: &str) -> i32 {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut delta = 0i32;
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[index] == quote {
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if b == b'{' {
+            delta += 1;
+        } else if b == b'}' {
+            delta -= 1;
+        }
+        index += 1;
+    }
+    delta
 }
 
 /// A pure alias binding `let <name> = <chain>` (`var` too): the local's
@@ -2406,13 +2618,24 @@ fn swift_header(
 
 fn swift_parameters(symbol: &SwiftSymbol, abi: &[String]) -> Vec<String> {
     if symbol.parameters.is_empty() {
-        return abi.to_vec();
+        // The symbol states no parameter list: the ABI argument slots the
+        // C header printed (`rdi`, `rsi`, `x0`, ...) are not Swift
+        // parameter names. Each printed slot becomes one clearly-unknown
+        // unlabeled placeholder, so the arity stays visible and the
+        // names and types stay labelled unknown.
+        return abi
+            .iter()
+            .filter(|parameter| !parameter.is_empty())
+            .enumerate()
+            .map(|(index, _)| format!("_ arg{index}: /* unknown */"))
+            .collect();
     }
     let mut out = Vec::new();
     for (index, parameter) in symbol.parameters.iter().enumerate() {
         let label = parameter.label_text();
         let ty = swift_expr::swift_type_from_metadata(&parameter.ty)
             .unwrap_or_else(|| parameter.ty.clone());
+        let ty = shorten_sdk_type_names(&ty);
         let ty = if ty.is_empty() { None } else { Some(ty) };
         match (label, ty) {
             // Swift's mangling carries no source name for an unlabeled
@@ -2422,6 +2645,75 @@ fn swift_parameters(symbol: &SwiftSymbol, abi: &[String]) -> Vec<String> {
             (label, Some(ty)) => out.push(format!("{label}: {ty}")),
             (label, None) => out.push(label.to_owned()),
         }
+    }
+    out
+}
+
+/// Apple SDK modules whose types Swift source writes unqualified
+/// (`CoreGraphics.CGFloat` → `CGFloat`, `Foundation.URL` → `URL`,
+/// `Swift.Int` → `Int`, `Dispatch.DispatchQueue` → `DispatchQueue`).
+/// A type of any other module (such as the application's own) stays
+/// qualified.
+const SDK_TYPE_MODULES: [&str; 16] = [
+    "Swift",
+    "Foundation",
+    "CoreGraphics",
+    "CoreFoundation",
+    "QuartzCore",
+    "CoreAnimation",
+    "CoreData",
+    "CoreImage",
+    "CoreText",
+    "Dispatch",
+    "ObjectiveC",
+    "Darwin",
+    "_Concurrency",
+    "AppKit",
+    "UIKit",
+    "Combine",
+];
+
+/// Shorten module-qualified Apple SDK type names in a Swift type spelling:
+/// every `Module.` run whose module is an SDK module and whose next
+/// component starts a type name is dropped (`CoreGraphics.CGFloat` →
+/// `CGFloat`, `Swift.Array<Foundation.URL>` → `[URL]`). A module
+/// qualification of another module is kept (`FixtureApp.AppItem`).
+fn shorten_sdk_type_names(ty: &str) -> String {
+    if ty.is_empty() || ty.len() > MAX_LINE {
+        return ty.to_owned();
+    }
+    let bytes = ty.as_bytes();
+    let mut out = String::with_capacity(ty.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let boundary = index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric()
+                || bytes[index - 1] == b'_'
+                || bytes[index - 1] == b'.');
+        if boundary {
+            let mut skipped = None;
+            for module in SDK_TYPE_MODULES {
+                if ty[index..].starts_with(module)
+                    && bytes.get(index + module.len()) == Some(&b'.')
+                {
+                    let after = index + module.len() + 1;
+                    if bytes
+                        .get(after)
+                        .is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
+                    {
+                        skipped = Some(after);
+                        break;
+                    }
+                }
+            }
+            if let Some(after) = skipped {
+                index = after;
+                continue;
+            }
+        }
+        let ch = ty[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
     }
     out
 }
@@ -2442,6 +2734,16 @@ fn swift_parameter_mapping(
         names.insert(receiver.clone(), "self".to_owned());
     }
     if symbol.parameters.is_empty() {
+        if !entry.params_known || entry.objc_thunk {
+            // The header printed `_ argN: /* unknown */` placeholders for
+            // the ABI slots: the body names those same slots `argN`, never
+            // the ABI register names.
+            for (index, register) in abi.iter().filter(|p| !p.is_empty()).enumerate() {
+                if register != "self" && !register.is_empty() {
+                    names.insert(register.clone(), format!("arg{index}"));
+                }
+            }
+        }
         return (Vec::new(), names);
     }
     let skip = if entry.objc_thunk { 2 } else { 0 };
@@ -2477,7 +2779,9 @@ fn swift_result(symbol: &SwiftSymbol) -> Option<String> {
     if result.is_empty() || result == "()" || result == "Swift.Void" {
         return None;
     }
-    swift_expr::swift_type_from_metadata(result).filter(|ty| ty != "Void" && ty != "()")
+    swift_expr::swift_type_from_metadata(result)
+        .map(|ty| shorten_sdk_type_names(&ty))
+        .filter(|ty| ty != "Void" && ty != "()")
 }
 
 /// Whether a Void function's `return <value>` line prints a bare
@@ -3353,8 +3657,15 @@ fn wrap_float_lane_literals(text: &str) -> String {
         match wrapped {
             Some(wrapped) => {
                 // The lane label is an emitter annotation; a Swift
-                // floating literal needs no label.
-                out.push_str(&wrapped);
+                // floating literal needs no label. The space between a
+                // named lane label (`xmm1=/*double*/ 0x...`) and its
+                // value was only the comment separator: keep the label
+                // tight (`xmm1=0.28`), as the sibling lane values are.
+                if out.trim_end().ends_with('=') {
+                    out.push_str(wrapped.trim_start());
+                } else {
+                    out.push_str(&wrapped);
+                }
             }
             None => {
                 out.push_str(comment);
@@ -4886,7 +5197,7 @@ fn descriptive_candidate(name: &str) -> bool {
 }
 
 /// The Swift path and argument labels of a descriptive callable identifier
-/// the name layer printed with its module (`LaunchOS_HotKeyManager_register_keyCode_Swift_UInt32_modifiers_Swift_UInt32_action`)
+/// the name layer printed with its module (`FixtureApp_HotKeyManager_register_keyCode_Swift_UInt32_modifiers_Swift_UInt32_action`)
 /// or without (`AppDelegate_setupPanel`): the module column (when a second
 /// capitalized column follows), the owner type columns, the member, and
 /// the lowercase label columns. Labels pair with the arguments when the
@@ -4989,7 +5300,7 @@ fn is_printable_module_column(column: &str) -> bool {
 /// Rebuild a flattened printed type path: stdlib generic containers get
 /// their arguments back (`Array<String>`, `Dictionary<String, Int>`), and
 /// other capitalized columns join as a qualified type path
-/// (`LaunchOS.LayoutEntry`). `None` when the columns do not form one whole
+/// (`FixtureApp.LayoutEntry`). `None` when the columns do not form one whole
 /// type expression (the caller keeps its plain column join).
 fn reconstruct_type_columns(columns: &[&str]) -> Option<String> {
     let mut index = 0usize;
@@ -5047,7 +5358,7 @@ fn reconstruct_type(columns: &[&str], index: &mut usize) -> Option<String> {
     if column.len() == 1 && column.starts_with(|c: char| c.is_ascii_uppercase()) {
         return Some(column.to_owned());
     }
-    // A module-qualified type (`LaunchOS.LayoutEntry`): capitalized columns
+    // A module-qualified type (`FixtureApp.LayoutEntry`): capitalized columns
     // up to a standard-library module or a known container.
     let mut parts = vec![column.to_owned()];
     while let Some(next) = columns.get(*index) {
@@ -5503,8 +5814,8 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     raw_callee_path(name, facts)
 }
 
-/// A printed Swift global identifier (`LaunchOS_PersistenceStore_shared`
-/// from `c_identifier("LaunchOS.PersistenceStore.shared")`,
+/// A printed Swift global identifier (`FixtureApp_PersistenceStore_shared`
+/// from `c_identifier("FixtureApp.PersistenceStore.shared")`,
 /// `static_<Module>_...`): the module column, the capitalised owner path
 /// and the lowercase member column: `PersistenceStore.shared`. The type
 /// columns that follow the member (readable-name columns of the printed
@@ -5671,7 +5982,7 @@ fn swift_global_spelling(global: &swift_names::SwiftGlobal) -> String {
 fn swift_storage_spelling(raw: &str, facts: &Facts<'_>, depth: u8) -> Option<String> {
     let _ = facts;
     // The data table prints Swift mangled names through the identifier
-    // rules (`_s8LaunchOS...`, `$s...`); recover the `_$s` spelling.
+    // rules (`_s10FixtureApp...`, `$s...`); recover the `_$s` spelling.
     let recovered;
     let raw = if raw.starts_with("_s")
         && raw.len() > 3
@@ -5990,8 +6301,8 @@ fn reconstructed_swift(name: &str) -> Option<String> {
 }
 
 /// A printed mangled outlined value-witness helper
-/// (`_s8LaunchOS0A6LayoutVWOc` = outlined init with copy of
-/// `LaunchOS.LaunchLayout`, `...VWOh` destroy, `...WOe` consume): the
+/// (`_s10FixtureApp0A6LayoutVWOc` = outlined init with copy of
+/// `FixtureApp.LaunchLayout`, `...VWOh` destroy, `...WOe` consume): the
 /// type name before the operation plus `_copy` / `_destroy` / `_consume`,
 /// read from the mangled length-prefixed type column. The crate demangler
 /// does not decode the outlined (`WO`) witness kind, so this reads the
@@ -6088,7 +6399,7 @@ fn readable_call(name: &str, facts: &Facts<'_>) -> Option<String> {
 fn stdlib_member(name: &str) -> Option<String> {
     // A value-witness outlined operation (`...WOc`, `...WOhTm`) is named
     // by the outlined-member reader; the generic type-column fallback must
-    // not turn its type word (`LaunchOS`) into a call name.
+    // not turn its type word (`FixtureApp`) into a call name.
     let core = name.strip_suffix("Tm").unwrap_or(name);
     if core.len() >= 3 && core.as_bytes()[core.len() - 3] == b'W' && core.as_bytes()[core.len() - 2] == b'O' {
         return None;

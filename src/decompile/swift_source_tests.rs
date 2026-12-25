@@ -238,7 +238,7 @@ fn swift_header_locals_field_runtime_and_provenance() {
     assert!(render(&mut function, &calls, &names, &mut out));
     let rendered = out.text();
     assert!(
-        rendered.contains("func AppDelegate.demoMethod(rdi) {"),
+        rendered.contains("func AppDelegate.demoMethod(_ arg0: /* unknown */) {"),
         "{rendered}"
     );
     assert!(rendered.contains("let v5 = self.layout"), "{rendered}");
@@ -410,13 +410,13 @@ fn descriptive_calls_labels_metadata_and_public_offsets() {
     // the labels the columns state; a closure argument is a pair.
     assert_eq!(
         rewrite_expression(
-            "LaunchOS_HotKeyManager_register_keyCode_Swift_UInt32_modifiers_Swift_UInt32_action(v3, v4, UInt64(0x100), v5)",
+            "FixtureApp_HotKeyManager_register_keyCode_Swift_UInt32_modifiers_Swift_UInt32_action(v3, v4, UInt64(0x100), v5)",
             &facts
         ),
         "HotKeyManager.register(keyCode: v3, modifiers: v4, action: (UInt64(0x100), v5))"
     );
     assert_eq!(
-        rewrite_expression("LaunchOS_AppScanner_scanApps_completion_Swift_Array_LaunchOS_AppItem(0x100, v9)", &facts),
+        rewrite_expression("FixtureApp_AppScanner_scanApps_completion_Swift_Array_FixtureApp_AppItem(0x100, v9)", &facts),
         "AppScanner.scanApps(completion: (0x100, v9))"
     );
     assert_eq!(
@@ -430,25 +430,25 @@ fn descriptive_calls_labels_metadata_and_public_offsets() {
     // The metadata accessor's numeric argument is dropped: the value is the
     // metatype.
     assert_eq!(
-        rewrite_expression("type_metadata_accessor_for_LaunchOS_AppItem(0)", &facts),
+        rewrite_expression("type_metadata_accessor_for_FixtureApp_AppItem(0)", &facts),
         "AppItem.self"
     );
     assert_eq!(
-        rewrite_expression("type_metadata_accessor_for_LaunchOS_HotKeyManager(0)", &facts),
+        rewrite_expression("type_metadata_accessor_for_FixtureApp_HotKeyManager(0)", &facts),
         "HotKeyManager.self"
     );
     // A public stored-property offset has no discriminator: the module,
     // capitalized owner and lowercase property columns are read.
     assert_eq!(
         rewrite_expression(
-            "v4 + *(uint64_t*)&direct_field_offset_for_LaunchOS_LaunchPanel_onEscapePressed_Swift_Optional",
+            "v4 + *(uint64_t*)&direct_field_offset_for_FixtureApp_LaunchPanel_onEscapePressed_Swift_Optional",
             &facts
         ),
         "v4 + offset_onEscapePressed"
     );
     assert_eq!(
         rewrite_expression(
-            "v58 + *(uint64_t*)&direct_field_offset_for_LaunchOS_PersistenceStore_layoutURL_Foundation_URL",
+            "v58 + *(uint64_t*)&direct_field_offset_for_FixtureApp_PersistenceStore_layoutURL_Foundation_URL",
             &facts
         ),
         "v58 + offset_layoutURL"
@@ -462,7 +462,7 @@ fn descriptive_calls_labels_metadata_and_public_offsets() {
         "\"transform.scale\""
     );
     assert_eq!(
-        rewrite_expression("Swift.initStaticObject(type_metadata_accessor_for_LaunchOS_HotKeyManager(0), &g_100054cd0)", &facts),
+        rewrite_expression("Swift.initStaticObject(type_metadata_accessor_for_FixtureApp_HotKeyManager(0), &g_100054cd0)", &facts),
         "Swift.initStaticObject(HotKeyManager.self, &g_100054cd0)"
     );
 }
@@ -473,7 +473,7 @@ struct Globals;
 
 impl CalleeSource for Globals {
     fn data_name(&self, address: u64) -> Option<String> {
-        (address == 0x1000_54cd0).then(|| "type_metadata_for_LaunchOS_HotKeyManager".to_owned())
+        (address == 0x1000_54cd0).then(|| "type_metadata_for_FixtureApp_HotKeyManager".to_owned())
     }
 }
 
@@ -483,7 +483,7 @@ fn synthetic_global_addresses_resolve_from_the_tables() {
     let facts = facts_with(&entry, &Globals);
     assert_eq!(
         rewrite_expression(
-            "Swift.initStaticObject(type_metadata_accessor_for_LaunchOS_HotKeyManager(0), &g_100054cd0)",
+            "Swift.initStaticObject(type_metadata_accessor_for_FixtureApp_HotKeyManager(0), &g_100054cd0)",
             &facts
         ),
         "Swift.initStaticObject(HotKeyManager.self, HotKeyManager.self)"
@@ -717,11 +717,16 @@ fn typed_parameters_and_results_from_the_symbol() {
     };
     assert_eq!(swift_result(&void), None);
     // A readable identifier the name layer printed carries no typed
-    // parameters: the ABI register names stand without a type.
+    // parameters: each printed ABI argument slot is a labelled-unknown
+    // placeholder, never a register name.
     let readable = readable_entry("FixturePanel_open").expect("readable entry");
     assert_eq!(readable.symbol.path, "FixturePanel.open");
-    assert!(swift_parameters(&readable.symbol, &abi).is_empty() || readable.symbol.parameters.is_empty());
-    assert_eq!(swift_parameters(&readable.symbol, &abi), abi);
+    assert_eq!(
+        swift_parameters(&readable.symbol, &abi),
+        vec!["_ arg0: /* unknown */".to_owned(), "_ arg1: /* unknown */".to_owned()]
+    );
+    // No ABI slots printed: an empty parameter list.
+    assert!(swift_parameters(&readable.symbol, &[]).is_empty());
 }
 
 #[test]
@@ -1099,7 +1104,12 @@ fn zero_parameter_swift_entry_prints_empty_parentheses() {
     };
     let mut out = decompilation(lines);
     assert!(render(&mut function, &calls, &names, &mut out));
-    assert!(out.text().contains("func AppDelegate.showPanel(rdi, rsi) {"), "{}", out.text());
+    assert!(
+        out.text()
+            .contains("func AppDelegate.showPanel(_ arg0: /* unknown */, _ arg1: /* unknown */) {"),
+        "{}",
+        out.text()
+    );
 }
 
 #[test]
@@ -2332,7 +2342,7 @@ fn bare_stack_probe_statements_are_dropped_with_origins_kept() {
             &[("__chkstk_darwin", TokenKind::Function, o(1))],
         ),
         source_line(
-            "    __chkstk_darwin(Swift.instantiateConcreteTypeFromMangledName(Optional<LaunchOS.AppItem>.self));",
+            "    __chkstk_darwin(Swift.instantiateConcreteTypeFromMangledName(Optional<FixtureApp.AppItem>.self));",
             &[("__chkstk_darwin", TokenKind::Function, o(2))],
         ),
         source_line(
@@ -2763,14 +2773,14 @@ fn merged_protocol_witness_thunk_spells_its_witness_path() {
             "merged_protocol_witness_for_FixtureApp_FixtureProto_run_value_Swift_Int_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp",
             &facts
         ),
-        "FixtureProto.run.witness"
+        "Entry.run"
     );
     assert_eq!(
         rewrite_expression(
             "protocol_witness_for_FixtureApp_FixtureProto_run_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp",
             &facts
         ),
-        "FixtureProto.run.witness"
+        "Entry.run"
     );
     assert_eq!(
         rewrite_expression("merged_protocol_witness_for_NotACase", &facts),
@@ -2834,7 +2844,7 @@ fn alias_bindings_fold_adjacent_and_dead_ones_with_origins_kept() {
     assert_eq!(
         texts,
         vec![
-            "func AppDelegate.demoMethod(rdi) {",
+            "func AppDelegate.demoMethod(_ arg0: /* unknown */) {",
             "let v1 = buildThing(v0)",
             "let v3 = v1",
             "let v6 = consume(v3, v3)",
@@ -2864,5 +2874,230 @@ fn alias_bindings_fold_adjacent_and_dead_ones_with_origins_kept() {
             out.text()
         );
     }
+}
+
+#[test]
+fn float_lane_named_argument_label_keeps_tight_spacing() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // A named lane argument (`xmm1=/*double*/ 0x...`) drops the lane
+    // comment without leaving a space between the label's `=` and the
+    // literal; the sibling `src=` lane stays tight too.
+    assert_eq!(
+        rewrite_expression(
+            "__x86_float_bits64_compare_unordered__flags(xmm1=/*double*/ 0x3fd1eb851eb851ec, src=UInt64(v4))",
+            &facts
+        ),
+        "__x86_float_bits64_compare_unordered__flags(xmm1=0.28, src=UInt64(v4))"
+    );
+    assert_eq!(
+        wrap_float_lane_literals(
+            "call(xmm1=/*double*/ 0x4000000000000000, src=/*double*/ 0x3ff0000000000000)"
+        ),
+        "call(xmm1=Double(bitPattern: 0x4000000000000000), src=Double(bitPattern: 0x3ff0000000000000))"
+    );
+}
+
+#[test]
+fn slot_metatype_store_folds_into_a_later_receiver_call() {
+    let mut function = hir(ENTRY, 5);
+    let calls = CallTable::default();
+    let names = Names {
+        entry: ENTRY,
+        name: "AppDelegate_demoMethod",
+    };
+    let o = |instruction: u32| instruction + 1;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod(struct s_1000_2 *rdi) {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            "    (rsp - 0x68).pointee = NSLayoutConstraint.self;",
+            &[("NSLayoutConstraint", TokenKind::Type, o(1))],
+        ),
+        source_line(
+            "    uint64_t v261 = buildConstraints(v204);",
+            &[("buildConstraints", TokenKind::Function, o(2))],
+        ),
+        source_line(
+            "    (rsp - 0x68).pointee.activate(constraints: v261);",
+            &[("activate", TokenKind::Function, o(3))],
+        ),
+        source_line("    return;", &[("return", TokenKind::Keyword, o(4))]),
+        source_line("}", &[]),
+    ];
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &names, &mut out));
+    let texts: Vec<&str> = out.lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod(_ arg0: /* unknown */) {",
+            "let v261 = buildConstraints(v204)",
+            "NSLayoutConstraint.activate(constraints: v261)",
+            "return",
+            "}",
+        ],
+        "{}",
+        out.text()
+    );
+    // The dropped store's instruction stays cited through the fold.
+    let mut cited = vec![false; 5];
+    for token in out.lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in function.origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for instruction in 0..5 {
+        assert!(
+            cited[instruction],
+            "instruction {instruction} uncited:\n{}",
+            out.text()
+        );
+    }
+    // The fold is refused when the slot is read inside a branch, holds a
+    // non-metatype value, or has a second read.
+    let mut nested = vec![
+        source_line("func AppDelegate.demoMethod() {", &[]),
+        source_line("    (rsp - 0x68).pointee = NSLayoutConstraint.self", &[]),
+        source_line("    if v1 == 0 {", &[]),
+        source_line("        (rsp - 0x68).pointee.activate(constraints: v261)", &[]),
+        source_line("    }", &[]),
+        source_line("}", &[]),
+    ];
+    let mut origins = OriginTable::new();
+    for i in 0..4u32 {
+        origins.single(i);
+    }
+    fold_slot_metatype_receivers(&mut nested, &mut origins);
+    assert!(
+        nested.iter().any(|line| line.text.trim() == "(rsp - 0x68).pointee = NSLayoutConstraint.self"),
+        "{:?}",
+        nested.iter().map(|line| line.text.as_str()).collect::<Vec<_>>()
+    );
+    let mut non_metatype = vec![
+        source_line("func AppDelegate.demoMethod() {", &[]),
+        source_line("    (rsp - 0x68).pointee = self.settings", &[]),
+        source_line("    (rsp - 0x68).pointee.activate(constraints: v261)", &[]),
+        source_line("}", &[]),
+    ];
+    fold_slot_metatype_receivers(&mut non_metatype, &mut origins);
+    assert!(
+        non_metatype
+            .iter()
+            .any(|line| line.text.trim() == "(rsp - 0x68).pointee = self.settings")
+    );
+    let mut twice_read = vec![
+        source_line("func AppDelegate.demoMethod() {", &[]),
+        source_line("    (rsp - 0x68).pointee = NSLayoutConstraint.self", &[]),
+        source_line("    let a = (rsp - 0x68).pointee.foo()", &[]),
+        source_line("    let b = (rsp - 0x68).pointee.bar()", &[]),
+        source_line("}", &[]),
+    ];
+    fold_slot_metatype_receivers(&mut twice_read, &mut origins);
+    assert!(
+        twice_read
+            .iter()
+            .any(|line| line.text.trim() == "(rsp - 0x68).pointee = NSLayoutConstraint.self")
+    );
+}
+
+#[test]
+fn header_unknown_parameters_and_sdk_type_names() {
+    // A readable Swift entry with no declared parameter list: the ABI
+    // argument slots become labelled-unknown placeholders, never register
+    // names.
+    let readable = readable_entry("FixturePanel_open").expect("readable entry");
+    assert_eq!(
+        swift_parameters(&readable.symbol, &["rdi".to_owned(), "rsi".to_owned()]),
+        vec!["_ arg0: /* unknown */".to_owned(), "_ arg1: /* unknown */".to_owned()]
+    );
+    // Module-qualified SDK types are spelled unqualified in the header
+    // (`CoreGraphics.CGFloat` → `CGFloat`, `Foundation.URL` → `URL`,
+    // `Swift.Int` → `Int`); the application's own module stays qualified.
+    let symbol = SwiftSymbol {
+        kind: SwiftNameKind::Function,
+        module: "FixtureApp".to_owned(),
+        context: vec!["FixtureImageView".to_owned()],
+        name: "applyImage".to_owned(),
+        path: "FixtureImageView.applyImage".to_owned(),
+        display: "FixtureImageView.applyImage(_:scale:)".to_owned(),
+        c_name: "FixtureImageView_applyImage".to_owned(),
+        parameters: vec![
+            swift_names::SwiftParameter {
+                label: None,
+                ty: "Swift.Optional<__C.CGImageRef>".to_owned(),
+            },
+            swift_names::SwiftParameter {
+                label: Some("scale".to_owned()),
+                ty: "CoreGraphics.CGFloat".to_owned(),
+            },
+        ],
+        result: Some("Foundation.URL".to_owned()),
+        is_static: false,
+        signature: String::new(),
+    };
+    assert_eq!(
+        swift_parameters(&symbol, &[]),
+        vec![
+            "_ arg0: CGImageRef?".to_owned(),
+            "scale: CGFloat".to_owned()
+        ]
+    );
+    assert_eq!(swift_result(&symbol).as_deref(), Some("URL"));
+    let entry = Entry {
+        symbol,
+        raw: String::new(),
+        objc_thunk: false,
+        params_known: true,
+    };
+    let facts = facts(&entry);
+    let mut origins = OriginTable::new();
+    origins.single(0);
+    let line = source_line(
+        "uint64_t FixtureImageView_applyImage(uint64_t rdi, uint64_t rsi) {",
+        &[(
+            "FixtureImageView_applyImage",
+            TokenKind::Function,
+            1,
+        )],
+    );
+    let header = swift_header(&line, &facts, &mut origins, 1);
+    assert_eq!(
+        header.text,
+        "func FixtureImageView.applyImage(_ arg0: CGImageRef?, scale: CGFloat) -> URL {"
+    );
+    // Module-qualified SDK types shorten inside collection/generic
+    // spellings too; an application type keeps its module.
+    assert_eq!(
+        swift_parameters(
+            &SwiftSymbol {
+                parameters: vec![
+                    swift_names::SwiftParameter {
+                        label: None,
+                        ty: "Swift.Array<CoreGraphics.CGFloat>".to_owned(),
+                    },
+                    swift_names::SwiftParameter {
+                        label: Some("item".to_owned()),
+                        ty: "FixtureApp.Item".to_owned(),
+                    },
+                    swift_names::SwiftParameter {
+                        label: Some("count".to_owned()),
+                        ty: "Swift.Int".to_owned(),
+                    },
+                ],
+                ..entry.symbol.clone()
+            },
+            &[]
+        ),
+        vec![
+            "_ arg0: [CGFloat]".to_owned(),
+            "item: FixtureApp.Item".to_owned(),
+            "count: Int".to_owned()
+        ]
+    );
 }
 
