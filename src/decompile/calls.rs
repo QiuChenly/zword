@@ -3843,6 +3843,50 @@ fn float_bank_arguments(
     args
 }
 
+/// The floating-point arguments of a call to `objc_msgSend` or to a C
+/// function under the Objective-C source layer on AAPCS64: the V0..V7
+/// registers the caller set (`Held::Set`), with the lane the writing
+/// instruction shows. A whole-register copy (`mov v4.16b, v8.16b`) or a
+/// call result (`v0`/`v1` after a point-returning send) has no scalar lane,
+/// so its 128-bit value is listed as the whole register (`FloatLane::Register`)
+/// - the Swift source layer then groups the two registers of a point as
+/// `CGPoint(x:y:)` when the selector declares a two-double aggregate
+/// parameter. Registers with no value yet (a `Held::Entry` entry value)
+/// end the bank.
+fn arm64_source_float_bank(
+    function: &Function,
+    site: &CallSite,
+    calls_at: &BTreeSet<InsnIx>,
+) -> Vec<RecoveredArg> {
+    let mut args = Vec::new();
+    for root in super::xmm_results::FloatConvention::Aapcs64.argument_registers() {
+        let Some(var) = register(function, root) else {
+            break;
+        };
+        let Some(arg) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+        else {
+            break;
+        };
+        if float_held(function, arg) != Held::Set {
+            break;
+        }
+        let (value, lane) = match float_lane(function, arg.value) {
+            Some(found) => found,
+            None => (arg.value, FloatLane::Register),
+        };
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: Some(lane),
+            value: narrow_argument(function, value, calls_at),
+            confidence: Confidence::Medium,
+        });
+    }
+    args
+}
+
 /// The stack arguments of a direct System V AMD64 C call under the
 /// Objective-C source layer whose caller wrote its floating-point argument
 /// registers (`xmm0..`) and passed a memory-class aggregate in its outgoing
@@ -5624,12 +5668,12 @@ fn describe(
             inferred_arity = true;
         }
     }
-    // A direct System V C call (not a message send) under the source
-    // layer whose caller wrote a floating-point argument register the
-    // call did not already show (`sysv_float_arguments` had no callee read
-    // evidence): list that bank, and the stores the caller made to the
-    // outgoing stack area `[rsp+0..]` right before the call when it passed
-    // a memory-class aggregate (a 32-byte `CGRect`, say).
+    // A direct C call on System V AMD64 or AAPCS64 under the source
+    // layer whose caller wrote a floating-point argument register the call
+    // did not already show (`sysv_float_arguments` had no callee read
+    // evidence): list that bank, and on System V the stores the caller
+    // made to the outgoing stack area `[rsp+0..]` right before the call
+    // when it passed a memory-class aggregate (a 32-byte `CGRect`, say).
     if explicit_call_arguments
         && source_layer
         && !tail
@@ -5642,17 +5686,24 @@ fn describe(
             .is_some_and(|name| !name.starts_with("objc_msgSend"))
         && matches!(site.target, Target::Direct { .. })
         && let Some(convention) = site.convention
-        && convention == CallConvention::SysvAmd64
+        && matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::Aapcs64
+        )
         && !args.iter().any(|argument| argument.float.is_some())
     {
         let before = args.len();
-        let bank = float_bank_arguments(function, site, convention, calls_at);
+        let bank = if convention == CallConvention::Aapcs64 {
+            arm64_source_float_bank(function, site, calls_at)
+        } else {
+            float_bank_arguments(function, site, convention, calls_at)
+        };
         if !bank.is_empty() {
             args.extend(bank);
             arity = Source::Heuristic;
             inferred_arity = true;
         }
-        if args.len() != before {
+        if args.len() != before && convention == CallConvention::SysvAmd64 {
             // The caller wrote a float register for this call: the stores
             // to its outgoing area are the call's stack arguments where
             // the callee's own reads are not known.
