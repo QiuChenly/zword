@@ -140,6 +140,15 @@ fn rewrite(
     param_names
         .entry(self_register.to_owned())
         .or_insert_with(|| "self".to_owned());
+    // A local assigned once directly from the self register (a reload of
+    // a dropped prologue self save the spill pass resolved to `r13`/`x20`)
+    // is an alias of `self`: its uses spell `self` directly
+    // (`self.modeControl` rather than `(v13 + self.modeControl)`).
+    for alias in self_register_aliases(&working, self_register) {
+        param_names
+            .entry(alias)
+            .or_insert_with(|| "self".to_owned());
+    }
     let suppress_globals = selector_reference_globals(&working, callees);
     let raw_callees = callee_raw_names(lines, callees);
     let facts = Facts {
@@ -800,6 +809,52 @@ fn self_copies(lines: &[SourceLine], spills: &[String]) -> Vec<String> {
     names
 }
 
+/// Locals assigned once directly from the self register (`uint64_t v13 =
+/// r13;`, `uint64_t v2 = x20;`): immutable aliases of `self` whose uses
+/// spell `self`.
+fn self_register_aliases(lines: &[SourceLine], register: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let Some((lhs, rhs)) = line.text.trim().split_once(" = ") else {
+            continue;
+        };
+        if rhs.trim().trim_end_matches(';').trim() != register {
+            continue;
+        }
+        let name = lhs
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .trim_start_matches('*');
+        if is_decl_name(name)
+            && name != "self"
+            && !names.iter().any(|known| known == name)
+            && assignment_count(lines, name) == 1
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// How many lines assign to `name` as their target (`T name = rhs;`,
+/// `name = rhs;`): a local assigned exactly once is an immutable alias.
+fn assignment_count(lines: &[SourceLine], name: &str) -> usize {
+    lines
+        .iter()
+        .filter(|line| {
+            let Some((lhs, _)) = line.text.trim().split_once(" = ") else {
+                return false;
+            };
+            lhs.split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches('*')
+                == name
+        })
+        .count()
+}
+
 /// Selector → receiver classes of every send, from the Objective-C source
 /// layer's receiver analysis.
 fn send_classes(
@@ -1371,6 +1426,8 @@ fn rewrite_all(
         }
     }
     flush_opaque(&mut out, &mut opaque_run, origins);
+    wrap_float_lane_locals(&mut out, origins);
+    drop_dead_self_aliases(&mut out, facts, origins);
     fold_allocated_initializers(&mut out, origins);
     inline_self_offset_stores(&mut out, origins);
     drop_dead_selector_bindings(&mut out, origins);
@@ -1721,6 +1778,74 @@ fn self_offset_binding(line: &SourceLine) -> Option<(String, String)> {
         return None;
     }
     Some((name.to_owned(), field.to_owned()))
+}
+
+/// Drop a dead alias of `self` (`let v13 = self`, `let v13 = (rsp -
+/// 0x38).pointee`) that no other surviving line names: a self-copy local
+/// is spelled `self` at its uses, so the binding is only a leftover
+/// declaration. Its origins move to the next kept line like any other
+/// dropped line.
+fn drop_dead_self_aliases(
+    lines: &mut Vec<SourceLine>,
+    facts: &Facts<'_>,
+    origins: &mut OriginTable,
+) {
+    let mut dead: BTreeSet<usize> = BTreeSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.text.trim();
+        let name = if let Some((lhs, _)) = split_top_level_assign(trimmed) {
+            lhs.trim()
+                .strip_prefix("let ")
+                .or_else(|| lhs.trim().strip_prefix("var "))
+                .map(str::trim)
+        } else if let Some(rest) = trimmed
+            .strip_prefix("var ")
+            .or_else(|| trimmed.strip_prefix("let "))
+        {
+            // A declaration without initializer (`var v13: UInt64`); only
+            // a single-name declaration is matched.
+            rest.split_once(':').map(|(name, _)| name.trim())
+        } else {
+            None
+        };
+        let Some(name) = name else {
+            continue;
+        };
+        if !is_decl_name(name) || facts.param_names.get(name).map(String::as_str) != Some("self")
+        {
+            continue;
+        }
+        let used = lines.iter().enumerate().any(|(other, other_line)| {
+            other != index && contains_word(&other_line.text, name)
+        });
+        if !used {
+            dead.insert(index);
+        }
+    }
+    if dead.is_empty() {
+        return;
+    }
+    let header_index = lines.iter().position(|line| is_function_header(&line.text));
+    let mut pending: Vec<OriginId> = Vec::new();
+    let mut kept: Vec<SourceLine> = Vec::with_capacity(lines.len());
+    for (index, line) in std::mem::take(lines).into_iter().enumerate() {
+        if dead.contains(&index) {
+            pending.extend(line_origins(&line));
+            continue;
+        }
+        let mut line = line;
+        if Some(index) != header_index {
+            attach_pending(&mut line, &mut pending, origins);
+        }
+        kept.push(line);
+    }
+    if !pending.is_empty() {
+        let origin = fold(origins, &pending);
+        if let Some(target) = kept.iter_mut().rev().find(|line| !line.tokens.is_empty()) {
+            target.tokens.push(empty_token(origin));
+        }
+    }
+    *lines = kept;
 }
 
 /// Fold a hoisted field-offset temporary back into the field it names:
@@ -3005,25 +3130,7 @@ fn wrap_float_lane_literals(text: &str) -> String {
         }
         // The lane comment applies to the argument that follows it up to
         // the next top-level comma or closing parenthesis.
-        let mut depth = 0i32;
-        let mut end = rest.len();
-        for (index, ch) in rest.char_indices() {
-            match ch {
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => {
-                    if depth == 0 {
-                        end = index;
-                        break;
-                    }
-                    depth -= 1;
-                }
-                ',' if depth == 0 => {
-                    end = index;
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let end = lane_operand_end(rest);
         let operand = &rest[..end];
         let wrapped = if has_double_bit_pattern(operand) {
             wrap_float_ternary(operand)
@@ -3045,6 +3152,239 @@ fn wrap_float_lane_literals(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The byte length of the argument starting at `text[0]` up to its
+/// top-level comma or closing bracket (not including it).
+fn lane_operand_end(text: &str) -> usize {
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    return index;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => return index,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Whether every line but the definition that names `name` uses it only as
+/// the operand of a double lane (`/*xmm0*/ v4`), ignoring a declaration
+/// without an initializer (`var v4: UInt128`). A non-lane use keeps the
+/// local's original integer bit-pattern spelling.
+fn mentioned_only_as_lane(lines: &[SourceLine], name: &str, definition: usize) -> bool {
+    for (index, line) in lines.iter().enumerate() {
+        if index == definition || !contains_word(&line.text, name) {
+            continue;
+        }
+        let trimmed = line.text.trim();
+        if split_top_level_assign(trimmed).is_none()
+            && (trimmed.starts_with("var ") || trimmed.starts_with("let "))
+        {
+            // The local's own declaration.
+            continue;
+        }
+        let mut remaining = String::new();
+        let mut rest = line.text.as_str();
+        while let Some(start) = rest.find("/*") {
+            let Some(close) = rest[start + 2..].find("*/") else {
+                break;
+            };
+            let comment_end = start + 2 + close + 2;
+            let inner = rest[start + 2..start + 2 + close].trim();
+            let after = &rest[comment_end..];
+            remaining.push_str(&rest[..start]);
+            if is_double_lane(inner) {
+                let end = lane_operand_end(after);
+                if after[..end].trim() == name {
+                    rest = &after[end..];
+                    continue;
+                }
+            }
+            remaining.push_str(&rest[start..comment_end]);
+            rest = after;
+        }
+        remaining.push_str(rest);
+        if contains_word(&remaining, name) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Wrap a floating-point local whose value is passed in a double-lane
+/// argument. The lane label is printed on the use (`call(/*xmm0*/ v4)`),
+/// while the value comes from an earlier assignment the emitter prints
+/// without a label (`v4 = cond ? 0x3ff1... : 0x3ff0...`). When the local is
+/// defined exactly once by a 64-bit binary floating-point bit pattern (a
+/// literal or a ternary whose branches are both patterns), the
+/// definition's branches are wrapped in `Double(bitPattern: ...)` — printed
+/// as decimal literals by `swift_expr` — a `UInt128` declaration of the
+/// local becomes `Double`, and the lane label on the use is dropped: the
+/// value is a Swift floating literal, not a raw register.
+fn wrap_float_lane_locals(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    // Locals passed as the operand of a double lane (`/*xmm0*/ v4`).
+    let mut lane_names: BTreeSet<String> = BTreeSet::new();
+    for line in lines.iter() {
+        let mut rest = line.text.as_str();
+        while let Some(start) = rest.find("/*") {
+            let Some(close) = rest[start + 2..].find("*/") else {
+                break;
+            };
+            let inner = rest[start + 2..start + 2 + close].trim();
+            let after = &rest[start + 2 + close + 2..];
+            if is_double_lane(inner) {
+                let end = lane_operand_end(after);
+                let operand = after[..end].trim();
+                if is_decl_name(operand) {
+                    lane_names.insert(operand.to_owned());
+                }
+            }
+            rest = after;
+        }
+    }
+    if lane_names.is_empty() {
+        return;
+    }
+    // Definitions of those locals: `name = rhs`, `let name = rhs`, `var name = rhs`.
+    let mut definitions: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.text.trim();
+        let Some((lhs, rhs)) = split_top_level_assign(trimmed) else {
+            continue;
+        };
+        let lhs = lhs.trim();
+        let name = if lane_names.contains(lhs) {
+            lhs
+        } else if let Some(rest) = lhs
+            .strip_prefix("let ")
+            .or_else(|| lhs.strip_prefix("var "))
+        {
+            let rest = rest.trim();
+            if lane_names.contains(rest) {
+                rest
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        if !is_decl_name(name) {
+            continue;
+        }
+        definitions
+            .entry(name.to_owned())
+            .or_default()
+            .push((index, rhs.trim().to_owned()));
+    }
+    let mut wrapped_names: BTreeSet<String> = BTreeSet::new();
+    for (name, defs) in &definitions {
+        let [(index, rhs)] = defs.as_slice() else {
+            continue;
+        };
+        if !has_double_bit_pattern(rhs) || !mentioned_only_as_lane(lines, name, *index) {
+            continue;
+        }
+        let Some(wrapped) = wrap_float_ternary(rhs) else {
+            continue;
+        };
+        let converted = super::swift_expr::swift_expr(&wrapped);
+        if converted.is_empty() {
+            continue;
+        }
+        let old = lines[*index].clone();
+        let trimmed = old.text.trim();
+        let lhs = split_top_level_assign(trimmed)
+            .map(|(lhs, _)| lhs.trim())
+            .unwrap_or(name.as_str());
+        let indent = &old.text[..old.text.len() - old.text.trim_start().len()];
+        let new_text = format!("{indent}{lhs} = {converted}");
+        let mut rebuilt = build_line(&old, &new_text, origins);
+        let union = fold(origins, &line_origins(&old));
+        if union != 0 {
+            rebuilt.tokens.push(empty_token(union));
+        }
+        lines[*index] = rebuilt;
+        wrapped_names.insert(name.clone());
+    }
+    if wrapped_names.is_empty() {
+        return;
+    }
+    // The local now holds a Swift floating literal: its marked `UInt128`
+    // declaration (the raw XMM register width) is `Double`.
+    for index in 0..lines.len() {
+        let replacement = {
+            let trimmed = lines[index].text.trim();
+            trimmed
+                .strip_prefix("var ")
+                .map(|rest| ("var", rest))
+                .or_else(|| trimmed.strip_prefix("let ").map(|rest| ("let", rest)))
+                .and_then(|(keyword, rest)| {
+                    let (name, ty) = rest.split_once(':')?;
+                    let name = name.trim();
+                    (wrapped_names.contains(name) && ty.trim() == "UInt128")
+                        .then(|| (keyword, name.to_owned()))
+                })
+        };
+        let Some((keyword, name)) = replacement else {
+            continue;
+        };
+        let old = lines[index].clone();
+        let indent = &old.text[..old.text.len() - old.text.trim_start().len()];
+        let new_text = format!("{indent}{keyword} {name}: Double");
+        let mut rebuilt = build_line(&old, &new_text, origins);
+        let union = fold(origins, &line_origins(&old));
+        if union != 0 {
+            rebuilt.tokens.push(empty_token(union));
+        }
+        lines[index] = rebuilt;
+    }
+    // Drop the lane label on the use: the operand is a typed literal now.
+    for index in 0..lines.len() {
+        let old = lines[index].clone();
+        let text = old.text.as_str();
+        if !text.contains("/*") {
+            continue;
+        }
+        let mut new_text = String::with_capacity(text.len());
+        let mut rest = text;
+        let mut changed = false;
+        while let Some(start) = rest.find("/*") {
+            let Some(close) = rest[start + 2..].find("*/") else {
+                break;
+            };
+            let comment_end = start + 2 + close + 2;
+            let inner = rest[start + 2..start + 2 + close].trim();
+            let after = &rest[comment_end..];
+            if is_double_lane(inner) {
+                let end = lane_operand_end(after);
+                if wrapped_names.contains(after[..end].trim()) {
+                    new_text.push_str(&rest[..start]);
+                    rest = after.trim_start();
+                    changed = true;
+                    continue;
+                }
+            }
+            new_text.push_str(&rest[..comment_end]);
+            rest = after;
+        }
+        new_text.push_str(rest);
+        if !changed {
+            continue;
+        }
+        let mut rebuilt = build_line(&old, &new_text, origins);
+        let union = fold(origins, &line_origins(&old));
+        if union != 0 {
+            rebuilt.tokens.push(empty_token(union));
+        }
+        lines[index] = rebuilt;
+    }
 }
 
 /// Whether the emitter's lane label names a 64-bit double lane: the
@@ -4156,6 +4496,18 @@ fn render_runtime_call(
         return None;
     }
     let path = runtime_call_path(call);
+    let witness_table = call.kind == super::swift_runtime::SwiftCallKind::WitnessTableAccessor
+        || path.ends_with(".protocolWitnessTableAccessor")
+        || path.ends_with(".witnessTable");
+    // A witness-table call that repeats its own table as the first
+    // argument (`Set<String>.witnessTable(&Set<String>.witnessTable,
+    // &String.witnessTable, ...)`): the donor argument is the table being
+    // named, not a separate argument.
+    let dropped_donor = witness_table
+        && args
+            .first()
+            .is_some_and(|arg| witness_table_donor(arg, &path));
+    let args: &[String] = if dropped_donor { &args[1..] } else { args };
     if args.len() == 1
         && args[0].trim() == "0"
         && matches!(
@@ -4177,14 +4529,25 @@ fn render_runtime_call(
     ) {
         return Some(path);
     }
-    if args.is_empty()
-        && (call.kind == super::swift_runtime::SwiftCallKind::WitnessTableAccessor
-            || path.ends_with(".protocolWitnessTableAccessor")
-            || path.ends_with(".witnessTable"))
-    {
-        return Some(format!("{path}()"));
+    if args.is_empty() && witness_table {
+        // A donor-only call names the table itself (a value, not a call);
+        // a printed accessor call with no arguments keeps its `()`.
+        return Some(if dropped_donor {
+            path
+        } else {
+            format!("{path}()")
+        });
     }
     Some(format!("{path}({})", args.join(", ")))
+}
+
+/// Whether a witness-table call's argument names the table itself
+/// (`Set<String>.witnessTable` or `&Set<String>.witnessTable`): the
+/// donor reference the accessor repeats, not an argument.
+fn witness_table_donor(arg: &str, path: &str) -> bool {
+    let text = strip_emitter_notes(arg);
+    let text = without_comments(&text);
+    text.trim().trim_start_matches('&').trim_start() == path
 }
 
 /// The Swift path of a printed callee the local tables did not spell, read
@@ -4765,6 +5128,17 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
     // on a witness table reference; an ambiguous name is left as printed.
     if (name.starts_with("protocol_conformance_descriptor_for_")
         || name.starts_with("merged_protocol_conformance_descriptor_for_"))
+        && let Some(call) = super::swift_runtime::swift_call_name(name)
+        && !call.path.is_empty()
+    {
+        return Some(call.path);
+    }
+    // A protocol witness thunk (the c_identifier of `[merged] protocol
+    // witness for ... in conformance ...`): the runtime table names the
+    // protocol method's witness (`Hashable.hash.witness`); the concrete
+    // type and conformance stay in the evidence.
+    if (name.starts_with("protocol_witness_for_")
+        || name.starts_with("merged_protocol_witness_for_"))
         && let Some(call) = super::swift_runtime::swift_call_name(name)
         && !call.path.is_empty()
     {

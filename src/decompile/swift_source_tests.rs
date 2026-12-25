@@ -2457,3 +2457,324 @@ fn printed_witness_tables_decode_through_the_runtime_table() {
         "Panel.witnessTable()"
     );
 }
+
+#[test]
+fn floating_point_lane_local_ternary_is_wrapped() {
+    // The lane label is on the use (`/*xmm0*/ v4`), while the ternary
+    // value is assigned on a line of its own: the definition's branches
+    // become Swift floating literals, the `UInt128` declaration becomes
+    // `Double`, and the lane label on the use drops.
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let o = |instruction: u32| instruction + 1;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line("    uint128_t v4;", &[("uint128_t", TokenKind::Type, o(1))]),
+        source_line(
+            "    v4 = (v1 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;",
+            &[("v4", TokenKind::Local, o(2))],
+        ),
+        source_line(
+            "    Self.animateIconScale(/*xmm0*/ v4, /*xmm1*/ 0x3fc1eb851eb851ec);",
+            &[("animateIconScale", TokenKind::Function, o(3))],
+        ),
+        source_line("    return;", &[("return", TokenKind::Keyword, o(4))]),
+        source_line("}", &[]),
+    ];
+    let mut origins = OriginTable::new();
+    for instruction in 0..5 {
+        origins.single(instruction);
+    }
+    let out = rewrite_all(&lines, 0, &facts, &mut origins, 5).expect("rewritten");
+    let texts: Vec<String> = out.iter().map(|line| line.text.trim().to_owned()).collect();
+    assert!(texts.iter().any(|text| text == "var v4: Double"), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "v4 = (v1 != 0) ? 1.07 : 1.0"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Self.animateIconScale(v4, 0.14)"),
+        "{texts:?}"
+    );
+    let mut cited = vec![false; 5];
+    for token in out.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for (instruction, hit) in cited.iter().enumerate() {
+        assert!(*hit, "instruction {instruction} uncited: {texts:?}");
+    }
+
+    // A local read only without a lane label stays as printed: no
+    // floating-point evidence on its own.
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line("    uint128_t v4;", &[]),
+        source_line(
+            "    v4 = (v1 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;",
+            &[],
+        ),
+        source_line("    foo(v4);", &[]),
+    ];
+    let texts = rewrite_lines(lines, &facts, 5);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "v4 = (v1 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "var v4: UInt128"), "{texts:?}");
+
+    // A lane-marked local whose definition is not a bit pattern keeps its
+    // label and definition.
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line("    uint64_t v93 = NSFontWeightRegular;", &[]),
+        source_line("    Self.weight(/*double*/ v93);", &[]),
+    ];
+    let texts = rewrite_lines(lines, &facts, 5);
+    assert!(
+        texts.iter().any(|text| text == "let v93 = NSFontWeightRegular"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "Self.weight(/*double*/ v93)"),
+        "{texts:?}"
+    );
+
+    // A local assigned twice is not a single definition: no wrapping.
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line("    uint128_t v4;", &[]),
+        source_line(
+            "    v4 = (v1 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;",
+            &[],
+        ),
+        source_line(
+            "    v4 = (v2 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;",
+            &[],
+        ),
+        source_line("    Self.animateIconScale(/*xmm0*/ v4);", &[]),
+    ];
+    let texts = rewrite_lines(lines, &facts, 6);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Self.animateIconScale(/*xmm0*/ v4)"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "var v4: UInt128"), "{texts:?}");
+
+    // A local with a non-lane use is not claimed floating-point.
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line("    uint128_t v4;", &[]),
+        source_line(
+            "    v4 = (v1 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;",
+            &[],
+        ),
+        source_line("    Self.animateIconScale(/*xmm0*/ v4);", &[]),
+        source_line("    foo(v4);", &[]),
+    ];
+    let texts = rewrite_lines(lines, &facts, 5);
+    assert!(texts.iter().any(|text| text == "var v4: UInt128"), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "v4 = (v1 != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Self.animateIconScale(/*xmm0*/ v4)"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn self_copy_aliases_spell_self_and_drop_dead_bindings() {
+    // A local assigned from the self register (`v13 = r13`, after the spill
+    // pass resolved a dropped prologue self save to `r13`) is an alias of
+    // `self`: its field base and pointer uses spell `self`, and the
+    // binding drops once nothing names it.
+    let o = |instruction: u32| instruction + 1;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            "    uint64_t v13 = r13;",
+            &[("r13", TokenKind::Param, o(1))],
+        ),
+        source_line(
+            &format!(
+                "    uint64_t v14 = *(uint64_t*)(v13 + *(uint64_t*)&{LAYOUT_OFFSET} /* 0x8010 */);"
+            ),
+            &[("direct_field_offset_for_", TokenKind::Global, o(2))],
+        ),
+        source_line("    v14.target = v13;", &[("target", TokenKind::Field, o(3))]),
+        source_line("    return 0;", &[("return", TokenKind::Keyword, o(4))]),
+        source_line("}", &[("}", TokenKind::Punct, o(5))]),
+    ];
+    let mut function = hir(ENTRY, 6);
+    let calls = CallTable::default();
+    let names = Names {
+        entry: ENTRY,
+        name: "AppDelegate_demoMethod",
+    };
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &names, &mut out));
+    let rendered = out.text();
+    assert!(rendered.contains("let v14 = self.layout"), "{rendered}");
+    assert!(rendered.contains("v14.target = self"), "{rendered}");
+    assert!(!rendered.contains("v13"), "{rendered}");
+    let mut cited = vec![false; 6];
+    for token in out.lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in function.origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for (instruction, hit) in cited.iter().enumerate() {
+        assert!(*hit, "instruction {instruction} uncited:\n{rendered}");
+    }
+
+    // A self-copy binding no surviving line names drops with its origins
+    // kept.
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line("    uint64_t v2 = r13;", &[("r13", TokenKind::Param, o(1))]),
+        source_line("    Self.mouseExited();", &[]),
+        source_line("    return;", &[]),
+        source_line("}", &[]),
+    ];
+    let mut function = hir(ENTRY, 2);
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &names, &mut out));
+    let rendered = out.text();
+    assert!(!rendered.contains("v2"), "{rendered}");
+    let mut cited = vec![false; 2];
+    for token in out.lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in function.origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for (instruction, hit) in cited.iter().enumerate() {
+        assert!(*hit, "instruction {instruction} uncited:\n{rendered}");
+    }
+
+    // A reassigned self copy is not an immutable alias: its binding and
+    // uses stay.
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line("    uint64_t v13 = r13;", &[]),
+        source_line("    v13 = v14;", &[]),
+        source_line("    v13.target = 0;", &[]),
+        source_line("    return;", &[]),
+        source_line("}", &[]),
+    ];
+    let mut function = hir(ENTRY, 1);
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &names, &mut out));
+    let rendered = out.text();
+    assert!(rendered.contains("var v13 = self"), "{rendered}");
+    assert!(rendered.contains("v13 = v14"), "{rendered}");
+    assert!(rendered.contains("v13.target = 0"), "{rendered}");
+}
+
+#[test]
+fn witness_table_call_drops_its_self_donor_argument() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let accessor = "protocol_witness_table_accessor_for_type_Swift_Set_Swift_String_and_conformance_Swift_Set_Swift_String_Swift_Hashable_in_Swift";
+    let donor = "lazy_protocol_witness_table_cache_variable_for_type_Swift_Set_Swift_String_and_conformance_where_A_Swift_Encodable_Swift_Set_A_Swift_Encodable_in_Swift";
+    // The donor argument names the table the call itself names: it is
+    // dropped, the other arguments stay.
+    assert_eq!(
+        rewrite_expression(
+            &format!(
+                "{accessor}(&{donor}, &protocol_witness_table_for_Swift_String_Swift_Encodable_in_Swift)"
+            ),
+            &facts
+        ),
+        "Set<String>.witnessTable(&String.witnessTable)"
+    );
+    // A donor-only call is the table value itself, not a call.
+    assert_eq!(
+        rewrite_expression(&format!("{accessor}(&{donor})"), &facts),
+        "Set<String>.witnessTable"
+    );
+    // A printed accessor call with no arguments keeps its parentheses.
+    assert_eq!(
+        rewrite_expression(&format!("{accessor}()"), &facts),
+        "Set<String>.witnessTable()"
+    );
+    // A first argument that is a different table is kept.
+    assert_eq!(
+        rewrite_expression(
+            &format!(
+                "{accessor}(&protocol_witness_table_for_Swift_Int_Swift_Encodable_in_Swift)"
+            ),
+            &facts
+        ),
+        "Set<String>.witnessTable(&Int.witnessTable)"
+    );
+}
+
+#[test]
+fn merged_protocol_witness_thunk_spells_its_witness_path() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    assert_eq!(
+        rewrite_expression(
+            "merged_protocol_witness_for_FixtureApp_FixtureProto_run_value_Swift_Int_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp",
+            &facts
+        ),
+        "FixtureProto.run.witness"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "protocol_witness_for_FixtureApp_FixtureProto_run_in_conformance_FixtureApp_Entry_FixtureApp_FixtureProto_in_FixtureApp",
+            &facts
+        ),
+        "FixtureProto.run.witness"
+    );
+    assert_eq!(
+        rewrite_expression("merged_protocol_witness_for_NotACase", &facts),
+        "merged_protocol_witness_for_NotACase"
+    );
+}
+
