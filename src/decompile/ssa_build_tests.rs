@@ -2922,7 +2922,6 @@ fn an_aapcs64_call_lists_a_float_argument_only_from_its_sites() {
                         .iter()
                         .filter_map(|arg| match arg.loc {
                             ArgLoc::Register(var) => Some(function.var_name(var)),
-                            _ => None,
                         })
                         .collect::<Vec<_>>(),
                 ),

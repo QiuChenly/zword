@@ -656,19 +656,14 @@ mod swift_fields_tests {
     use super::*;
     use crate::decompile::objc_source;
     use crate::decompile::pipeline::{self, Context};
-    use crate::analysis::{
-        AnalysisStatus, Block, FunctionGraph, InstructionRecord, Limits, RecordBytes,
-    };
     use crate::decompile::callees::{CalleeNames, display_name};
     use crate::decompile::profile;
 
     // Synthetic x86-64 images: code is ordinary machine code; the callee
     // table names data at these synthetic addresses. Nothing here is an
     // address of a real image.
-    const ENTRY: u64 = 0x1000;
     const OFFSET_PANEL: u64 = 0x2000;
     const OFFSET_OTHER: u64 = 0x2008;
-    const STUB_META: u64 = 0x2010;
     const META_PANEL: &str = "_$s4Zeta6WidgetCMa";
     const FIELD_PANEL: &str =
         "_$s4Zeta6WidgetC5panelAA13PanelSettingsCvpWvd";
@@ -765,73 +760,6 @@ mod swift_fields_tests {
         assert!(crate::swift_names::field_offset_display("Widget_panel").is_none());
         assert!(crate::swift_names::field_offset_display("direct_field_offset_for_Widget").is_none());
     }
-
-    /// x86-64 `mov rax, [rip + sym]`.
-    fn rip_load(address: u64, target: u64) -> String {
-        let disp = (target as i64 - (address as i64 + 7)) as i32;
-        format!("488b05{:08x}", (disp as u32).swap_bytes())
-    }
-
-    /// x86-64 `mov rax, [rax + offset]`.
-    fn load_from_rax(address: u64, offset: u64) -> String {
-        format!("488b40{:02x}", offset as u8)
-    }
-
-    fn record(address: u64, bytes: &str, flow: &str, successors: &[u64]) -> InstructionRecord {
-        InstructionRecord {
-            address,
-            size: (bytes.len() / 2) as u32,
-            bytes: RecordBytes::from_hex(bytes).unwrap(),
-            text: String::new(),
-            flow: flow.to_owned().into(),
-            successors: successors.into(),
-            thumb_it: None,
-            jump_table: None,
-            go_call: None,
-            pe_import: None,
-            xbe_kernel_import: None,
-        }
-    }
-
-    /// A straight-line Mach-O x86-64 function: a call to the metadata
-    /// accessor; a field load through `[rax + 0x10]`; an exit.
-    fn graph_with_field_load(offset_pointer: u64) -> FunctionGraph {
-        let code: Vec<(u64, String, &'static str)> = vec![(ENTRY, "554889e5".to_owned(), "next")];
-        let mut instructions = Vec::new();
-        let mut at = ENTRY;
-        for (index, (_, bytes, flow)) in code.iter().enumerate() {
-            let next = at + (bytes.len() / 2) as u64;
-            let successors = if index + 1 < code.len() { vec![next] } else { vec![] };
-            instructions.push(record(at, bytes, flow, &successors));
-            at = next;
-        }
-        // `call rel32 META`? The callee table does not hold it; leave as
-        // a plain body.
-        FunctionGraph {
-            schema_version: 1,
-            stage: "reachable_disassembly".to_owned(),
-            format: "macho".to_owned(),
-            architecture: "x86_64".to_owned(),
-            arm_mode: None,
-            entry: ENTRY,
-            limits: Limits { max_instructions: 64, max_blocks: 16 },
-            status: AnalysisStatus::Complete,
-            boundary_confidence: crate::analysis::BoundaryConfidence::Verified,
-            instruction_count: instructions.len(),
-            blocks: vec![Block {
-                start: ENTRY,
-                instructions,
-                successors: smallvec::SmallVec::new(),
-            }],
-            call_targets: Vec::new(),
-            warnings: Vec::new(),
-            exception_cleanup: None,
-        }
-    }
-
-    // Stub to be replaced after the pipeline hook exists.
-    #[allow(dead_code)]
-    fn _doc(_: &dyn Fn(&FunctionGraph, &dyn CalleeSource) -> pipeline::Output) {}
 
     #[test]
     fn swift_output_with_field_names_only_on_the_source_profile() {
