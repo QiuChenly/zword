@@ -2226,10 +2226,24 @@ fn rewrite_line_text(line: &SourceLine, trimmed: &str, indent: &str, facts: &Fac
         || is_bare_swift_arc_statement(&rewritten)
         || is_pure_expression_statement(&rewritten)
         || is_self_assignment(&rewritten)
+        || is_stack_probe_statement(&rewritten)
     {
         return LineOutcome::Drop;
     }
     LineOutcome::Keep(format!("{indent}{rewritten}"))
+}
+
+/// Whether a rewritten statement is solely a `__chkstk_darwin(...)`
+/// stack-probe call (the Swift stack check reserves frame space; it has no
+/// Swift spelling and the function header already notes the calls). Only a
+/// bare call statement matches: an assignment (`let v2 = __chkstk_darwin()`)
+/// or a larger expression around the probe stays.
+fn is_stack_probe_statement(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("__chkstk_darwin(") else {
+        return false;
+    };
+    matching_close(rest) == Some(rest.len())
 }
 
 /// Whether a rewritten bare statement is a pure expression with no
@@ -2839,6 +2853,7 @@ fn rewrite_expression(text: &str, facts: &Facts<'_>) -> String {
     let out = out.replace("(uint64_t)&", "&").replace("(uint64_t) &", "&");
     let out = deref_pointee(&out);
     let out = simplify_pointee(&out);
+    let out = simplify_parenthesized_callees(&out);
     let out = rewrite_compiler_helpers(&out);
     let out = rewrite_float_bits_helpers(&out);
     let out = decode_small_strings(&out, facts);
@@ -3344,6 +3359,42 @@ fn simplify_pointee(text: &str) -> String {
         index += ch.len_utf8();
     }
     strip_self_pointee(&out)
+}
+
+/// Drop the redundant parentheses around a simple callee chain:
+/// `(v6.field_68)(v7, v5)` → `v6.field_68(v7, v5)`, `(v6)(v8)` → `v6(v8)`.
+/// Only a lowercase/`_`-started identifier chain (optionally dotted, no
+/// operators) immediately followed by a call's `(` is matched: a cast-like
+/// `(Type)(...)` (uppercase) and an arithmetic callee
+/// `((rsp - 0x80).pointee + 8).pointee(...)` keep their parentheses.
+fn simplify_parenthesized_callees(text: &str) -> String {
+    if text.len() > MAX_LINE {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'(' {
+            let open = index + 1;
+            if let Some(len) = matching_close(&text[open..]) {
+                let close = open + len;
+                let inner = &text[open..close - 1];
+                if text[close..].starts_with('(')
+                    && is_simple_chain(inner)
+                    && inner.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                {
+                    out.push_str(inner);
+                    index = close;
+                    continue;
+                }
+            }
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 /// `self.<field>.pointee` → `self.<field>`: the field load already reads
@@ -4725,36 +4776,30 @@ fn plain_spell(name: &str, called: bool, facts: &Facts<'_>, depth: u8) -> Option
             return Some(format!("{short}.self"));
         }
     }
-    if let Some(table) = name
-        .strip_prefix("lazy_protocol_witness_table_accessor_for_type_")
-        .or_else(|| name.strip_prefix("protocol_witness_table_accessor_for_type_"))
-        .or_else(|| name.strip_prefix("merged_lazy_protocol_witness_table_accessor_for_type_"))
+    // The printed witness-table records (lazy/direct/merged accessors and
+    // cache variables, and the value form `protocol_witness_table_for_...`):
+    // the runtime table decodes the type columns (generic standard-library
+    // containers rebuilt, truncated `c_identifier` tails ignored, the
+    // conformance protocol not mistaken for the type). The old last-column
+    // guess read `..._Swift_Dict` as a type and `..._Encodable` as the type
+    // of a String witness table.
+    if name.starts_with("lazy_protocol_witness_table_accessor_for_type_")
+        || name.starts_with("protocol_witness_table_accessor_for_type_")
+        || name.starts_with("merged_lazy_protocol_witness_table_accessor_for_type_")
     {
-        let type_part = table.split("_and_").next().unwrap_or(table);
-        let short = type_part.rsplit('_').next().unwrap_or(type_part);
-        if !short.is_empty()
-            && short.bytes().all(|b| b.is_ascii_alphanumeric())
-            && short != "Swift"
-            && short != "Foundation"
-            && !short.starts_with("_")
-        {
-            return Some(format!("{short}.witnessTable"));
-        }
-        return None;
+        return super::swift_runtime::swift_call_name(name)
+            .map(|call| runtime_call_path(&call))
+            .filter(|path| !path.is_empty());
     }
-    if let Some(table) = name
-        .strip_prefix("protocol_witness_table_for_")
-        .or_else(|| name.strip_prefix("generic_protocol_witness_table_for_"))
-        .or_else(|| name.strip_prefix("merged_lazy_protocol_witness_table_cache_variable_for_type_"))
-        .or_else(|| name.strip_prefix("lazy_protocol_witness_table_cache_variable_for_type_"))
+    if name.starts_with("protocol_witness_table_for_")
+        || name.starts_with("generic_protocol_witness_table_for_")
+        || name.starts_with("merged_lazy_protocol_witness_table_cache_variable_for_type_")
+        || name.starts_with("lazy_protocol_witness_table_cache_variable_for_type_")
     {
-        let type_part = table
-            .split_once("_in_conformance_")
-            .or_else(|| table.split_once("_in_"))
-            .map_or(table, |(head, _)| head);
-        let short = type_part.rsplit('_').next().unwrap_or(type_part);
-        if !short.is_empty() && short.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Some(format!("{short}.witnessTable"));
+        if let Some(call) = super::swift_runtime::swift_call_name(name)
+            && !call.path.is_empty()
+        {
+            return Some(runtime_call_path(&call));
         }
     }
     if let Some(rest) = name.strip_prefix("dispatch_thunk_of_") {

@@ -2067,7 +2067,9 @@ fn rewrite_deref_address(tokens: &[Token], star: usize) -> Option<(usize, Vec<To
 /// `CGFloat(bitPattern: 0x...)` constructor with a finite hex bit pattern
 /// (optionally wrapped in `UInt64(...)` / `UInt32(...)`) becomes a decimal
 /// literal, and `*&chain` / `(chain + 0)` / `(chain - 0)` collapse to the
-/// bare chain.
+/// bare chain. A bare hex literal, including one on a ternary branch, is
+/// left as printed: floating-point context has to come from a constructor
+/// or a lane label the source layer turns into one.
 pub fn swift_expr(text: &str) -> String {
     if text.len() > MAX_TEXT {
         return text.to_owned();
@@ -2190,15 +2192,14 @@ pub fn swift_decl_local(line: &str, assigned_later: bool) -> String {
 ///   constructor (`Float(0.5)`) so the type is preserved. Infinite, NaN
 ///   and out-of-width bit patterns are left as written;
 /// * `(chain + 0)` / `(chain - 0)` → `chain` for a bare identifier or
-///   member chain (`(self + 0)` → `self`);
-/// * `cond ? 0xA : 0xB` where BOTH branches are bare 64-bit-wide hex
-///   literals (more than eight hex digits) that decode to finite `f64`
-///   values becomes `cond ? <a> : <b>`: the pair of wide finite patterns
-///   is the evidence the conditional selects between two double constants
-///   (`self.isHovered != 0 ? 0x3ff11eb851eb851f : 0x3ff0000000000000` →
-///   `self.isHovered != 0 ? 1.07 : 1.0`). A 32-bit pattern, a mixed pair
-///   (one branch not a wide literal, or a non-finite value) and a single
-///   literal without a constructor stay as written.
+///   member chain (`(self + 0)` → `self`).
+///
+/// A bare hex literal outside a floating-point constructor is never
+/// converted: a raw 64-bit constant in an expression without a lane or
+/// constructor label may be integer data (`0xa900000000000089` is an
+/// inline-string tag word, not a double), so only `Double(bitPattern:)` /
+/// `Float(bitPattern:)` / `CGFloat(bitPattern:)` and lane-labelled operands
+/// the source layer has wrapped into them carry the floating-point claim.
 fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut index = 0usize;
@@ -2206,11 +2207,6 @@ fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
         if let Some((consumed, replacement)) = bit_pattern_call(tokens, index) {
             out.extend(replacement);
             index += consumed;
-            continue;
-        }
-        if let Some(replacement) = double_ternary(tokens, index) {
-            out.extend(replacement);
-            index += 4;
             continue;
         }
         if tokens[index].kind == TokenKind::Punct
@@ -2229,73 +2225,6 @@ fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
         index += 1;
     }
     out
-}
-
-/// Match a conditional whose branches are bare 64-bit double bit
-/// patterns at `start`: the four tokens `? 0xA : 0xB` where both `0x`
-/// literals have more than eight hex digits and decode to a zero or
-/// normal `f64` value. A subnormal exponent is the shape of an address
-/// or small integer literal (`0x100046250` decodes to 2e-314 and stays
-/// as written), and NaN/infinite are not literals; both branches must
-/// qualify. The token before `?` must end a condition expression (an
-/// operand, so the `?` is the conditional operator and not the second
-/// `?` of `??`). A parenthesised or otherwise compound branch is not
-/// matched.
-fn double_ternary(tokens: &[Token], start: usize) -> Option<Vec<Token>> {
-    if start == 0
-        || tokens.get(start)?.kind != TokenKind::Punct
-        || tokens[start].text != "?"
-        || tokens.get(start + 2)?.kind != TokenKind::Punct
-        || tokens[start + 2].text != ":"
-    {
-        return None;
-    }
-    if !ends_operand(tokens.get(start - 1)?) {
-        return None;
-    }
-    let then = double_hex_literal(tokens.get(start + 1)?)?;
-    let otherwise = double_hex_literal(tokens.get(start + 3)?)?;
-    Some(vec![
-        tokens[start].clone(),
-        then,
-        tokens[start + 2].clone(),
-        otherwise,
-    ])
-}
-
-/// A bare hex literal token wider than 32 bits (`0x` + more than eight
-/// hex digits, optional C integer suffix) that decodes to a zero or
-/// normal `f64`, as the decimal number token. `None` keeps the literal
-/// as written (non-finite, subnormal, 32-bit patterns, other kinds).
-fn double_hex_literal(token: &Token) -> Option<Token> {
-    if token.kind != TokenKind::Number {
-        return None;
-    }
-    let mut text = token.text.as_str();
-    while let Some(last) = text.chars().last() {
-        if matches!(last, 'u' | 'U' | 'l' | 'L') {
-            text = &text[..text.len() - last.len_utf8()];
-        } else {
-            break;
-        }
-    }
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))?;
-    let hex_digits = digits.chars().filter(|ch| *ch != '_').count();
-    if hex_digits <= 8 {
-        return None;
-    }
-    let bits = hex_literal(token)?;
-    let value = f64::from_bits(bits);
-    if !(value == 0.0 || value.is_normal()) {
-        return None;
-    }
-    Some(Token {
-        kind: TokenKind::Number,
-        text: format!("{value:?}"),
-        space_before: token.space_before,
-    })
 }
 
 /// Match `Double(bitPattern: value)`, `Float(bitPattern: value)` or

@@ -1210,97 +1210,67 @@ fn dereference_of_address_cancels() {
 }
 
 #[test]
-fn double_hex_ternary_branches_become_decimal_literals() {
-    // Both branches are wide hex literals decoding to normal doubles:
-    // the conditional selects between two double constants.
-    assert_eq!(
-        swift_expr("(self.isHovered != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000"),
-        "(self.isHovered != 0) ? 1.07 : 1.0"
-    );
-    assert_eq!(
-        swift_expr("self.isHovered != 0 ? 0x3ff11eb851eb851f : 0x3ff0000000000000"),
-        "self.isHovered != 0 ? 1.07 : 1.0"
-    );
-    assert_eq!(
-        swift_expr("v2.pointee == 1 ? 0x3ff051eb851eb852 : 0x3feeb851eb851eb8"),
-        "v2.pointee == 1 ? 1.02 : 0.96"
-    );
-    assert_eq!(
-        swift_expr("cond ? 0xbfe0000000000000 : 0x3fc1eb851eb851ec"),
-        "cond ? -0.5 : 0.14"
-    );
-    // In a larger expression the branches rewrite in place.
-    assert_eq!(
-        swift_expr("foo(cond ? 0x3ff0000000000000 : 0x3fc0000000000000, 1)"),
-        "foo(cond ? 1.0 : 0.125, 1)"
-    );
-    assert_eq!(
-        swift_decl("double v4 = (cond) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;"),
-        "let v4: Double = (cond) ? 1.07 : 1.0"
-    );
-    // A nested conditional: the inner pair converts; the outer else
-    // branch is the nested conditional, not a literal, so the outer pair
-    // stays as written.
-    assert_eq!(
-        swift_expr("a ? 0x3ff0000000000000 : b ? 0x3fc0000000000000 : 0x4000000000000000"),
-        "a ? 0x3ff0000000000000 : b ? 0.125 : 2.0"
-    );
-    assert_eq!(
-        swift_expr("a ? 0x3ff0000000000000 : (b ? 0x3fc0000000000000 : 0x4000000000000000)"),
-        "a ? 0x3ff0000000000000 : (b ? 0.125 : 2.0)"
-    );
-    // The space before each branch follows the original layout.
-    assert_eq!(
-        swift_expr("cond ? 0x3ff0000000000000:0x4000000000000000"),
-        "cond ? 1.0:2.0"
-    );
-}
-
-#[test]
-fn mixed_wide_hex_ternaries_stay_unchanged() {
+fn bare_hex_ternary_branches_are_not_claimed_floating_point() {
+    // Regression: raw 64-bit integer constants in a ternary without a
+    // floating-point constructor or lane label (an inline-string tag word
+    // plus payload word) must stay hex, not become nonsense doubles: the
+    // bits decode to huge/subnormal f64 values.
     for text in [
-        // A non-finite branch keeps both as written.
+        "v113 ? 0xa900000000000089 : UInt64(v112 ? 0xa9000000000000b0 : 0xaf878ee791a2e9a8)",
+        "(v113 ? 0xb9e49aaee5aa87e8 : UInt64(v112 ? 0xa7e78d90e5898ce6 : 0x94e7bfbde4898ce6))",
+        "v113 ? 0xa900000000000089 : 0xb9e49aaee5aa87e8",
+        "self.isHovered != 0 ? 0x3ff11eb851eb851f : 0x3ff0000000000000",
+        "(self.isHovered != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000",
+        "v2.pointee == 1 ? 0x3ff051eb851eb852 : 0x3feeb851eb851eb8",
+        "cond ? 0xbfe0000000000000 : 0x3fc1eb851eb851ec",
         "cond ? 0x7ff0000000000000 : 0x3ff0000000000000",
-        "cond ? 0x3ff0000000000000 : 0x7ff8000000000000",
-        // One branch is a 32-bit pattern (eight hex digits), a non-hex
-        // expression or a parenthesised literal: the pair is mixed.
         "cond ? 0x3f800000 : 0x3ff0000000000000",
-        "cond ? 0x3ff0000000000000 : 0x3f800000",
-        "cond ? v4 : 0x3ff0000000000000",
-        "cond ? 0x3ff0000000000000 : mask",
-        "cond ? (0x3ff0000000000000) : 0x3fc0000000000000",
-        "cond ? 0x3ff0000000000000 : 1.0",
-        // A subnormal pattern is an address-derived integer shape.
-        "cond ? 0x0000000100000000 : 0x00007ff600000000",
-        "cond ? 0x100046250 : 0x10003f0e0",
-        "cond ? 0x0000000000000001 : 0x0000000000000002",
-        // Not a conditional operator: `??` is two adjacent tokens of the
-        // operator table only for `??` (not tokenized here), and a leading
-        // `?` has no condition before it.
-        "? 0x3ff0000000000000 : 0x3fc0000000000000",
+        "foo(cond ? 0x3ff0000000000000 : 0x3fc0000000000000, 1)",
     ] {
         assert_eq!(swift_expr(text), text, "input {text}");
     }
-    // A branch already spelled as a constructor converts on its own, not
-    // as part of a hex pair.
     assert_eq!(
-        swift_expr("cond ? Double(bitPattern: 0x3ff0000000000000) : 0x3fc0000000000000"),
-        "cond ? 1.0 : 0x3fc0000000000000"
+        swift_decl("double v4 = (cond) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;"),
+        "let v4: Double = (cond) ? 0x3ff11eb851eb851f : 0x3ff0000000000000"
     );
-    // `a ?? b` has no `?` followed by `:`.
+    // `a ?? b` and a lone wide literal stay as written too.
     assert_eq!(swift_expr("a ?? b"), "a ?? b");
-    // A single wide hex literal outside a constructor or a both-wide
-    // ternary is not claimed floating-point.
     assert_eq!(swift_expr("0x3ff0000000000000"), "0x3ff0000000000000");
     assert_eq!(
         swift_expr("foo(0x3ff0000000000000, 0x3fc0000000000000)"),
         "foo(0x3ff0000000000000, 0x3fc0000000000000)"
     );
-    // `0x3ff0000000000000 == 0x3fc0000000000000` is a comparison, not a
-    // ternary, and stays as written.
+}
+
+#[test]
+fn lane_wrapped_hex_ternaries_convert_through_bit_pattern_constructors() {
+    // The source layer wraps a lane-labelled conditional as
+    // `Double(bitPattern: a) ? ...` / `Double(bitPattern: 0x...)` pairs;
+    // each wrapped branch then converts here, leaving the condition and
+    // layout as printed.
     assert_eq!(
-        swift_expr("x = 0x3ff0000000000000 == 0x3fc0000000000000"),
-        "x = 0x3ff0000000000000 == 0x3fc0000000000000"
+        swift_expr(
+            "Self.animateIconScale(Double(bitPattern: 0x3ff0000000000000), Double(bitPattern: 0x3fc1eb851eb851ec))"
+        ),
+        "Self.animateIconScale(1.0, 0.14)"
+    );
+    assert_eq!(
+        swift_expr(
+            "Double(bitPattern: 0x3ff11eb851eb851f) != 0 ? Double(bitPattern: 0x3ff11eb851eb851f) : Double(bitPattern: 0x3ff0000000000000)"
+        ),
+        "1.07 != 0 ? 1.07 : 1.0"
+    );
+    assert_eq!(
+        swift_expr(
+            "v4 != 0 ? Double(bitPattern: 0x3ff0000000000000) : Double(bitPattern: 0x3fc1eb851eb851ec)"
+        ),
+        "v4 != 0 ? 1.0 : 0.14"
+    );
+    assert_eq!(
+        swift_expr(
+            "Self.animateIconScale(v4 != 0 ? Double(bitPattern: 0x3ff0000000000000) : Double(bitPattern: 0x3fc1eb851eb851ec), Double(bitPattern: 0xbff0000000000000))"
+        ),
+        "Self.animateIconScale(v4 != 0 ? 1.0 : 0.14, -1.0)"
     );
 }
 

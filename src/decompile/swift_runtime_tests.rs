@@ -1820,3 +1820,82 @@ fn demangled_generic_conformance_text_with_placeholder_names_only_the_protocol()
     assert_eq!(decoded.path, "Array<String>.Encodable.conformance");
     assert!(!decoded.evidence.contains("placeholder"));
 }
+
+#[test]
+fn printed_value_form_witness_table_names_the_type_and_protocol() {
+    // `protocol_witness_table_for_<T>_<P>_in_<M>` is the flattened
+    // `protocol witness table for T : P in M`: the trailing qualified
+    // protocol columns are split off the type columns.
+    let string = call("protocol_witness_table_for_Swift_String_Swift_Encodable_in_Swift");
+    assert_eq!(string.kind, SwiftCallKind::WitnessTableAccessor);
+    assert_eq!(string.module, "Swift");
+    assert_eq!(string.owner.as_deref(), Some("String"));
+    assert_eq!(string.path, "String.witnessTable");
+    assert!(
+        string.evidence.contains("conformance `Swift.Encodable`"),
+        "{}",
+        string.evidence
+    );
+
+    let int = call("protocol_witness_table_for_Swift_Int_Swift_Encodable_in_Swift");
+    assert_eq!(int.path, "Int.witnessTable");
+    assert_eq!(int.owner.as_deref(), Some("Int"));
+
+    let fixture = call(
+        "protocol_witness_table_for_FixtureApp_Entry_FixtureApp_Decodable_in_FixtureApp",
+    );
+    assert_eq!(fixture.module, "FixtureApp");
+    assert_eq!(fixture.owner.as_deref(), Some("FixtureApp.Entry"));
+    assert_eq!(fixture.path, "FixtureApp.Entry.witnessTable");
+    assert!(
+        fixture.evidence.contains("conformance `FixtureApp.Decodable`"),
+        "{}",
+        fixture.evidence
+    );
+
+    let array = call(
+        "protocol_witness_table_for_Swift_Array_Swift_String_Swift_Sequence_in_Swift",
+    );
+    assert_eq!(array.owner.as_deref(), Some("Array<String>"));
+    assert_eq!(array.path, "Array<String>.witnessTable");
+    assert!(array.evidence.contains("conformance `Swift.Sequence`"));
+
+    // A value form without protocol columns keeps the whole type columns
+    // (and a stdlib container still takes its trailing argument column).
+    let bare = call("protocol_witness_table_for_FixtureApp_Entry_in_FixtureApp");
+    assert_eq!(bare.path, "FixtureApp.Entry.witnessTable");
+    let bare_array = call("protocol_witness_table_for_Swift_Array_Swift_String_in_Swift");
+    assert_eq!(bare_array.path, "Array<String>.witnessTable");
+}
+
+#[test]
+fn truncated_printed_witness_names_use_the_type_columns_not_the_last_column() {
+    // `c_identifier` stops at 160 bytes, cutting a long generic witness
+    // name mid-column: `..._Swift_Dictionary` can end in `_Swift_Dict` or
+    // `_Swift_D` (and an untruncated cache variable ends in the protocol
+    // column). The type columns before `_and_conformance_` still rebuild
+    // the type; the truncated tail is never a type name.
+    for (written, expected) in [
+        (
+            "lazy_protocol_witness_table_cache_variable_for_type_Swift_Dictionary_Swift_String_Swift_Int_and_conformance_where_A_Swift_Encodable_B_Swift_Encodable_Swift_Dict",
+            "Dictionary<String, Int>.witnessTable",
+        ),
+        (
+            "lazy_protocol_witness_table_cache_variable_for_type_Swift_Dictionary_Swift_String_Swift_String_and_conformance_where_A_Swift_Encodable_B_Swift_Encodable_Swift_D",
+            "Dictionary<String, String>.witnessTable",
+        ),
+        (
+            "lazy_protocol_witness_table_cache_variable_for_type_Swift_Set_Swift_String_and_conformance_where_A_Swift_Encodable_Swift_Set_A_Swift_Encodable_in_Swift",
+            "Set<String>.witnessTable",
+        ),
+        (
+            "merged_lazy_protocol_witness_table_accessor_for_type_Swift_Dictionary_Swift_String_Swift_Int_and_conformance_where_A_Swift_Encodable_B_Swift_Encodable_Swift_Dict",
+            "Dictionary<String, Int>.witnessTable",
+        ),
+    ] {
+        let decoded = call(written);
+        assert_eq!(decoded.path, expected, "{written}");
+        assert_eq!(decoded.module, "Swift", "{written}");
+        assert_eq!(decoded.kind, SwiftCallKind::WitnessTableAccessor, "{written}");
+    }
+}

@@ -2030,6 +2030,52 @@ fn printed_witness_type_path(type_part: &str) -> Option<String> {
     printed_type_path(type_part)
 }
 
+/// Split the printed value-form witness table
+/// (`protocol_witness_table_for_<T>_<P>_in_<M>`) into its type columns and
+/// its optional protocol columns.
+///
+/// The demangled text is `protocol witness table for T : P in M`, flattened
+/// by `c_identifier` so the `: ` separator is just another `_`. The
+/// `_in_<M>` module suffix is dropped; when the remaining columns end in a
+/// qualified protocol (`<protocol module>_<Protocol>`, the module being the
+/// type's own module or a known system module), those two columns are the
+/// protocol and the columns before them are the type
+/// (`Swift_String_Swift_Encodable` → `Swift_String`, `Swift_Encodable`).
+/// The legacy `…_in_conformance_…` form and a form with no protocol
+/// columns (`FixtureApp_Entry_in_FixtureApp`) return one part.
+fn printed_witness_value_parts(rest: &str) -> (String, Option<String>) {
+    if let Some((head, _)) = rest.split_once("_in_conformance_") {
+        return (head.to_owned(), None);
+    }
+    let Some((before, _module)) = rest.rsplit_once("_in_") else {
+        return (rest.to_owned(), None);
+    };
+    let columns: Vec<&str> = before
+        .split('_')
+        .filter(|column| !column.is_empty())
+        .collect();
+    if columns.len() >= 3 {
+        let last = columns[columns.len() - 1];
+        let protocol_module = columns[columns.len() - 2];
+        let protocol_like = last.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && last.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        // A stdlib container right before the candidate protocol module
+        // (`Swift_Array_Swift_String_in_Swift`) is waiting for its type
+        // argument, so the trailing columns are the type, not a protocol.
+        let container_needs_argument = columns.len() >= 4
+            && stdlib_container_arity(columns[columns.len() - 3]).is_some();
+        if protocol_like
+            && !container_needs_argument
+            && (is_known_module_column(protocol_module) || protocol_module == columns[0])
+        {
+            let type_columns = &columns[..columns.len() - 2];
+            let protocol_columns = &columns[columns.len() - 2..];
+            return (type_columns.join("_"), Some(protocol_columns.join("_")));
+        }
+    }
+    (before.to_owned(), None)
+}
+
 fn witness_table_call(name: &str) -> Option<SwiftCallName> {
     // The emitter prints the witness table symbol spellings:
     // `lazy_protocol_witness_table_accessor_for_type_X_and_conformance_Y`,
@@ -2058,16 +2104,17 @@ fn witness_table_call(name: &str) -> Option<SwiftCallName> {
                 let rest = name
                     .strip_prefix("protocol_witness_table_for_")
                     .or_else(|| name.strip_prefix("generic_protocol_witness_table_for_"))?;
-                let type_part = rest
-                    .split_once("_in_conformance_")
-                    .or_else(|| rest.split_once("_in_"))
-                    .map_or(rest, |(head, _)| head);
-                let type_path = printed_witness_type_path(type_part)?;
-                let module = witness_path_module(type_path.as_str(), type_part);
+                let (type_part, protocol_part) = printed_witness_value_parts(rest);
+                let type_path = printed_witness_type_path(&type_part)?;
+                let module = witness_path_module(type_path.as_str(), &type_part);
                 let path = format!("{type_path}.witnessTable");
-                let evidence = format!(
-                    "printed protocol witness table `{name}`: type `{type_path}`"
-                );
+                let mut evidence =
+                    format!("printed protocol witness table `{name}`: type `{type_path}`");
+                if let Some(protocol_part) = &protocol_part
+                    && let Some(conformance) = printed_type_path(protocol_part)
+                {
+                    evidence.push_str(&format!(", conformance `{conformance}`"));
+                }
                 return Some(SwiftCallName {
                     receiver_kind: ReceiverKind::Static,
                     call_display: path.clone(),

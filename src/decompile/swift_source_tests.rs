@@ -1990,7 +1990,7 @@ fn mangled_value_arguments_spell_their_swift_path() {
             "(v6.field_68)(v7, _s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC, v5)",
             &facts
         ),
-        "(v6.field_68)(v7, DispatchQoS.QoSClass.userInitiated, v5)"
+        "v6.field_68(v7, DispatchQoS.QoSClass.userInitiated, v5)"
     );
     // An application global slot (`..._Wz`) is the global's Swift path.
     assert_eq!(
@@ -2017,7 +2017,7 @@ fn mangled_value_arguments_spell_their_swift_path() {
             &format!("(v6.field_68)(v7, {flat}, v5)"),
             &facts
         ),
-        "(v6.field_68)(v7, FixtureQoS.QoSClass.userInitiated, v5)"
+        "v6.field_68(v7, FixtureQoS.QoSClass.userInitiated, v5)"
     );
     // A malformed flattened identifier stays as printed.
     assert_eq!(
@@ -2281,5 +2281,179 @@ fn generic_metadata_cast_wrapper_collapses_in_rewritten_expressions() {
     assert_eq!(
         rewrite_expression("UInt64(v1) + 1", &facts),
         "UInt64(v1) + 1"
+    );
+}
+
+#[test]
+fn parenthesized_simple_callees_drop_their_outer_parentheses() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // A field-offset callee printed in parentheses (`(v6.field_68)(...)`):
+    // in Swift it is a plain member call.
+    assert_eq!(
+        rewrite_expression(
+            "(v6.field_68)(v7, DispatchQoS.QoSClass.userInitiated, v5)",
+            &facts
+        ),
+        "v6.field_68(v7, DispatchQoS.QoSClass.userInitiated, v5)"
+    );
+    assert_eq!(
+        rewrite_expression("(v6.field_8)(v7, v5)", &facts),
+        "v6.field_8(v7, v5)"
+    );
+    // A plain closure local: `(v6)(v8)` → `v6(v8)`.
+    assert_eq!(rewrite_expression("(v6)(v8)", &facts), "v6(v8)");
+    // Nested in another call's argument.
+    assert_eq!(
+        rewrite_expression("foo((v6.field_68)(v7, v5))", &facts),
+        "foo(v6.field_68(v7, v5))"
+    );
+    // An arithmetic callee keeps its parentheses.
+    assert_eq!(
+        rewrite_expression("(((rsp - 0x80).pointee + 8).pointee)(v14, v15)", &facts),
+        "(((rsp - 0x80).pointee + 8).pointee)(v14, v15)"
+    );
+    // A cast-like uppercase call keeps its parentheses.
+    assert_eq!(rewrite_expression("(NSView)(v1)", &facts), "(NSView)(v1)");
+}
+
+#[test]
+fn bare_stack_probe_statements_are_dropped_with_origins_kept() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    let o = |instruction: u32| instruction + 1;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod() {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            "    __chkstk_darwin(v1);",
+            &[("__chkstk_darwin", TokenKind::Function, o(1))],
+        ),
+        source_line(
+            "    __chkstk_darwin(Swift.instantiateConcreteTypeFromMangledName(Optional<LaunchOS.AppItem>.self));",
+            &[("__chkstk_darwin", TokenKind::Function, o(2))],
+        ),
+        source_line(
+            "    uint64_t v2 = __chkstk_darwin();",
+            &[("__chkstk_darwin", TokenKind::Function, o(3))],
+        ),
+        source_line(
+            "    if (__chkstk_darwin()) {",
+            &[("__chkstk_darwin", TokenKind::Function, o(4))],
+        ),
+        source_line("    }", &[]),
+        source_line("    return;", &[("return", TokenKind::Keyword, o(5))]),
+        source_line("}", &[]),
+    ];
+    let mut origins = OriginTable::new();
+    for instruction in 0..6 {
+        origins.single(instruction);
+    }
+    let out = rewrite_all(&lines, 0, &facts, &mut origins, 6).expect("rewritten");
+    let texts: Vec<String> = out.iter().map(|line| line.text.trim().to_owned()).collect();
+    assert!(!texts.iter().any(|text| text == "__chkstk_darwin(v1)"), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.starts_with("__chkstk_darwin(Swift.")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "let v2 = __chkstk_darwin()"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "if __chkstk_darwin() {"),
+        "{texts:?}"
+    );
+    let mut cited = vec![false; 6];
+    for token in out.iter().flat_map(|line| &line.tokens) {
+        for &instruction in origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for (instruction, hit) in cited.iter().enumerate() {
+        assert!(*hit, "instruction {instruction} uncited: {texts:?}");
+    }
+}
+
+#[test]
+fn printed_witness_tables_decode_through_the_runtime_table() {
+    let entry = fixture_entry();
+    let facts = facts(&entry);
+    // Truncated `c_identifier` cache variables: the type columns rebuild
+    // the generic type; a truncated tail (`Swift_Dict`, `Swift_D`) or a
+    // protocol column is not a type name.
+    for (input, expected) in [
+        (
+            "lazy_protocol_witness_table_cache_variable_for_type_Swift_Dictionary_Swift_String_Swift_Int_and_conformance_where_A_Swift_Encodable_B_Swift_Encodable_Swift_Dict",
+            "Dictionary<String, Int>.witnessTable",
+        ),
+        (
+            "lazy_protocol_witness_table_cache_variable_for_type_Swift_Dictionary_Swift_String_Swift_String_and_conformance_where_A_Swift_Encodable_B_Swift_Encodable_Swift_D",
+            "Dictionary<String, String>.witnessTable",
+        ),
+        (
+            "lazy_protocol_witness_table_cache_variable_for_type_Swift_Set_Swift_String_and_conformance_where_A_Swift_Encodable_Swift_Set_A_Swift_Encodable_in_Swift",
+            "Set<String>.witnessTable",
+        ),
+        (
+            "merged_lazy_protocol_witness_table_accessor_for_type_Swift_Dictionary_Swift_String_Swift_Int_and_conformance_where_A_Swift_Encodable_B_Swift_Encodable_Swift_Dict",
+            "Dictionary<String, Int>.witnessTable",
+        ),
+        (
+            "&lazy_protocol_witness_table_cache_variable_for_type_Dispatch_DispatchWorkItemFlags_and_conformance_Dispatch_DispatchWorkItemFlags_Swift_SetAlgebra_in_Dispatch",
+            "&DispatchWorkItemFlags.witnessTable",
+        ),
+    ] {
+        assert_eq!(rewrite_expression(input, &facts), expected, "{input}");
+    }
+    // The value form `protocol_witness_table_for_<T>_<P>_in_<M>`: the
+    // trailing protocol columns are not the type.
+    assert_eq!(
+        rewrite_expression(
+            "&protocol_witness_table_for_Swift_String_Swift_Encodable_in_Swift",
+            &facts
+        ),
+        "&String.witnessTable"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "protocol_witness_table_for_Swift_Int_Swift_Encodable_in_Swift",
+            &facts
+        ),
+        "Int.witnessTable"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "protocol_witness_table_for_Swift_Array_Swift_String_Swift_Sequence_in_Swift",
+            &facts
+        ),
+        "Array<String>.witnessTable"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "protocol_witness_table_for_FixtureApp_Entry_in_FixtureApp",
+            &facts
+        ),
+        "Entry.witnessTable"
+    );
+    // A FixtureApp lazy accessor: the module column is dropped in the
+    // function's own Swift source, and the called form keeps its `()`.
+    assert_eq!(
+        rewrite_expression(
+            "lazy_protocol_witness_table_accessor_for_type_FixtureApp_Panel_and_conformance_FixtureApp_Panel_Swift_Encodable_in_FixtureApp",
+            &facts
+        ),
+        "Panel.witnessTable"
+    );
+    assert_eq!(
+        rewrite_expression(
+            "lazy_protocol_witness_table_accessor_for_type_FixtureApp_Panel_and_conformance_FixtureApp_Panel_Swift_Encodable_in_FixtureApp()",
+            &facts
+        ),
+        "Panel.witnessTable()"
     );
 }
