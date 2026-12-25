@@ -2778,3 +2778,91 @@ fn merged_protocol_witness_thunk_spells_its_witness_path() {
     );
 }
 
+#[test]
+fn word_site_counting_skips_literals_and_comments() {
+    assert_eq!(count_word_sites("f(\"v1\", v1) /* v1 */", "v1"), 1);
+    assert_eq!(
+        replace_word_sites("f(\"v1\", v1)", "v1", "v2").as_deref(),
+        Some("f(\"v1\", v2)")
+    );
+    assert_eq!(count_word_sites("v10 = v1", "v1"), 1);
+    assert_eq!(replace_word_sites("v10 = v1", "v1", "v2").as_deref(), Some("v10 = v2"));
+}
+
+#[test]
+fn alias_bindings_fold_adjacent_and_dead_ones_with_origins_kept() {
+    let mut function = hir(ENTRY, 12);
+    let calls = CallTable::default();
+    let names = Names {
+        entry: ENTRY,
+        name: "AppDelegate_demoMethod",
+    };
+    let o = |instruction: u32| instruction + 1;
+    let lines = vec![
+        source_line(
+            "uint64_t AppDelegate_demoMethod(struct s_1000_2 *rdi) {",
+            &[("AppDelegate_demoMethod", TokenKind::Function, o(0))],
+        ),
+        source_line(
+            "    uint64_t v1 = buildThing(v0);",
+            &[("buildThing", TokenKind::Function, o(1))],
+        ),
+        // Two-step alias chain; v3 has several later uses so it stays.
+        source_line("    uint64_t v2 = v1;", &[("v2", TokenKind::Local, o(2))]),
+        source_line("    uint64_t v3 = v2;", &[("v3", TokenKind::Local, o(3))]),
+        // Dead alias: dropped.
+        source_line("    uint64_t v4 = v1;", &[("v4", TokenKind::Local, o(4))]),
+        // Single-use alias whose use is on the immediately next line:
+        // substituted into the call.
+        source_line("    uint64_t v5 = v3;", &[("v5", TokenKind::Local, o(5))]),
+        source_line(
+            "    uint64_t v6 = consume(v5, v3);",
+            &[("consume", TokenKind::Function, o(6))],
+        ),
+        // The alias is the next line's assignment target: not substituted.
+        source_line("    uint64_t v9 = v1;", &[("v9", TokenKind::Local, o(7))]),
+        source_line("    v9 = consume2(v1);", &[("consume2", TokenKind::Function, o(8))]),
+        // Non-adjacent single use: the alias stays.
+        source_line("    uint64_t v7 = v3;", &[("v7", TokenKind::Local, o(9))]),
+        source_line("    sideEffect();", &[("sideEffect", TokenKind::Function, o(10))]),
+        source_line("    uint64_t v8 = take(v7);", &[("take", TokenKind::Function, o(11))]),
+        source_line("}", &[]),
+    ];
+    let mut out = decompilation(lines);
+    assert!(render(&mut function, &calls, &names, &mut out));
+    let texts: Vec<&str> = out.lines.iter().map(|line| line.text.trim()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "func AppDelegate.demoMethod(rdi) {",
+            "let v1 = buildThing(v0)",
+            "let v3 = v1",
+            "let v6 = consume(v3, v3)",
+            "var v9 = v1",
+            "v9 = consume2(v1)",
+            "let v7 = v3",
+            "sideEffect()",
+            "let v8 = take(v7)",
+            "}",
+        ],
+        "{}",
+        out.text()
+    );
+    // Every instruction the C text cited stays cited through the folds.
+    let mut cited = vec![false; 12];
+    for token in out.lines.iter().flat_map(|line| &line.tokens) {
+        for &instruction in function.origins.members(token.origin) {
+            if let Some(slot) = cited.get_mut(instruction as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for instruction in 0..12 {
+        assert!(
+            cited[instruction],
+            "instruction {instruction} uncited:\n{}",
+            out.text()
+        );
+    }
+}
+

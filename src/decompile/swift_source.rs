@@ -1430,8 +1430,221 @@ fn rewrite_all(
     drop_dead_self_aliases(&mut out, facts, origins);
     fold_allocated_initializers(&mut out, origins);
     inline_self_offset_stores(&mut out, origins);
+    fold_alias_bindings(&mut out, origins);
     drop_dead_selector_bindings(&mut out, origins);
     Some(out)
+}
+
+/// A pure alias binding `let <name> = <chain>` (`var` too): the local's
+/// name and the simple identifier or dotted chain right-hand side (no
+/// call, operator, literal or cast). `None` for any other line.
+fn alias_binding(line: &SourceLine) -> Option<(String, String)> {
+    let trimmed = line.text.trim();
+    let rest = trimmed
+        .strip_prefix("let ")
+        .or_else(|| trimmed.strip_prefix("var "))?;
+    let (name, rhs) = rest.split_once(" = ")?;
+    let name = name.trim();
+    let rhs = rhs.trim().trim_end_matches(';').trim_end();
+    if !is_decl_name(name) || rhs.is_empty() || rhs.len() > 160 || rhs.contains(' ') {
+        return None;
+    }
+    if rhs == name || !is_simple_chain(rhs) {
+        return None;
+    }
+    Some((name.to_owned(), rhs.to_owned()))
+}
+
+/// Visit every identifier word of `text` outside string/char literals and
+/// comments, in order.
+fn for_each_word(text: &str, mut visit: impl FnMut(usize, usize)) {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[index] == quote {
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            break;
+        }
+        if b == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            match text[index + 2..].find("*/") {
+                Some(close) => index = index + 2 + close + 2,
+                None => break,
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'$')
+            {
+                index += 1;
+            }
+            visit(start, index);
+            continue;
+        }
+        index += 1;
+    }
+}
+
+/// How many times `word` appears in `text` as an identifier outside
+/// literals and comments.
+fn count_word_sites(text: &str, word: &str) -> usize {
+    let mut count = 0usize;
+    for_each_word(text, |start, end| {
+        if &text[start..end] == word {
+            count += 1;
+        }
+    });
+    count
+}
+
+/// `text` with every identifier occurrence of `word` replaced by
+/// `replacement`; `None` when `word` does not occur. Literals and comments
+/// are left untouched.
+fn replace_word_sites(text: &str, word: &str, replacement: &str) -> Option<String> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for_each_word(text, |start, end| {
+        if &text[start..end] == word {
+            spans.push((start, end));
+        }
+    });
+    if spans.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+/// Whether `line_text` assigns to `name` (`name = ...`, `name.field = ...`,
+/// `name[i] = ...`): the single top-level assignment's left side mentions
+/// it.
+fn line_assigns_name(line_text: &str, name: &str) -> bool {
+    split_top_level_assign(line_text.trim())
+        .is_some_and(|(lhs, _)| count_word_sites(lhs, name) > 0)
+}
+
+/// Add the origins of a dropped line as a zero-length token on `target`.
+fn add_dropped_origins(target: &mut SourceLine, dropped: &SourceLine, origins: &mut OriginTable) {
+    let list = line_origins(dropped);
+    if list.is_empty() {
+        return;
+    }
+    let origin = fold(origins, &list);
+    if origin != 0 {
+        target.tokens.push(empty_token(origin));
+    }
+}
+
+/// Fold pure local aliases in place:
+///
+/// * a dead alias (`let vA = vB`, `let vA = self.field`: no other
+///   surviving line names `vA`) is dropped — the copy is pure and unused;
+/// * a single-use alias of a plain local (`let vA = vB`) whose only
+///   mention is on the immediately following line, not as that line's
+///   assignment target, is substituted there (`let vC = vA` becomes
+///   `let vC = vB`, `vX.foo(vA)` becomes `vX.foo(vB)`) and the alias line
+///   is dropped. A dotted right-hand side or any call/operand expression
+///   is not substituted (re-reading a field or call at another point is
+///   not the same value), and a non-adjacent use keeps the binding.
+///
+/// A dropped line's origins move onto the line it folds into (or the next
+/// kept line for a dead alias), so every instruction the C line cited
+/// stays cited. The pass repeats until the table is stable, so chains
+/// (`let vA = vB; let vC = vA`) collapse to one binding.
+fn fold_alias_bindings(lines: &mut Vec<SourceLine>, origins: &mut OriginTable) {
+    loop {
+        let mut changed = false;
+        let mut index = 0usize;
+        while index < lines.len() {
+            let Some((name, rhs)) = alias_binding(&lines[index]) else {
+                index += 1;
+                continue;
+            };
+            let mut uses = 0usize;
+            let mut use_line = None;
+            for (other, line) in lines.iter().enumerate() {
+                if other == index {
+                    continue;
+                }
+                let count = count_word_sites(&line.text, &name);
+                if count > 0 {
+                    uses += count;
+                    use_line = Some(other);
+                }
+            }
+            if uses == 0 {
+                if index == 0 && lines.len() == 1 {
+                    index += 1;
+                    continue;
+                }
+                let dropped = lines.remove(index);
+                let target = if index < lines.len() {
+                    index
+                } else {
+                    index - 1
+                };
+                add_dropped_origins(&mut lines[target], &dropped, origins);
+                changed = true;
+                continue;
+            }
+            if uses == 1
+                && use_line == Some(index + 1)
+                && is_decl_name(&rhs)
+                && !lines[index + 1].text.contains("/*")
+                && !line_assigns_name(&lines[index + 1].text, &name)
+                && let Some(new_text) = replace_word_sites(&lines[index + 1].text, &name, &rhs)
+            {
+                let old = lines[index + 1].clone();
+                let dropped = lines.remove(index);
+                let merged = fold(
+                    origins,
+                    &line_origins(&old)
+                        .into_iter()
+                        .chain(line_origins(&dropped))
+                        .collect::<Vec<_>>(),
+                );
+                let mut rebuilt = build_line(&old, &new_text, origins);
+                rebuilt.tokens.clear();
+                rebuilt.tokens = map_tokens(&old, &new_text, merged);
+                rebuilt
+                    .tokens
+                    .push(empty_token(fold(origins, &line_origins(&dropped))));
+                lines[index] = rebuilt;
+                changed = true;
+                continue;
+            }
+            index += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Drop `let <name> = #selector(...)` / `let <name> = Selector("...")`
