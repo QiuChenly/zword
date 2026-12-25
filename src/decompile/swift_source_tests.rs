@@ -630,6 +630,17 @@ fn declarations_and_control_lines() {
     );
     assert_eq!(rewrite("v19->field_20 = v23;"), "v19.field_20 = v23");
     assert_eq!(rewrite("uint64_t *v15 = (uint64_t *)((uint64_t)v27 + v32);"), "let v15: UnsafeMutablePointer<UInt64> = (UInt64(v27) + v32)");
+    // A pointer-typed binding's RHS integer cast is only the emitter's
+    // width conversion: the Swift value is the pointer itself.
+    assert_eq!(
+        rewrite("void *v234 = (uint64_t)v206;"),
+        "let v234: UnsafeMutableRawPointer = v206"
+    );
+    // The cast stays on a non-pointer declaration.
+    assert_eq!(
+        rewrite("uint64_t v235 = (uint64_t)v206;"),
+        "let v235 = UInt64(v206)"
+    );
 }
 
 #[test]

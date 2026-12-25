@@ -3497,6 +3497,22 @@ fn rewrite_declaration(core: &str, indent: &str, facts: &Facts<'_>) -> Option<Li
             return None;
         }
         let mut value = rewrite_expression(rhs, facts);
+        // A C integer cast of a pointer value assigned to a pointer-typed
+        // binding (`let v234: UnsafeMutableRawPointer = (uint64_t)v206`) is
+        // only the emitter's width conversion: the Swift value is the
+        // pointer itself.
+        if swift_type.starts_with("UnsafeMutable") || swift_type.starts_with("Unsafe") {
+            if let Some(inner) = value
+                .strip_prefix("(uint64_t)")
+                .or_else(|| value.strip_prefix("(uint64_t) "))
+                .or_else(|| value.strip_prefix("UInt64(").and_then(|rest| rest.strip_suffix(')')))
+            {
+                let inner = inner.trim();
+                if !inner.is_empty() && !inner.contains([' ', '(', ')', '?', ':']) {
+                    value = inner.to_owned();
+                }
+            }
+        }
         if value.starts_with("(self.") && value.ends_with(')') {
             let inner = &value[1..value.len() - 1];
             if !inner.contains(['(', ')']) {
