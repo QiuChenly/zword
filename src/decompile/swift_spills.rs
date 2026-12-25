@@ -17,25 +17,31 @@
 //! A read resolves to the latest preceding store of the same slot and width
 //! whose enclosing brace blocks are a prefix of the read's (the store
 //! dominates the read's region), provided no jump label or `goto` precedes
-//! that store, no `goto`, `return`, `break`, `continue` or label line sits
-//! between, and no intervening line writes a slot overlapping it (a chained
-//! target, a one-line conditional store or another width). For a loop that
-//! encloses the read (or is opened by a read in its condition) but lies
-//! outside the store, a later write inside the loop defeats the alias
-//! because the loop can run again and observe it. Anything else (a computed
-//! value, a slot read before any store, a conditional store, a reassigned
-//! local, a width mismatch) stays as printed. Rewrites preserve the covered
-//! tokens' origins so provenance stays complete.
+//! that store, no `goto`, `break`, `continue` or label line sits between,
+//! no `return` line at the read's own or an enclosing brace scope sits
+//! between (a `return` inside a nested block that closes before the read,
+//! or inside a one-line conditional, can only exit on its branch and does
+//! not defeat the store), and no intervening line writes a slot overlapping
+//! it (a chained target, a one-line conditional store or another width).
+//! For a loop that encloses the read (or is opened by a read in its
+//! condition) but lies outside the store, a later write inside the loop
+//! defeats the alias because the loop can run again and observe it.
+//! Anything else (a computed value, a slot read before any store, a
+//! conditional store, a reassigned local, a width mismatch) stays as
+//! printed. Rewrites preserve the covered tokens' origins so provenance
+//! stays complete.
 //!
 //! An entry-block stack store of a bare callee-saved register
 //! (`x19`..`x30`, `rbx`, `rbp`, `r12`..`r15`; and, inside a function header,
 //! AArch64's SIMD callee-saved `v8`..`v15`, which the emitter prints as `vN`)
 //! at the start of the function body is a prologue register save, not a
 //! Swift statement: the header's `saves of ... not shown` accounts for it.
-//! Such stores are dropped with their origins merged onto the next kept
-//! line. A read of a dropped self-register save (`r13` / `x20`) resolves to
-//! that register; other dropped saves (and the ambiguous SIMD names, which
-//! collide with `vN` locals) leave reads as printed.
+//! The same applies to a named frame slot LHS (`local_<hex>`, `var_<hex>`,
+//! `local_res<hex>`, with an optional `_<bits>` suffix). Such stores are
+//! dropped with their origins merged onto the next kept line. A read of a
+//! dropped self-register save (`r13` / `x20`) resolves to that register;
+//! other dropped saves (and the ambiguous SIMD names, which collide with
+//! `vN` locals) leave reads as printed.
 
 use super::origin::{Basis, OriginId};
 use super::tokens::{Token, TokenKind};
@@ -85,6 +91,7 @@ fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>, suppressed: &[bool]) -> us
             .collect();
         let boundary = is_control_boundary(trimmed);
         let hard_boundary = is_hard_boundary(trimmed);
+        let return_boundary = is_return_line(trimmed);
         let jump = is_jump_line(trimmed);
         let dropped = suppressed.get(index).copied().unwrap_or(false);
         let mut rhs_start = None;
@@ -154,6 +161,7 @@ fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>, suppressed: &[bool]) -> us
         meta.push(LineMeta {
             boundary,
             hard_boundary,
+            return_boundary,
             jump,
             rhs_start,
             block_path,
@@ -518,10 +526,19 @@ fn dominating_store<'a>(
     if meta[..store.line].iter().any(|line| line.jump) {
         return None;
     }
-    if meta[(store.line + 1)..index]
-        .iter()
-        .any(|line| line.hard_boundary || line.jump)
-    {
+    for line in &meta[(store.line + 1)..index] {
+        if line.jump {
+            return None;
+        }
+        if !line.hard_boundary {
+            continue;
+        }
+        if line.return_boundary && !info.block_path.starts_with(&line.block_path) {
+            // A return inside a nested block that closes before the read
+            // can only exit on its branch; the fallthrough read is still
+            // reached only after the store.
+            continue;
+        }
         return None;
     }
     if writes.iter().any(|write| {
@@ -596,6 +613,9 @@ struct LineMeta {
     /// A jump, return, break/continue or jump label: control can bypass
     /// the linear order, so no earlier store is known to dominate a read.
     hard_boundary: bool,
+    /// A bare `return` statement line; inside a nested block that closes
+    /// before the read it only exits on its branch and does not block.
+    return_boundary: bool,
     /// A jump label or `goto` line; before the store it could jump past it.
     jump: bool,
     rhs_start: Option<usize>,
@@ -824,11 +844,17 @@ fn is_self_register_name(text: &str) -> bool {
 fn is_hard_boundary(trimmed: &str) -> bool {
     let core = trimmed.trim_end_matches(';').trim_end();
     is_goto_label(trimmed)
-        || core == "return"
-        || core.starts_with("return ")
+        || is_return_line(trimmed)
         || core.starts_with("goto ")
         || core == "break"
         || core == "continue"
+}
+
+/// Whether `trimmed` is a bare `return` statement line (`return;`,
+/// `return v9;`), not a one-line conditional containing one.
+fn is_return_line(trimmed: &str) -> bool {
+    let core = trimmed.trim_end_matches(';').trim_end();
+    core == "return" || core.starts_with("return ")
 }
 
 /// A jump label or `goto` statement, including a `goto` inside a one-line

@@ -530,7 +530,8 @@ fn jump_before_store_and_writes_between_keep_nested_reads() {
     ];
     assert_eq!(rewrite_spill_reads(&mut one_line_write), 0);
 
-    // A return between the store and a nested read still blocks the alias.
+    // A return inside a nested block that closes before the read only exits
+    // on its branch; the fallthrough read still uses the dominating store.
     let mut returned = vec![
         line("*(uint64_t*)(rsp - 0x48) = v11;", 1),
         line("while (true) {", 2),
@@ -540,11 +541,8 @@ fn jump_before_store_and_writes_between_keep_nested_reads() {
         line("    uint64_t v3 = *(uint64_t*)(rsp - 0x48);", 6),
         line("}", 7),
     ];
-    assert_eq!(rewrite_spill_reads(&mut returned), 0);
-    assert_eq!(
-        returned[5].text,
-        "    uint64_t v3 = *(uint64_t*)(rsp - 0x48);"
-    );
+    assert_eq!(rewrite_spill_reads(&mut returned), 1);
+    assert_eq!(returned[5].text, "    uint64_t v3 = v11;");
 }
 
 #[test]
@@ -1227,4 +1225,55 @@ fn named_frame_slot_entry_saves_are_dropped_and_later_stores_kept() {
             .collect::<Vec<_>>(),
         vec!["let v1 = run();"]
     );
+}
+
+#[test]
+fn returns_and_loop_reads_follow_block_dominance() {
+    // A one-line conditional return (with or without braces) only exits on
+    // its branch; reads after it keep the dominating store.
+    for guard in ["if (v2 == 0) { return; }", "if (v2 == 0) return;"] {
+        let mut lines = vec![
+            line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+            line(guard, 2),
+            line("uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 3),
+        ];
+        assert_eq!(rewrite_spill_reads(&mut lines), 1, "guard {guard}");
+        assert_eq!(lines[2].text, "uint64_t v3 = v1;");
+    }
+
+    // A bare return in a nested block that closes before the read does not
+    // block; a bare return at the read's own depth does.
+    let mut nested = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("if (v2 == 0) {", 2),
+        line("    return v9;", 3),
+        line("}", 4),
+        line("uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut nested), 1);
+    assert_eq!(nested[4].text, "uint64_t v3 = v1;");
+
+    let mut same_depth = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("return v9;", 2),
+        line("uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut same_depth), 0);
+    assert_eq!(
+        same_depth[2].text,
+        "uint64_t v3 = *(uint64_t*)(rsp - 0x68);"
+    );
+
+    // A read inside a loop is dominated by a store before the loop when the
+    // loop body never writes the slot.
+    let mut loop_read = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("while (v2 != 0) {", 2),
+        line("    if (v3 != 0) {", 3),
+        line("        uint64_t v4 = *(uint64_t*)(rsp - 0x68);", 4),
+        line("    }", 5),
+        line("}", 6),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut loop_read), 1);
+    assert_eq!(loop_read[3].text, "        uint64_t v4 = v1;");
 }
