@@ -143,8 +143,8 @@ fn unknown_types_pass_through_without_invention() {
 #[test]
 fn metadata_paths_convert_to_swift_spellings() {
     assert_eq!(
-        swift_type_from_metadata("LaunchOS.AppDelegate").as_deref(),
-        Some("LaunchOS.AppDelegate")
+        swift_type_from_metadata("FixtureApp.AppDelegate").as_deref(),
+        Some("FixtureApp.AppDelegate")
     );
     assert_eq!(
         swift_type_from_metadata("FixtureApp.FixtureDelegate").as_deref(),

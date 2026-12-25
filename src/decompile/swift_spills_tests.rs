@@ -1608,3 +1608,72 @@ fn dead_pure_slot_stores_are_dropped_and_mentions_protect_reads() {
             .any(|token| token.origin == dropped)
     );
 }
+
+#[test]
+fn pointer_typed_slot_derefs_alias_pointer_width_stores() {
+    // `*(uint64_t **)(rsp - 0x60)` reads a stored pointer through the slot
+    // at pointer width (8 bytes); the same slot's 8-byte store supplies it.
+    let mut lines = vec![
+        line("*(uint64_t*)(rsp - 0x60) = v5;", 1),
+        line("uint64_t *v25 = *(uint64_t **)(rsp - 0x60);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut lines), 2);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "uint64_t *v25 = v5;");
+
+    // A dereference of pointer arithmetic as the stored value substitutes:
+    // the `**` read reads the same pointer the slot holds.
+    let mut deref = vec![
+        line(
+            "*(uint64_t*)(rsp - 0x60) = *(uint64_t*)(v1 - 8);",
+            1,
+        ),
+        line("uint64_t *v25 = *(uint64_t **)(rsp - 0x60);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut deref), 2);
+    assert_eq!(deref.len(), 1);
+    assert_eq!(
+        deref[0].text,
+        "uint64_t *v25 = *(uint64_t*)(v1 - 8);"
+    );
+
+    // Space between the base type and the star (`uint64_t * *`) is the
+    // same pointer read.
+    let mut spaced = vec![
+        line("*(uint64_t*)(sp - 0x68) = v7;", 1),
+        line("uint64_t *v9 = *(uint64_t * *)(sp - 0x68);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut spaced), 2);
+    assert_eq!(spaced.len(), 1);
+    assert_eq!(spaced[0].text, "uint64_t *v9 = v7;");
+
+    // A narrower store does not supply a pointer read (different width); the
+    // store stays because the read still names its slot.
+    let mut narrower = vec![
+        line("*(uint32_t*)(rsp - 0x60) = v5;", 1),
+        line("uint64_t *v25 = *(uint64_t **)(rsp - 0x60);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut narrower), 0);
+    assert_eq!(narrower.len(), 2);
+    assert_eq!(
+        narrower[0].text,
+        "*(uint32_t*)(rsp - 0x60) = v5;"
+    );
+    assert_eq!(
+        narrower[1].text,
+        "uint64_t *v25 = *(uint64_t **)(rsp - 0x60);"
+    );
+
+    // A pointer-typed write on a one-line conditional is an intervening
+    // write for the same slot's read.
+    let mut intervening = vec![
+        line("*(uint64_t*)(rsp - 0x68) = v1;", 1),
+        line("if (v2 != 0) { *(uint64_t **)(rsp - 0x68) = v9; }", 2),
+        line("uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut intervening), 0);
+    assert_eq!(
+        intervening[2].text,
+        "uint64_t v3 = *(uint64_t*)(rsp - 0x68);"
+    );
+}
