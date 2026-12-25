@@ -104,6 +104,12 @@ impl Printer<'_> {
             if function.value(arg).class == Class::Mem
                 || var == left.0
                 || right.is_some_and(|(right, ..)| var == right)
+                || self.objc_source_helpers
+                    && function.var_is(var, "fpcr")
+                    && matches!(
+                        function.value(arg).op,
+                        Op::LiveIn(entry) if function.var_is(entry, "fpcr")
+                    )
             {
                 continue;
             }
@@ -191,6 +197,7 @@ impl Printer<'_> {
                 || shown
                     .iter()
                     .any(|(_, text)| matches!(text, Shown::Register(role, _) if *role == var))
+                || self.hidden_fpcr(effect, var, arg)
             {
                 continue;
             }

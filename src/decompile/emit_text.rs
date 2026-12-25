@@ -46,6 +46,10 @@ mod arm32_s0_tests;
 #[path = "scalar_parameter_evidence_tests.rs"]
 mod scalar_parameter_evidence_tests;
 
+#[cfg(test)]
+#[path = "emit_text_helpers_tests.rs"]
+mod helpers_tests;
+
 #[path = "emit_text_valid_c.rs"]
 mod valid_c;
 
@@ -741,6 +745,17 @@ struct Printer<'a> {
     send_receivers: Option<super::objc_messages::ReceiverResolver<'a>>,
     /// The name source of the call table, for the send receiver rules.
     callees: &'a dyn super::calls::CalleeSource,
+    /// The Objective-C source layer (`PassSet::OBJC_SOURCE`): the readable
+    /// spellings the Swift pass and the source-level text use for
+    /// compiler helper values and arguments. A flags local declares as
+    /// `uint64_t` (the C type `flags_t` stands for, so the Swift pass binds
+    /// it with `let`); the identity control arguments `mxcsr=mxcsr` and
+    /// (on floating-point arithmetic) `fpcr=fpcr` repeat the register name
+    /// only and are left out; a zero-extension insert into a 128-bit value
+    /// prints as a cast; and a call result in a register nobody names as a
+    /// result prints `result_<reg>` instead of `__result_<reg>()`. Earlier
+    /// profiles keep their bytes.
+    objc_source_helpers: bool,
 }
 
 /// A statement an unoptimized frame runs between two tests of one
@@ -1320,9 +1335,36 @@ impl Printer<'_> {
 
     fn type_of(&self, bits: u16, class: Class) -> String {
         match class {
+            // The Objective-C source layer: `flags_t` is `unsigned long
+            // long` in `include/zword.h`; the readable type is `uint64_t`
+            // (and the Swift pass binds it with `let`).
+            Class::Flags if self.objc_source_helpers => "uint64_t".to_owned(),
             Class::Flags => "flags_t".to_owned(),
             _ => type_name(bits).as_str().to_owned(),
         }
+    }
+
+    /// Under the Objective-C source layer, an AArch64 scalar
+    /// floating-point arithmetic effect's `fpcr` argument that is the
+    /// register's own entry value (`fpcr=fpcr`) repeats the name only and
+    /// is left out. The conditional compare and rounding conversion forms
+    /// (`fccmp`, `frint*`) keep their arguments.
+    fn hidden_fpcr(&self, effect: &Effect, var: super::hir::VarId, arg: ValueId) -> bool {
+        self.objc_source_helpers
+            && matches!(
+                effect,
+                Effect::Aarch64Float { op, .. }
+                    if !matches!(
+                        op,
+                        crate::ir::Aarch64FloatOp::ConditionalCompare { .. }
+                            | crate::ir::Aarch64FloatOp::RoundToIntegral { .. }
+                    )
+            )
+            && self.function.var_is(var, "fpcr")
+            && matches!(
+                self.function.value(arg).op,
+                Op::LiveIn(entry) if self.function.var_is(entry, "fpcr")
+            )
     }
 
     fn label_name(&self, block: BlockId) -> String {
@@ -2855,6 +2897,17 @@ impl Printer<'_> {
                     if parens {
                         line.text.push(')');
                     }
+                } else if self.objc_source_helpers
+                    && *lo == 0
+                    && width < bits
+                    && (is_standard(width) || width == 1)
+                    && self.constant(*into) == Some(0)
+                {
+                    // The Objective-C source layer: inserting the low bits
+                    // of `v` into zeros is the zero extension of `v` to the
+                    // wider type, `(uint128_t)v`, not a helper call.
+                    self.cast(line, id, &type_name(bits));
+                    self.operand(line, *v, UNARY);
                 } else {
                     let name = format!("__insert{width}_into{bits}_at{lo}");
                     self.call_like(line, id, &name, &[*into, *v]);
@@ -4689,6 +4742,18 @@ impl Printer<'_> {
                 if !shown {
                     continue;
                 }
+                // The Objective-C source layer: `mxcsr=mxcsr` when the
+                // operand is the register's own entry value repeats the
+                // name only and is left out.
+                if self.objc_source_helpers
+                    && name == "mxcsr"
+                    && matches!(
+                        function.value(arg).op,
+                        Op::LiveIn(entry) if function.var_is(entry, "mxcsr")
+                    )
+                {
+                    continue;
+                }
                 if !std::mem::replace(&mut first, false) {
                     line.text.push_str(", ");
                 }
@@ -4822,7 +4887,10 @@ impl Printer<'_> {
                 first = false;
             } else {
                 for (&var, &arg) in reads.iter().zip(args.iter()) {
-                    if function.value(arg).class == Class::Mem || status_only(var) {
+                    if function.value(arg).class == Class::Mem
+                        || status_only(var)
+                        || self.hidden_fpcr(effect.as_ref(), var, arg)
+                    {
                         continue;
                     }
                     if !std::mem::replace(&mut first, false) {
@@ -5532,7 +5600,17 @@ impl Printer<'_> {
             let mut line = self.line(indent);
             self.var_write(&mut line, var, source.origin, source.basis);
             line.text.push_str(" = ");
-            let text = format!("__result_{}()", function.var_name(register));
+            // The Objective-C source layer: the result in a register the
+            // convention does not name as a result prints under a plain
+            // readable name (`result_v0`, as the Swift pass spells the
+            // `__result_<reg>()` placeholders it knows); earlier profiles
+            // keep the call-shaped placeholder.
+            let register = function.var_name(register);
+            let text = if self.objc_source_helpers {
+                format!("result_{register}")
+            } else {
+                format!("__result_{register}()")
+            };
             self.token(
                 &mut line,
                 &text,
@@ -10921,6 +10999,7 @@ fn emit_with(
             entered: Vec::new(),
             file_scope_globals: profile.renders_objc_source(),
             quiet_send_arguments: profile.renders_objc_source(),
+            objc_source_helpers: profile.renders_objc_source(),
             send_receivers: None,
             callees,
         };
