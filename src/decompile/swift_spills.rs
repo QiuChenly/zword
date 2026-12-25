@@ -10,6 +10,16 @@
 //! and the store is unconditional (not the brace-less body of a control
 //! line).
 //!
+//! An entry-block stack store of a bare callee-saved register
+//! (`x19`..`x30`, `rbx`, `rbp`, `r12`..`r15`; and, inside a function
+//! header, AArch64's SIMD callee-saved `v8`..`v15`, which the emitter
+//! prints as `vN`) at the start of the function body is a prologue
+//! register save, not a Swift statement: the header's `saves of ... not
+//! shown` already accounts for it. Such stores are dropped before alias
+//! analysis, with their origins merged onto the next kept line; the slot
+//! then behaves as unwritten, so a read with no other store stays as
+//! printed.
+//!
 //! A slot written exactly once aliases every later read that lies in the
 //! store's own block or in a block nested inside it: the single store
 //! dominates the read even across loops and branches, as long as no jump
@@ -37,6 +47,11 @@ use super::SourceLine;
 /// Rewrite dominating stack-slot reloads to the stored local. Returns the
 /// number of lines changed.
 pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
+    let removed = suppress_prologue_saves(lines);
+    removed + rewrite_spill_aliases(lines)
+}
+
+fn rewrite_spill_aliases(lines: &mut Vec<SourceLine>) -> usize {
     let mut meta: Vec<LineMeta> = Vec::with_capacity(lines.len());
     let mut stores: Vec<SlotStore> = Vec::new();
     let mut depth = 0i32;
@@ -184,6 +199,227 @@ pub fn rewrite_spill_reads(lines: &mut Vec<SourceLine>) -> usize {
         }
     }
     changed
+}
+
+/// Drop stack stores of a bare callee-saved register at the very start of
+/// the function body (entry depth, before the first statement that is not
+/// a declaration). Such stores are prologue register saves, already
+/// accounted for by the header's `saves of ... not shown`. Their tokens'
+/// origins move onto the next kept line so provenance stays complete.
+/// Returns the number of lines dropped.
+fn suppress_prologue_saves(lines: &mut Vec<SourceLine>) -> usize {
+    // Entry scope: inside the function header when one is printed,
+    // otherwise the top level of the table.
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut entry_depth = 0i32;
+    let mut has_header = false;
+    for (index, line) in lines.iter().enumerate() {
+        let text = line.text.as_str();
+        let trimmed = text.trim();
+        let (opens, closes) = brace_delta(text);
+        if depth == 0 && is_function_header_line(trimmed) {
+            start = index + 1;
+            entry_depth = (opens - closes).max(0);
+            has_header = true;
+            break;
+        }
+        depth = (depth + opens - closes).max(0);
+    }
+    let mut dropped = vec![false; lines.len()];
+    let mut scan_depth = entry_depth;
+    let mut index = start;
+    while index < lines.len() {
+        let text = lines[index].text.as_str();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            index += 1;
+            continue;
+        }
+        let (opens, closes) = brace_delta(text);
+        let before = scan_depth;
+        scan_depth = (scan_depth + opens - closes).max(0);
+        if before == entry_depth && is_prologue_register_save(trimmed, has_header) {
+            dropped[index] = true;
+            index += 1;
+            continue;
+        }
+        if opens + closes > 0 || !is_declaration_line(trimmed) {
+            break;
+        }
+        index += 1;
+    }
+    let dropped_count = dropped.iter().filter(|&&flag| flag).count();
+    if dropped_count == 0 {
+        return 0;
+    }
+    // Carry the dropped lines' origins onto the next kept line (or the last
+    // kept line when the function ends): zero-length tokens, so every
+    // instruction the dropped line cited stays cited.
+    let mut pending: Vec<Token> = Vec::new();
+    let mut kept: Vec<SourceLine> = Vec::with_capacity(lines.len() - dropped_count);
+    for (index, mut line) in std::mem::take(lines).into_iter().enumerate() {
+        if dropped[index] {
+            for token in &line.tokens {
+                if token.origin == 0 || pending.iter().any(|held| held.origin == token.origin) {
+                    continue;
+                }
+                pending.push(Token {
+                    start: 0,
+                    len: 0,
+                    kind: TokenKind::Unknown,
+                    origin: token.origin,
+                    basis: token.basis,
+                    origin_truncated: token.origin_truncated,
+                    entity: None,
+                    assumption: None,
+                });
+            }
+            continue;
+        }
+        if !pending.is_empty() {
+            let mut merged = std::mem::take(&mut pending);
+            merged.append(&mut line.tokens);
+            line.tokens = merged;
+        }
+        kept.push(line);
+    }
+    if !pending.is_empty()
+        && let Some(target) = kept.last_mut()
+    {
+        let at = target.text.len() as u32;
+        for mut token in pending {
+            token.start = at;
+            target.tokens.push(token);
+        }
+    }
+    *lines = kept;
+    dropped_count
+}
+
+/// Whether `trimmed` is a function definition line (`T Name(params) {`,
+/// `func Name() {`) rather than a branch, block or type preamble.
+fn is_function_header_line(trimmed: &str) -> bool {
+    if !trimmed.ends_with('{') || !trimmed.contains('(') || !trimmed.contains(')') {
+        return false;
+    }
+    let head = trimmed.trim_end_matches('{').trim_end();
+    let core = head.trim_start_matches(['}', ' ', '\t']);
+    let word = first_word(core);
+    !matches!(
+        word,
+        "if" | "else"
+            | "while"
+            | "for"
+            | "switch"
+            | "do"
+            | "case"
+            | "struct"
+            | "union"
+            | "enum"
+            | "catch"
+    )
+}
+
+/// `(sp - 0x70).pointee = x20`, `(sp - 0x70).pointee = v9` (an AArch64
+/// SIMD save printed as `vN`) or `*(uint64_t*)(rsp - 0x20) = rbx`: an
+/// entry stack-slot store of a bare callee-saved register. The `v8`..`v15`
+/// vector register names are only read that way on AArch64 `sp` slots
+/// inside a printed function header; without a header (or on `rsp` slots)
+/// they are ordinary locals.
+fn is_prologue_register_save(trimmed: &str, has_header: bool) -> bool {
+    let body = trimmed.trim_end_matches(';').trim_end();
+    let Some((lhs, rhs)) = body.split_once(" = ") else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    let slot = parse_slot_store(lhs).or_else(|| parse_pointee_slot(lhs));
+    let Some(slot) = slot else {
+        return false;
+    };
+    let rhs = rhs.trim();
+    if is_callee_saved_register(rhs) {
+        return true;
+    }
+    has_header && is_vector_register(rhs) && normalize_slot(&slot).starts_with("sp-")
+}
+
+/// `(sp - 0x70).pointee` → the slot text `sp - 0x70`.
+fn parse_pointee_slot(lhs: &str) -> Option<String> {
+    let inner = lhs.strip_suffix(".pointee")?.trim();
+    let inner = inner.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let (base, offset) = inner.rsplit_once("- ")?;
+    if !is_stack_base(base.trim()) || !is_hex_offset(offset.trim()) {
+        return None;
+    }
+    Some(inner.to_owned())
+}
+
+/// A bare callee-saved register name: storing its entry value into the
+/// frame is a prologue save, not a Swift statement.
+fn is_callee_saved_register(text: &str) -> bool {
+    matches!(
+        text,
+        "x19" | "x20"
+            | "x21"
+            | "x22"
+            | "x23"
+            | "x24"
+            | "x25"
+            | "x26"
+            | "x27"
+            | "x28"
+            | "x29"
+            | "x30"
+            | "rbx"
+            | "rbp"
+            | "r12"
+            | "r13"
+            | "r14"
+            | "r15"
+    )
+}
+
+/// The AArch64 SIMD registers the ABI preserves (`v8`..`v15`), which the
+/// emitter's spelling collides with `vN` locals outside a function body.
+fn is_vector_register(text: &str) -> bool {
+    matches!(
+        text,
+        "v8" | "v9" | "v10" | "v11" | "v12" | "v13" | "v14" | "v15"
+    )
+}
+
+/// Whether `trimmed` is a declaration that can precede the first statement
+/// of a function body: an uninitialized Swift `var`, a C declaration, an
+/// `extern` declaration or a struct preamble line. An initialized
+/// declaration or assignment is a statement.
+fn is_declaration_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("var ") {
+        return !trimmed.contains(" = ");
+    }
+    if trimmed.starts_with("let ") {
+        return false;
+    }
+    if trimmed.starts_with("extern ") {
+        return true;
+    }
+    if trimmed.starts_with("struct ")
+        || trimmed.starts_with("union ")
+        || trimmed.starts_with("enum ")
+    {
+        return true;
+    }
+    if !trimmed.ends_with(';') || trimmed.contains(" = ") {
+        return false;
+    }
+    let word = first_word(trimmed);
+    word.ends_with("_t")
+        || matches!(
+            word,
+            "void" | "int" | "char" | "short" | "long" | "float" | "double" | "bool"
+                | "unsigned" | "signed" | "const" | "volatile" | "static" | "struct" | "union"
+                | "enum"
+        )
 }
 
 /// Whether the sole store of a slot dominates a read on line `index`.

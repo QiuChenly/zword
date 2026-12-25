@@ -546,3 +546,229 @@ fn jump_before_store_and_writes_between_keep_nested_reads() {
         "    uint64_t v3 = *(uint64_t*)(rsp - 0x48);"
     );
 }
+
+#[test]
+fn entry_prologue_callee_save_stores_are_dropped_with_origins_kept() {
+    // AArch64 prologue save of a callee-saved register in the entry block
+    // before the first statement: dropped, its origin carried onto the next
+    // kept line. Two dropped lines with distinct origins both survive.
+    let mut origins = OriginTable::new();
+    let mut arm = vec![
+        line_with(&mut origins, "func buildPanel() {", 10),
+        line_with(&mut origins, "    var v117, v118: UInt64", 11),
+        line_with(&mut origins, "    *(uint64_t*)(sp - 0x70) = x20;", 12),
+        line_with(&mut origins, "    (sp - 0x68).pointee = x19", 13),
+        line_with(&mut origins, "    let v1 = Swift.getObjectType(self)", 14),
+        line_with(&mut origins, "}", 15),
+    ];
+    let first = origins.single(12);
+    let second = origins.single(13);
+    assert_ne!(first, second);
+    assert_eq!(rewrite_spill_reads(&mut arm), 2);
+    assert_eq!(
+        arm.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec![
+            "func buildPanel() {",
+            "    var v117, v118: UInt64",
+            "    let v1 = Swift.getObjectType(self)",
+            "}",
+        ]
+    );
+    // Both dropped origins survive as tokens of the next kept line.
+    let origins: Vec<u32> = arm[2].tokens.iter().map(|token| token.origin).collect();
+    assert!(origins.contains(&first), "{origins:?}");
+    assert!(origins.contains(&second), "{origins:?}");
+}
+
+/// A line whose token origin comes from a shared table, so different lines
+/// can carry distinct origin ids.
+fn line_with(origins: &mut OriginTable, text: &str, origin: u32) -> SourceLine {
+    let id = origins.single(origin);
+    let mut source = line(text, origin);
+    source.tokens[0].origin = id;
+    source
+}
+
+#[test]
+fn arm64_vector_register_entry_saves_are_dropped_inside_a_header_only() {
+    // The AArch64 SIMD callee-saved roots `v8`..`v15` print as `vN`. At the
+    // start of a function body on `sp` slots they are prologue saves, not
+    // locals even though later locals reuse the same names.
+    let mut arm = vec![
+        line("func buildPanel() {", 1),
+        line("    var v117, v118: UInt64", 2),
+        line("    (sp - 0x70).pointee = v9", 3),
+        line("    (sp - 0x68).pointee = v8", 4),
+        line("    let v1 = Swift.getObjectType(self)", 5),
+        line("    let v8 = v7", 6),
+        line("    let v9 = self.modeControl", 7),
+        line("}", 8),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut arm), 2);
+    assert_eq!(
+        arm.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec![
+            "func buildPanel() {",
+            "    var v117, v118: UInt64",
+            "    let v1 = Swift.getObjectType(self)",
+            "    let v8 = v7",
+            "    let v9 = self.modeControl",
+            "}",
+        ]
+    );
+    // A later local store to the same slot still aliases its read.
+    let mut with_read = vec![
+        line("func buildPanel() {", 1),
+        line("    (sp - 0x70).pointee = v9", 2),
+        line("    let v8 = v7", 3),
+        line("    *(uint64_t*)(sp - 0x70) = v8;", 4),
+        line("    let v10 = *(uint64_t*)(sp - 0x70);", 5),
+        line("}", 6),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut with_read), 2);
+    // The `v9` prologue save is gone; the local `v8` store aliases v10.
+    assert_eq!(
+        with_read.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec![
+            "func buildPanel() {",
+            "    let v8 = v7",
+            "    *(uint64_t*)(sp - 0x70) = v8;",
+            "    let v10 = v8;",
+            "}",
+        ]
+    );
+
+    // Without a header, `v9` on an `sp` slot is a plain local: existing
+    // table-driven alias tests rely on it and it is not dropped.
+    let mut no_header = vec![
+        line("*(uint64_t*)(sp - 0x70) = v9;", 1),
+        line("uint64_t v10 = *(uint64_t*)(sp - 0x70);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut no_header), 1);
+    assert_eq!(no_header[0].text, "*(uint64_t*)(sp - 0x70) = v9;");
+    assert_eq!(no_header[1].text, "uint64_t v10 = v9;");
+    // On an `rsp` slot inside a header, a `v8` store is still a plain local.
+    let mut rsp_local = vec![
+        line("uint64_t sub_1000(uint64_t rdi) {", 1),
+        line("    *(uint64_t*)(rsp - 0x20) = v8;", 2),
+        line("    uint64_t v9 = *(uint64_t*)(rsp - 0x20);", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut rsp_local), 1);
+    assert_eq!(rsp_local[2].text, "    uint64_t v9 = v8;");
+}
+
+#[test]
+fn prologue_save_detection_covers_x64_and_spacing_and_stops_at_the_first_statement() {
+    // x86_64 `*(uint64_t*)(rsp - 0x20) = rbx` and the `.pointee` form.
+    let mut x64 = vec![
+        line("uint64_t sub_1000(uint64_t rdi) {", 1),
+        line("    *(uint64_t*)(rsp - 0x20) = rbx;", 2),
+        line("    *(uint64_t *)(rsp - 0x18) = r12;", 3),
+        line("    uint64_t v1 = add(rdi, 1);", 4),
+        line("    *(uint64_t*)(rsp - 0x10) = r13;", 5),
+        line("}", 6),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut x64), 2);
+    assert_eq!(x64[1].text, "    uint64_t v1 = add(rdi, 1);");
+    // The store after the first statement is kept as printed.
+    assert_eq!(x64[2].text, "    *(uint64_t*)(rsp - 0x10) = r13;");
+
+    // An initialized declaration (`let v7 = ...`) is already a statement:
+    // a register store after it is not an entry save.
+    let mut after_let = vec![
+        line("func buildPanel() {", 1),
+        line("    let v7 = NSGridView.self", 2),
+        line("    (sp - 0x70).pointee = x20", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut after_let), 0);
+
+    // No function header: the top-level table is the entry scope.
+    let mut bare = vec![
+        line("(sp - 0x50).pointee = x22", 1),
+        line("let v1 = Self.run()", 2),
+        line("(sp - 0x48).pointee = x23", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut bare), 1);
+    assert_eq!(
+        bare.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec!["let v1 = Self.run()", "(sp - 0x48).pointee = x23"]
+    );
+
+    // A non-callee-saved register (self `x20`? no: `x0`) or a non-register
+    // value at entry stays as printed.
+    let mut others = vec![
+        line("func buildPanel() {", 1),
+        line("    (sp - 0x70).pointee = x0", 2),
+        line("    (sp - 0x68).pointee = v9", 3),
+        line("    *(uint64_t*)(sp - 0x60) = (uint64_t)0x1000", 4),
+        line("}", 5),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut others), 0);
+    assert_eq!(others.len(), 5);
+}
+
+#[test]
+fn dropped_prologue_save_leaves_no_slot_for_alias_and_keeps_later_read() {
+    // The only store of the slot was the dropped prologue save: a later
+    // read of that slot has no stored local and stays as printed.
+    let mut read_only = vec![
+        line("func buildPanel() {", 1),
+        line("    (sp - 0x70).pointee = x20", 2),
+        line("    let v9 = (sp - 0x70).pointee", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut read_only), 1);
+    assert_eq!(
+        read_only.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec![
+            "func buildPanel() {",
+            "    let v9 = (sp - 0x70).pointee",
+            "}",
+        ]
+    );
+
+    // A local store later in the same slot still aliases its read.
+    let mut later_store = vec![
+        line("func buildPanel() {", 1),
+        line("    (sp - 0x70).pointee = x20", 2),
+        line("    let v9 = self.modeControl", 3),
+        line("    *(uint64_t*)(sp - 0x70) = v9;", 4),
+        line("    let v10 = *(uint64_t*)(sp - 0x70);", 5),
+        line("}", 6),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut later_store), 2);
+    assert_eq!(
+        later_store.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec![
+            "func buildPanel() {",
+            "    let v9 = self.modeControl",
+            "    *(uint64_t*)(sp - 0x70) = v9;",
+            "    let v10 = v9;",
+            "}",
+        ]
+    );
+
+    // An entry-block spill read (`let v2 = (sp - 0x70).pointee`) is not a
+    // store: it is kept and does not carry the dropped origin twice.
+    let mut origins = OriginTable::new();
+    let mut read_then_save = vec![
+        line_with(&mut origins, "func buildPanel() {", 1),
+        line_with(&mut origins, "    *(uint64_t*)(sp - 0x70) = x22;", 2),
+        line_with(&mut origins, "    uint64_t v2 = *(uint64_t*)(sp - 0x70);", 3),
+    ];
+    let dropped = origins.single(2);
+    assert_eq!(rewrite_spill_reads(&mut read_then_save), 1);
+    assert_eq!(
+        read_then_save[1].text,
+        "    uint64_t v2 = *(uint64_t*)(sp - 0x70);"
+    );
+    assert!(
+        read_then_save[1]
+            .tokens
+            .iter()
+            .any(|token| token.origin == dropped)
+    );
+}
+
