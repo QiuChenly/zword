@@ -8,19 +8,22 @@
 //! base and the width in bytes (`rsp-0x68`/8, `sp-0xb0`/16); neighbouring
 //! words do not overlap. A pointer-typed dereference
 //! (`*(uint64_t **)(rsp - 0x60)`, a stored pointer read back) has the
-//! pointer width (8 bytes) rather than the base type's width. A stored
-//! value may be spelled by a plain local
+//! pointer width (8 bytes) rather than the base type's width; the source
+//! layer's `.pointee` spelling (`(rsp - 0x98).pointee`, read or store) is
+//! the same 8-byte slot. A stored value may be spelled by a plain local
 //! (`vN`), a bare entry register (`x0`, `rdi`, `r13`, `x20`; every register
 //! name denotes its entry value and never changes), a width-matching cast
-//! of one (`(uint64_t)v10`), or a side-effect-free expression: identifier
+//! of one (`(uint64_t)v10`), a load through a symbol's address
+//! (`*(uint64_t*)&Symbol`, emitter comments stripped), or a
+//! side-effect-free expression: identifier
 //! or member chains, integer constants, width-matching casts,
 //! pointer-arithmetic dereferences (`*(uint64_t*)(v1 - 8)`), arithmetic,
 //! bitwise, comparison and logical operators, nested parentheses and
-//! conditionals, with no calls, assignments, arrays, address-of or
-//! stack-slot dereferences. The store is used only when none of its locals
-//! is assigned again as a plain statement and the store is unconditional
-//! (not the brace-less body of a control line). Chained stores (`a = b = v`)
-//! register every slot target on the line.
+//! conditionals, with no calls, assignments, arrays, address-of of a local
+//! or stack-slot dereferences. The store is used only when none of its
+//! locals is assigned again as a plain statement and the store is
+//! unconditional (not the brace-less body of a control line). Chained
+//! stores (`a = b = v`) register every slot target on the line.
 //!
 //! A read resolves to the latest preceding store of the same slot and width
 //! whose enclosing brace blocks are a prefix of the read's (the store
@@ -710,15 +713,15 @@ struct StoreTarget {
     width: u8,
 }
 
-/// `*(uint64_t*)(rsp - 0x68) = rhs;` and slot store chains
-/// (`*(uint64_t*)(rsp - 0xa8) = *(uint64_t*)(rsp - 0x38) = v5;`) → every
-/// slot target on the line, the shared stored value and the byte offset
-/// where the final value expression starts.
+/// `*(uint64_t*)(rsp - 0x68) = rhs;`, `(rsp - 0x98).pointee = rhs` and slot
+/// store chains (`*(uint64_t*)(rsp - 0xa8) = *(uint64_t*)(rsp - 0x38) = v5;`)
+/// → every slot target on the line, the shared stored value and the byte
+/// offset where the final value expression starts.
 fn parse_store_line(text: &str) -> Option<StoreParts> {
     let lead = text.len() - text.trim_start().len();
     let trimmed = text[lead..].trim_end();
     let body = trimmed.trim_end_matches(';').trim_end();
-    let first = parse_slot_deref(body)?;
+    let first = parse_store_target(body)?;
     let mut pos = first.len + assignment_rhs_start(&body[first.len..])?;
     let mut targets = vec![StoreTarget {
         key: first.key,
@@ -726,7 +729,7 @@ fn parse_store_line(text: &str) -> Option<StoreParts> {
         start: first.start,
         width: first.width,
     }];
-    while let Some(next) = parse_slot_deref(&body[pos..]) {
+    while let Some(next) = parse_store_target(&body[pos..]) {
         let Some(rel) = assignment_rhs_start(&body[pos + next.len..]) else {
             break;
         };
@@ -752,6 +755,12 @@ fn parse_store_line(text: &str) -> Option<StoreParts> {
     })
 }
 
+/// A slot store target in either emitter spelling: `*(uint64_t*)(slot)` or
+/// `(slot).pointee`.
+fn parse_store_target(text: &str) -> Option<ParsedDeref> {
+    parse_slot_deref(text).or_else(|| parse_slot_pointee(text))
+}
+
 /// Byte offset just after an assignment operator (`=`, not `==`) following
 /// a slot dereference; `None` when the dereference is read rather than
 /// assigned.
@@ -771,15 +780,99 @@ fn assignment_rhs_start(text: &str) -> Option<usize> {
     Some(pos)
 }
 
+/// `*(uint64_t*)&symbol` — a load through the address of a symbol or global
+/// variable: the value stored at that symbol. Emitter comments (for example
+/// a symbol address note such as `/* 0x10002000, import pointer */`) are
+/// stripped before this check. The Swift source layer spells the same value
+/// by the symbol's name.
+fn deref_address_value(text: &str, width: u8) -> Option<StoredValue> {
+    let rest = text.strip_prefix("*(uint")?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let ty_width = match &rest[..digits_len] {
+        "128" => 16,
+        "64" => 8,
+        "32" => 4,
+        "16" => 2,
+        "8" => 1,
+        _ => return None,
+    };
+    if ty_width != width {
+        return None;
+    }
+    let after_type = rest[digits_len..].strip_prefix("_t")?;
+    let after_cast = after_type
+        .strip_prefix("*)")
+        .or_else(|| after_type.strip_prefix(" *)"))?;
+    let chain = after_cast.trim_start().strip_prefix('&')?.trim_start();
+    if !is_symbol_chain(chain) {
+        return None;
+    }
+    // A chain starting with a plain local name is the local's address; its
+    // reassignment defeats the alias. A symbol or global name is fixed.
+    let first = chain
+        .split(['.', '-', '>'])
+        .next()
+        .unwrap_or(chain);
+    let names = if is_plain_local(first) {
+        vec![first.to_owned()]
+    } else {
+        Vec::new()
+    };
+    Some(StoredValue {
+        text: text.to_owned(),
+        names,
+    })
+}
+
+/// Whether `text` is a plain symbol or member chain (`g_1000`, `A.B`,
+/// `a->b`): identifiers joined by `.` or `->`, starting with an identifier.
+fn is_symbol_chain(text: &str) -> bool {
+    if text.is_empty() || text.len() > 256 {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut expect_ident = true;
+    while index < bytes.len() {
+        if expect_ident {
+            let first = bytes[index];
+            if !(first.is_ascii_alphabetic() || first == b'_') {
+                return false;
+            }
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            expect_ident = false;
+            continue;
+        }
+        if bytes[index] == b'.' {
+            index += 1;
+            expect_ident = true;
+        } else if bytes[index..].starts_with(b"->") {
+            index += 2;
+            expect_ident = true;
+        } else {
+            return false;
+        }
+    }
+    !expect_ident
+}
+
 /// The value a slot store may be spelled by: a plain local, a bare entry
 /// register (every register name denotes its entry value and never
-/// changes), a width-matching cast of either (`(uint64_t)v10`), or a safe
+/// changes), a width-matching cast of either (`(uint64_t)v10`), a load
+/// through the address of a symbol (`*(uint64_t*)&symbol`), or a safe
 /// side-effect-free expression (identifier/member chain, arithmetic with
 /// identifiers and integer constants, width-matching cast, or a dereference
 /// of such an expression) whose mentioned locals are tracked so a later
-/// reassignment still defeats the alias.
+/// reassignment still defeats the alias. Emitter comments (`/* ... */`) are
+/// stripped from the right side before the check.
 fn stored_value(text: &str, width: u8) -> Option<StoredValue> {
-    let text = text.trim();
+    let stripped = strip_c_comments(text);
+    let text = stripped.trim();
     if text.is_empty() {
         return None;
     }
@@ -806,6 +899,9 @@ fn stored_value(text: &str, width: u8) -> Option<StoredValue> {
                 names: vec![inner.to_owned()],
             });
         }
+    }
+    if let Some(value) = deref_address_value(text, width) {
+        return Some(value);
     }
     let (replacement, names) = safe_expression(text, width)?;
     Some(StoredValue {
@@ -1294,14 +1390,32 @@ struct CompactWrite {
 
 /// Every stack-slot assignment in a whitespace-free line, including chained
 /// targets, one-line conditional bodies the store parser does not see as a
-/// standalone store line, and widths other than `uint64_t`. A comparison
-/// (`==`) or a plain read of the slot is not an assignment.
+/// standalone store line, widths other than `uint64_t`, and the source
+/// layer's `(slot).pointee = ...` spelling. A comparison (`==`) or a plain
+/// read of the slot is not an assignment.
 fn compact_slot_writes(compact: &str) -> Vec<CompactWrite> {
     let mut out = Vec::new();
     let mut search = 0usize;
     while let Some(offset) = compact[search..].find("*(uint") {
         let start = search + offset;
         if let Some(deref) = parse_slot_deref(&compact[start..]) {
+            let after = start + deref.len;
+            if is_assignment_after(&compact[after..]) {
+                out.push(CompactWrite {
+                    base: deref.base,
+                    start: deref.start,
+                    width: deref.width,
+                });
+            }
+            search = after;
+        } else {
+            search = start + 1;
+        }
+    }
+    let mut search = 0usize;
+    while let Some(offset) = compact[search..].find('(') {
+        let start = search + offset;
+        if let Some(deref) = parse_slot_pointee(&compact[start..]) {
             let after = start + deref.len;
             if is_assignment_after(&compact[after..]) {
                 out.push(CompactWrite {
@@ -1595,6 +1709,29 @@ struct ParsedSlot {
     start: i128,
 }
 
+/// A stack-slot read in the source layer's spelling `(rsp - 0x98).pointee`
+/// or `(sp - 0xb0).pointee` at the start of `text`: the slot key and base,
+/// the default 8-byte width and the bytes consumed. A pointer cast ahead of
+/// the group (`(uint64_t *)(slot)`) is not a slot read in this spelling.
+fn parse_slot_pointee(text: &str) -> Option<ParsedDeref> {
+    let rest = text.strip_prefix('(')?.trim_start();
+    if !(rest.starts_with("rsp") || rest.starts_with("sp")) {
+        return None;
+    }
+    let close = super_matching_close(text)?;
+    let inner = text[1..close - 1].trim();
+    let parsed = parse_slot_inner(inner)?;
+    text[close..].strip_prefix(".pointee")?;
+    Some(ParsedDeref {
+        slot: parsed.inner,
+        key: parsed.key,
+        base: parsed.base,
+        start: parsed.start,
+        width: POINTER_WIDTH,
+        len: close + ".pointee".len(),
+    })
+}
+
 /// `sp - 0x70` / `rsp-0x68` → trimmed text, whitespace-free key, stack base
 /// and negative byte offset.
 fn parse_slot_inner(inner: &str) -> Option<ParsedSlot> {
@@ -1655,7 +1792,9 @@ fn is_plain_local(text: &str) -> bool {
 }
 
 /// Find reads of the slot `key` at `width` in `text` and push
-/// `(start, end, value)`.
+/// `(start, end, value)`. Both the C-emitter spelling
+/// (`*(uint64_t*)(rsp - 0x68)`) and the source layer's `.pointee` spelling
+/// (`(rsp - 0x68).pointee`) are recognized.
 fn collect_reads(
     text: &str,
     key: &str,
@@ -1667,6 +1806,18 @@ fn collect_reads(
     while let Some(offset) = text[search..].find("*(uint") {
         let start = search + offset;
         if let Some(deref) = parse_slot_deref(&text[start..]) {
+            if deref.key == key && deref.width == width {
+                out.push((start, start + deref.len, value.to_owned()));
+            }
+            search = start + deref.len;
+        } else {
+            search = start + 1;
+        }
+    }
+    let mut search = 0usize;
+    while let Some(offset) = text[search..].find('(') {
+        let start = search + offset;
+        if let Some(deref) = parse_slot_pointee(&text[start..]) {
             if deref.key == key && deref.width == width {
                 out.push((start, start + deref.len, value.to_owned()));
             }

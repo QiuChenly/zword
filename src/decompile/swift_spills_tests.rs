@@ -724,31 +724,45 @@ fn prologue_save_detection_covers_x64_and_spacing_and_stops_at_the_first_stateme
     );
 
     // An initialized declaration (`let v7 = ...`) is already a statement:
-    // a register store after it is not an entry save, and the `.pointee`
-    // spelling is not a slot store the dead-store pass drops.
+    // a register store after it is not an entry save, and it is not dropped
+    // as a prologue save: a later read still aliases to its stored value.
     let mut after_let = vec![
         line("func buildPanel() {", 1),
         line("    let v7 = NSGridView.self", 2),
         line("    (sp - 0x70).pointee = x20", 3),
-        line("}", 4),
+        line("    let v8 = (sp - 0x70).pointee", 4),
+        line("}", 5),
     ];
-    assert_eq!(rewrite_spill_reads(&mut after_let), 0);
+    assert_eq!(rewrite_spill_reads(&mut after_let), 2);
+    assert_eq!(
+        after_let
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "func buildPanel() {",
+            "    let v7 = NSGridView.self",
+            "    let v8 = x20",
+            "}",
+        ]
+    );
 
-    // No function header: the top-level table is the entry scope.
+    // No function header: the top-level table is the entry scope. Both
+    // stores are pure and never read, so both are dropped as dead; the
+    // entry save before any statement is a prologue save.
     let mut bare = vec![
         line("(sp - 0x50).pointee = x22", 1),
         line("let v1 = Self.run()", 2),
         line("(sp - 0x48).pointee = x23", 3),
     ];
-    assert_eq!(rewrite_spill_reads(&mut bare), 1);
+    assert_eq!(rewrite_spill_reads(&mut bare), 2);
     assert_eq!(
         bare.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
-        vec!["let v1 = Self.run()", "(sp - 0x48).pointee = x23"]
+        vec!["let v1 = Self.run()"]
     );
 
     // A non-callee-saved register (`x0`) or a non-register value at entry is
-    // not a prologue save; a pure `*(uint64_t*)` store nothing reads is
-    // dropped as dead, while the `.pointee` spellings are left as printed.
+    // not a prologue save; pure stores nothing reads are dropped as dead.
     let mut others = vec![
         line("func buildPanel() {", 1),
         line("    (sp - 0x70).pointee = x0", 2),
@@ -756,24 +770,41 @@ fn prologue_save_detection_covers_x64_and_spacing_and_stops_at_the_first_stateme
         line("    *(uint64_t*)(sp - 0x60) = (uint64_t)0x1000", 4),
         line("}", 5),
     ];
-    assert_eq!(rewrite_spill_reads(&mut others), 1);
-    assert_eq!(others.len(), 4);
-    assert_eq!(others[3].text, "}");
+    assert_eq!(rewrite_spill_reads(&mut others), 3);
+    assert_eq!(
+        others.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec!["func buildPanel() {", "}"]
+    );
 }
 
 #[test]
 fn dropped_prologue_save_leaves_no_slot_for_alias_and_keeps_later_read() {
-    // The only store of the slot was the dropped prologue save: a later
-    // read of that slot has no stored local and stays as printed.
+    // The only store of the slot was the dropped self-register save: a later
+    // read of that slot resolves to the register (the `x20` save is dropped,
+    // the read is the register's entry value).
     let mut read_only = vec![
         line("func buildPanel() {", 1),
         line("    (sp - 0x70).pointee = x20", 2),
         line("    let v9 = (sp - 0x70).pointee", 3),
         line("}", 4),
     ];
-    assert_eq!(rewrite_spill_reads(&mut read_only), 1);
+    assert_eq!(rewrite_spill_reads(&mut read_only), 2);
     assert_eq!(
         read_only.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        vec!["func buildPanel() {", "    let v9 = x20", "}"]
+    );
+
+    // A dropped non-self callee-saved save leaves no stored local: the read
+    // stays as printed.
+    let mut other_save = vec![
+        line("func buildPanel() {", 1),
+        line("    (sp - 0x70).pointee = x22", 2),
+        line("    let v9 = (sp - 0x70).pointee", 3),
+        line("}", 4),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut other_save), 1);
+    assert_eq!(
+        other_save.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
         vec![
             "func buildPanel() {",
             "    let v9 = (sp - 0x70).pointee",
@@ -1676,4 +1707,95 @@ fn pointer_typed_slot_derefs_alias_pointer_width_stores() {
         intervening[2].text,
         "uint64_t v3 = *(uint64_t*)(rsp - 0x68);"
     );
+}
+
+#[test]
+fn pointee_spelling_aliases_and_symbol_address_stores_keep_comments() {
+    // The source layer's `.pointee` spelling: the store and the read of the
+    // same slot alias, including a lane label or a cast around the read.
+    let mut pointee = vec![
+        line("    (rsp - 0x98).pointee = NSFontWeightMedium", 1),
+        line(
+            "    let v24 = NSFont.system(fontOfSize: 13.0, weight: /*double*/ (rsp - 0x98).pointee)",
+            2,
+        ),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut pointee), 2);
+    assert_eq!(pointee.len(), 1);
+    assert_eq!(
+        pointee[0].text,
+        "    let v24 = NSFont.system(fontOfSize: 13.0, weight: /*double*/ NSFontWeightMedium)"
+    );
+
+    // A read inside a cast or a ternary resolves the same way.
+    let mut ternary = vec![
+        line("    (rsp - 0x98).pointee = v3", 1),
+        line(
+            "    let v4 = (v1 != 0) ? (uint64_t)(rsp - 0x98).pointee : 0",
+            2,
+        ),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut ternary), 2);
+    assert_eq!(ternary.len(), 1);
+    assert_eq!(ternary[0].text, "    let v4 = (v1 != 0) ? (uint64_t)v3 : 0");
+
+    // A later `.pointee` store to the same slot is an intervening write: the
+    // earlier store no longer supplies the read, and both now-dead stores are
+    // dropped.
+    let mut rewrite = vec![
+        line("    (rsp - 0x98).pointee = v1", 1),
+        line("    (rsp - 0x98).pointee = v2", 2),
+        line("    let v5 = (rsp - 0x98).pointee", 3),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut rewrite), 3);
+    assert_eq!(rewrite.len(), 1);
+    assert_eq!(rewrite[0].text, "    let v5 = v2");
+
+    // A `.pointee` store that is never read is pure and dead, dropped with
+    // its origins kept.
+    let mut origins = OriginTable::new();
+    let mut dead = vec![
+        line_with(&mut origins, "    (rsp - 0x98).pointee = v3", 2),
+        line_with(&mut origins, "    let v4 = self.modeControl", 3),
+    ];
+    let dropped = origins.single(2);
+    assert_eq!(rewrite_spill_reads(&mut dead), 1);
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].text, "    let v4 = self.modeControl");
+    assert!(dead[0].tokens.iter().any(|token| token.origin == dropped));
+
+    // A load through a symbol's address (`*(uint64_t*)&Symbol`, with the
+    // emitter's import-pointer comment) stores that symbol's value; a read
+    // of the slot substitutes the address-dereference expression, which the
+    // source layer renders as the symbol itself.
+    let mut symbol = vec![
+        line(
+            "    *(uint64_t*)(rsp - 0x98) = *(uint64_t*)&NSFontWeightMedium /* 0x10002000, import pointer */;",
+            1,
+        ),
+        line(
+            "    let v24 = NSFont.system(fontOfSize: 13.0, weight: /*double*/ *(uint64_t*)(rsp - 0x98))",
+            2,
+        ),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut symbol), 2);
+    assert_eq!(symbol.len(), 1);
+    assert_eq!(
+        symbol[0].text,
+        "    let v24 = NSFont.system(fontOfSize: 13.0, weight: /*double*/ *(uint64_t*)&NSFontWeightMedium)"
+    );
+
+    // A mismatched width does not alias: a 32-bit load of a 64-bit slot.
+    let mut mismatch = vec![
+        line("    *(uint64_t*)(rsp - 0x68) = *(uint64_t*)&symbol", 1),
+        line("    uint64_t v3 = *(uint32_t*)(rsp - 0x68);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut mismatch), 0);
+
+    // A call result is not a symbol address: the store stays unaliased.
+    let mut call = vec![
+        line("    *(uint64_t*)(rsp - 0x68) = *(uint64_t*)&f()", 1),
+        line("    uint64_t v3 = *(uint64_t*)(rsp - 0x68);", 2),
+    ];
+    assert_eq!(rewrite_spill_reads(&mut call), 0);
 }
