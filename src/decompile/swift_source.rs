@@ -4084,14 +4084,6 @@ fn wrap_float_ternary(operand: &str) -> Option<String> {
     if is_hex_u64_literal(trimmed) {
         return Some(format!("{prefix}Double(bitPattern: {trimmed}){trailing}"));
     }
-    if let Some(inner) = trimmed.strip_prefix("UInt64(")
-        && trimmed.ends_with(')')
-        && matching_close(&trimmed[6..]) == Some(trimmed.len() - 6)
-        && has_double_bit_pattern(inner)
-    {
-        let wrapped = wrap_float_ternary(inner)?;
-        return Some(format!("{prefix}{wrapped}{trailing}"));
-    }
     // Find the top-level `?` and `:` of a conditional.
     let bytes = trimmed.as_bytes();
     let mut depth = 0i32;
