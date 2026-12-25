@@ -1208,3 +1208,168 @@ fn dereference_of_address_cancels() {
         "(&someSymbol).pointee"
     );
 }
+
+#[test]
+fn double_hex_ternary_branches_become_decimal_literals() {
+    // Both branches are wide hex literals decoding to normal doubles:
+    // the conditional selects between two double constants.
+    assert_eq!(
+        swift_expr("(self.isHovered != 0) ? 0x3ff11eb851eb851f : 0x3ff0000000000000"),
+        "(self.isHovered != 0) ? 1.07 : 1.0"
+    );
+    assert_eq!(
+        swift_expr("self.isHovered != 0 ? 0x3ff11eb851eb851f : 0x3ff0000000000000"),
+        "self.isHovered != 0 ? 1.07 : 1.0"
+    );
+    assert_eq!(
+        swift_expr("v2.pointee == 1 ? 0x3ff051eb851eb852 : 0x3feeb851eb851eb8"),
+        "v2.pointee == 1 ? 1.02 : 0.96"
+    );
+    assert_eq!(
+        swift_expr("cond ? 0xbfe0000000000000 : 0x3fc1eb851eb851ec"),
+        "cond ? -0.5 : 0.14"
+    );
+    // In a larger expression the branches rewrite in place.
+    assert_eq!(
+        swift_expr("foo(cond ? 0x3ff0000000000000 : 0x3fc0000000000000, 1)"),
+        "foo(cond ? 1.0 : 0.125, 1)"
+    );
+    assert_eq!(
+        swift_decl("double v4 = (cond) ? 0x3ff11eb851eb851f : 0x3ff0000000000000;"),
+        "let v4: Double = (cond) ? 1.07 : 1.0"
+    );
+    // A nested conditional: the inner pair converts; the outer else
+    // branch is the nested conditional, not a literal, so the outer pair
+    // stays as written.
+    assert_eq!(
+        swift_expr("a ? 0x3ff0000000000000 : b ? 0x3fc0000000000000 : 0x4000000000000000"),
+        "a ? 0x3ff0000000000000 : b ? 0.125 : 2.0"
+    );
+    assert_eq!(
+        swift_expr("a ? 0x3ff0000000000000 : (b ? 0x3fc0000000000000 : 0x4000000000000000)"),
+        "a ? 0x3ff0000000000000 : (b ? 0.125 : 2.0)"
+    );
+    // The space before each branch follows the original layout.
+    assert_eq!(
+        swift_expr("cond ? 0x3ff0000000000000:0x4000000000000000"),
+        "cond ? 1.0:2.0"
+    );
+}
+
+#[test]
+fn mixed_wide_hex_ternaries_stay_unchanged() {
+    for text in [
+        // A non-finite branch keeps both as written.
+        "cond ? 0x7ff0000000000000 : 0x3ff0000000000000",
+        "cond ? 0x3ff0000000000000 : 0x7ff8000000000000",
+        // One branch is a 32-bit pattern (eight hex digits), a non-hex
+        // expression or a parenthesised literal: the pair is mixed.
+        "cond ? 0x3f800000 : 0x3ff0000000000000",
+        "cond ? 0x3ff0000000000000 : 0x3f800000",
+        "cond ? v4 : 0x3ff0000000000000",
+        "cond ? 0x3ff0000000000000 : mask",
+        "cond ? (0x3ff0000000000000) : 0x3fc0000000000000",
+        "cond ? 0x3ff0000000000000 : 1.0",
+        // A subnormal pattern is an address-derived integer shape.
+        "cond ? 0x0000000100000000 : 0x00007ff600000000",
+        "cond ? 0x100046250 : 0x10003f0e0",
+        "cond ? 0x0000000000000001 : 0x0000000000000002",
+        // Not a conditional operator: `??` is two adjacent tokens of the
+        // operator table only for `??` (not tokenized here), and a leading
+        // `?` has no condition before it.
+        "? 0x3ff0000000000000 : 0x3fc0000000000000",
+    ] {
+        assert_eq!(swift_expr(text), text, "input {text}");
+    }
+    // A branch already spelled as a constructor converts on its own, not
+    // as part of a hex pair.
+    assert_eq!(
+        swift_expr("cond ? Double(bitPattern: 0x3ff0000000000000) : 0x3fc0000000000000"),
+        "cond ? 1.0 : 0x3fc0000000000000"
+    );
+    // `a ?? b` has no `?` followed by `:`.
+    assert_eq!(swift_expr("a ?? b"), "a ?? b");
+    // A single wide hex literal outside a constructor or a both-wide
+    // ternary is not claimed floating-point.
+    assert_eq!(swift_expr("0x3ff0000000000000"), "0x3ff0000000000000");
+    assert_eq!(
+        swift_expr("foo(0x3ff0000000000000, 0x3fc0000000000000)"),
+        "foo(0x3ff0000000000000, 0x3fc0000000000000)"
+    );
+    // `0x3ff0000000000000 == 0x3fc0000000000000` is a comparison, not a
+    // ternary, and stays as written.
+    assert_eq!(
+        swift_expr("x = 0x3ff0000000000000 == 0x3fc0000000000000"),
+        "x = 0x3ff0000000000000 == 0x3fc0000000000000"
+    );
+}
+
+#[test]
+fn generic_angle_groups_stay_with_cast_operand() {
+    assert_eq!(
+        swift_expr("(uint64_t)Array<Array<FixtureApp.Item>>.self"),
+        "UInt64(Array<Array<FixtureApp.Item>>.self)"
+    );
+    assert_eq!(
+        swift_expr("(uint64_t)Set<String>.self"),
+        "UInt64(Set<String>.self)"
+    );
+    assert_eq!(
+        swift_expr("(uint64_t)Dictionary<String, Array<FixtureApp.Item>>.self"),
+        "UInt64(Dictionary<String, Array<FixtureApp.Item>>.self)"
+    );
+    assert_eq!(
+        swift_expr("(int64_t)Array<Int>.self"),
+        "Int64(Array<Int>.self)"
+    );
+    assert_eq!(
+        swift_expr("(uint64_t)Array<Int>.witnessTable()"),
+        "UInt64(Array<Int>.witnessTable())"
+    );
+    assert_eq!(
+        swift_expr("(uint64_t)FixtureApp.Holder<FixtureApp.Thing>.self"),
+        "UInt64(FixtureApp.Holder<FixtureApp.Thing>.self)"
+    );
+    assert_eq!(
+        swift_expr("(uint64_t)Array<Array<Array<Int>>>.self"),
+        "UInt64(Array<Array<Array<Int>>>.self)"
+    );
+    assert_eq!(
+        swift_expr("(uint64_t)Array<(FixtureApp.Item) -> ()>.self"),
+        "UInt64(Array<(FixtureApp.Item) -> ()>.self)"
+    );
+    assert_eq!(
+        swift_expr("(uint64_t)Array<Int>.self == x"),
+        "UInt64(Array<Int>.self) == x"
+    );
+    // Already-split text is not altered further here.
+    assert_eq!(
+        swift_expr("UInt64(Array)<Array<FixtureApp.Item>>.self"),
+        "UInt64(Array)<Array<FixtureApp.Item>>.self"
+    );
+    // An unclosed generic after a scalar cast is left as printed rather
+    // than split at `<`.
+    assert_eq!(
+        swift_expr("(uint64_t)Array<Array<FixtureApp.Item>"),
+        "(uint64_t)Array<Array<FixtureApp.Item>"
+    );
+}
+
+#[test]
+fn comparisons_and_arrows_are_not_generic_arguments() {
+    assert_eq!(swift_expr("(uint64_t)a < b"), "UInt64(a) < b");
+    assert_eq!(swift_expr("(uint64_t)A < B"), "UInt64(A) < B");
+    assert_eq!(swift_expr("(uint64_t)A < B > C"), "UInt64(A) < B > C");
+    assert_eq!(swift_expr("(uint64_t)a<B>"), "UInt64(a)<B>");
+    assert_eq!(
+        swift_expr("(uint64_t)FixtureApp.Holder->value"),
+        "UInt64(FixtureApp.Holder->value)"
+    );
+    assert_eq!(swift_expr("a < b"), "a < b");
+    assert_eq!(
+        swift_expr("(uint64_t)Array<Int>.self < x"),
+        "UInt64(Array<Int>.self) < x"
+    );
+    // A dereference-cast operand with an unclosed generic is not split.
+    assert_eq!(swift_expr("*(uint64_t*)Array<Int"), "*(uint64_t*)Array<Int");
+}

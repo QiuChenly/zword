@@ -1499,14 +1499,21 @@ fn rewrite_tokens(tokens: &[Token]) -> Vec<Token> {
     out
 }
 
-/// One postfix step at `end`: a call `(...)`, a member `.name` / `->name`
-/// or a subscript `[...]`. Returns the index just past it, or `None` when
-/// the token at `end` does not continue a postfix expression.
+/// One postfix step at `end`: a call `(...)`, a member `.name` / `->name`,
+/// a subscript `[...]` or generic type arguments `<...>`. Returns the
+/// index just past it, or `None` when the token at `end` does not
+/// continue a postfix expression.
 fn postfix_step(tokens: &[Token], end: usize) -> Option<usize> {
     match tokens
         .get(end)
         .map(|token| (token.kind, token.text.as_str()))
     {
+        Some((TokenKind::Punct, "<")) => {
+            if !is_generic_type_head(tokens, end) {
+                return None;
+            }
+            generic_angle_end(tokens, end)
+        }
         Some((TokenKind::Punct, "(")) => closing_paren(tokens, end),
         Some((TokenKind::Punct, "[")) => {
             let mut depth = 0i32;
@@ -1540,6 +1547,94 @@ fn postfix_step(tokens: &[Token], end: usize) -> Option<usize> {
     }
 }
 
+/// Whether the `<` at `open` starts generic type arguments rather than a
+/// comparison: it directly follows an identifier that begins with an
+/// uppercase ASCII letter (`Array<...>`, `Set<...>`, `Dictionary<...>`,
+/// `Holder<...>`) with no whitespace before the `<`. A lowercase
+/// identifier (`a < b`) or a spaced comparator (`A < B`) is not a type
+/// head.
+fn is_generic_type_head(tokens: &[Token], open: usize) -> bool {
+    if open == 0 || tokens.get(open).is_none_or(|token| token.space_before) {
+        return false;
+    }
+    let previous = &tokens[open - 1];
+    previous.kind == TokenKind::Ident
+        && previous
+            .text
+            .starts_with(|ch: char| ch.is_ascii_uppercase())
+}
+
+/// The index just past the closing angle bracket of generic type
+/// arguments opening at `open` (`<`), or `None` when the brackets do not
+/// close cleanly. `>>` (one lexer token) closes two nested lists; `->` is
+/// an arrow, not a closing bracket; parentheses and brackets inside the
+/// arguments are balanced; an operator token that cannot occur in a type
+/// (`>=`, `<=`, `<<`, `=`, ...) makes the group invalid.
+fn generic_angle_end(tokens: &[Token], open: usize) -> Option<usize> {
+    if tokens.get(open)?.kind != TokenKind::Punct || tokens[open].text != "<" {
+        return None;
+    }
+    let mut angle = 0i32;
+    let mut round = 0i32;
+    let mut square = 0i32;
+    let mut index = open;
+    while let Some(token) = tokens.get(index) {
+        if token.kind == TokenKind::Punct {
+            match token.text.as_str() {
+                "(" => round += 1,
+                ")" => {
+                    round -= 1;
+                    if round < 0 {
+                        return None;
+                    }
+                }
+                "[" => square += 1,
+                "]" => {
+                    square -= 1;
+                    if square < 0 {
+                        return None;
+                    }
+                }
+                "<" => angle += 1,
+                ">" => {
+                    angle -= 1;
+                    if angle == 0 {
+                        return (round == 0 && square == 0).then_some(index + 1);
+                    }
+                    if angle < 0 {
+                        return None;
+                    }
+                }
+                ">>" => {
+                    // One `>>` token closes two nested argument lists.
+                    if angle < 2 {
+                        return None;
+                    }
+                    angle -= 2;
+                    if angle == 0 {
+                        return (round == 0 && square == 0).then_some(index + 1);
+                    }
+                }
+                "->" | "." | "," | ":" | "*" | "&" | "?" | "!" | "..." | "::" | "~" | "@" => {}
+                _ => return None,
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether a postfix scan stopped at an opening `<` that looks like a
+/// generic type argument list whose brackets did not close: rewriting
+/// the operand only up to the identifier would split the type name from
+/// its arguments, so the caller leaves the original tokens unchanged.
+fn postfix_stops_on_open_angle(tokens: &[Token], end: usize) -> bool {
+    tokens
+        .get(end)
+        .is_some_and(|token| token.kind == TokenKind::Punct && token.text == "<")
+        && is_generic_type_head(tokens, end)
+}
+
 /// The end of the postfix chain continuing at `end` (the token after an
 /// identifier or a parenthesised group).
 fn postfix_after(tokens: &[Token], mut end: usize) -> usize {
@@ -1553,8 +1648,8 @@ fn postfix_after(tokens: &[Token], mut end: usize) -> usize {
 }
 
 /// The end index of the postfix expression that starts at `start` (an
-/// identifier): chains of `(...)` calls, `.name` member accesses and
-/// `[...]` subscripts.
+/// identifier): chains of `(...)` calls, `.name` member accesses,
+/// `[...]` subscripts and `<...>` generic type arguments.
 fn postfix_end(tokens: &[Token], start: usize) -> usize {
     postfix_after(tokens, start + 1)
 }
@@ -1595,8 +1690,12 @@ fn rewrite_cast_at(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)>
     });
     let after_operand = match operand_token.kind {
         TokenKind::Ident => {
-            // A postfix expression: `x`, `foo()`, `a.b`, `p[i]`, `foo().bar`.
+            // A postfix expression: `x`, `foo()`, `a.b`, `p[i]`,
+            // `foo().bar`, `Array<Int>.self`.
             let end = postfix_end(tokens, operand_index);
+            if postfix_stops_on_open_angle(tokens, end) {
+                return None;
+            }
             let mut operand = rewrite_tokens(&tokens[operand_index..end]);
             if let Some(first) = operand.first_mut() {
                 first.space_before = false;
@@ -1619,6 +1718,9 @@ fn rewrite_cast_at(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)>
                 let close = closing_paren(tokens, operand_index)?;
                 let inner_tokens = &tokens[operand_index + 1..close - 1];
                 let end = postfix_after(tokens, close);
+                if postfix_stops_on_open_angle(tokens, end) {
+                    return None;
+                }
                 if end > close {
                     // `(T)(expr).field`: the member access applies to the
                     // group, so a compound group keeps its parentheses
@@ -1670,6 +1772,9 @@ fn rewrite_cast_at(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)>
                 TokenKind::Ident => {
                     // A postfix operand: `(T)-foo()`, `(T)~a.b`.
                     let end = postfix_end(tokens, operand_index + 1);
+                    if postfix_stops_on_open_angle(tokens, end) {
+                        return None;
+                    }
                     let mut operand = rewrite_tokens(&tokens[operand_index + 1..end]);
                     if let Some(first) = operand.first_mut() {
                         first.space_before = false;
@@ -1693,6 +1798,9 @@ fn rewrite_cast_at(tokens: &[Token], open: usize) -> Option<(usize, Vec<Token>)>
                         let close = closing_paren(tokens, operand_index + 1)?;
                         let inner_tokens = &tokens[operand_index + 2..close - 1];
                         let end = postfix_after(tokens, close);
+                        if postfix_stops_on_open_angle(tokens, end) {
+                            return None;
+                        }
                         if inner_tokens.len() == 1 && inner_tokens[0].kind == TokenKind::Ident {
                             let mut inner = inner_tokens[0].clone();
                             inner.space_before = false;
@@ -1808,6 +1916,9 @@ fn rewrite_deref_cast_after(
             let close = closing_paren(tokens, operand_index)?;
             let inner_tokens = &tokens[operand_index + 1..close - 1];
             let end = postfix_after(tokens, close);
+            if postfix_stops_on_open_angle(tokens, end) {
+                return None;
+            }
             if inner_tokens.len() == 1 && inner_tokens[0].kind == TokenKind::Ident {
                 out.push(Token {
                     kind: TokenKind::Ident,
@@ -1852,6 +1963,9 @@ fn rewrite_deref_cast_after(
             space_before: false,
         });
         let end = postfix_end(tokens, operand_index + 1);
+        if postfix_stops_on_open_angle(tokens, end) {
+            return None;
+        }
         let mut chain = rewrite_tokens(&tokens[operand_index + 1..end]);
         if let Some(first) = chain.first_mut() {
             first.space_before = false;
@@ -1867,6 +1981,9 @@ fn rewrite_deref_cast_after(
         // A postfix chain: `v1`, `foo()`, `a.b`, `arr[i]`; the dereference
         // applies to the whole chain.
         let end = postfix_end(tokens, operand_index);
+        if postfix_stops_on_open_angle(tokens, end) {
+            return None;
+        }
         let mut base = rewrite_tokens(&tokens[operand_index..end]);
         if let Some(first) = base.first_mut() {
             first.space_before = space_before;
@@ -1915,6 +2032,9 @@ fn rewrite_deref_address(tokens: &[Token], star: usize) -> Option<(usize, Vec<To
         return None;
     }
     let end = postfix_end(tokens, amp + 1);
+    if postfix_stops_on_open_angle(tokens, end) {
+        return None;
+    }
     let space_before = tokens[star].space_before;
     let mut chain = rewrite_tokens(&tokens[amp + 1..end]);
     if let Some(first) = chain.first_mut() {
@@ -2070,7 +2190,15 @@ pub fn swift_decl_local(line: &str, assigned_later: bool) -> String {
 ///   constructor (`Float(0.5)`) so the type is preserved. Infinite, NaN
 ///   and out-of-width bit patterns are left as written;
 /// * `(chain + 0)` / `(chain - 0)` → `chain` for a bare identifier or
-///   member chain (`(self + 0)` → `self`).
+///   member chain (`(self + 0)` → `self`);
+/// * `cond ? 0xA : 0xB` where BOTH branches are bare 64-bit-wide hex
+///   literals (more than eight hex digits) that decode to finite `f64`
+///   values becomes `cond ? <a> : <b>`: the pair of wide finite patterns
+///   is the evidence the conditional selects between two double constants
+///   (`self.isHovered != 0 ? 0x3ff11eb851eb851f : 0x3ff0000000000000` →
+///   `self.isHovered != 0 ? 1.07 : 1.0`). A 32-bit pattern, a mixed pair
+///   (one branch not a wide literal, or a non-finite value) and a single
+///   literal without a constructor stay as written.
 fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut index = 0usize;
@@ -2078,6 +2206,11 @@ fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
         if let Some((consumed, replacement)) = bit_pattern_call(tokens, index) {
             out.extend(replacement);
             index += consumed;
+            continue;
+        }
+        if let Some(replacement) = double_ternary(tokens, index) {
+            out.extend(replacement);
+            index += 4;
             continue;
         }
         if tokens[index].kind == TokenKind::Punct
@@ -2096,6 +2229,73 @@ fn normalize_tokens(tokens: &[Token]) -> Vec<Token> {
         index += 1;
     }
     out
+}
+
+/// Match a conditional whose branches are bare 64-bit double bit
+/// patterns at `start`: the four tokens `? 0xA : 0xB` where both `0x`
+/// literals have more than eight hex digits and decode to a zero or
+/// normal `f64` value. A subnormal exponent is the shape of an address
+/// or small integer literal (`0x100046250` decodes to 2e-314 and stays
+/// as written), and NaN/infinite are not literals; both branches must
+/// qualify. The token before `?` must end a condition expression (an
+/// operand, so the `?` is the conditional operator and not the second
+/// `?` of `??`). A parenthesised or otherwise compound branch is not
+/// matched.
+fn double_ternary(tokens: &[Token], start: usize) -> Option<Vec<Token>> {
+    if start == 0
+        || tokens.get(start)?.kind != TokenKind::Punct
+        || tokens[start].text != "?"
+        || tokens.get(start + 2)?.kind != TokenKind::Punct
+        || tokens[start + 2].text != ":"
+    {
+        return None;
+    }
+    if !ends_operand(tokens.get(start - 1)?) {
+        return None;
+    }
+    let then = double_hex_literal(tokens.get(start + 1)?)?;
+    let otherwise = double_hex_literal(tokens.get(start + 3)?)?;
+    Some(vec![
+        tokens[start].clone(),
+        then,
+        tokens[start + 2].clone(),
+        otherwise,
+    ])
+}
+
+/// A bare hex literal token wider than 32 bits (`0x` + more than eight
+/// hex digits, optional C integer suffix) that decodes to a zero or
+/// normal `f64`, as the decimal number token. `None` keeps the literal
+/// as written (non-finite, subnormal, 32-bit patterns, other kinds).
+fn double_hex_literal(token: &Token) -> Option<Token> {
+    if token.kind != TokenKind::Number {
+        return None;
+    }
+    let mut text = token.text.as_str();
+    while let Some(last) = text.chars().last() {
+        if matches!(last, 'u' | 'U' | 'l' | 'L') {
+            text = &text[..text.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    let hex_digits = digits.chars().filter(|ch| *ch != '_').count();
+    if hex_digits <= 8 {
+        return None;
+    }
+    let bits = hex_literal(token)?;
+    let value = f64::from_bits(bits);
+    if !(value == 0.0 || value.is_normal()) {
+        return None;
+    }
+    Some(Token {
+        kind: TokenKind::Number,
+        text: format!("{value:?}"),
+        space_before: token.space_before,
+    })
 }
 
 /// Match `Double(bitPattern: value)`, `Float(bitPattern: value)` or
