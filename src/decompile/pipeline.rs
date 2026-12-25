@@ -1908,18 +1908,42 @@ fn native_forked(
         super::xmm_results::Observed::Definitions
     };
     let renders_float_returns = profile.renders_float_returns();
-    // The Objective-C source layer lists an AArch64 call's floating-point
-    // argument registers (V0 to V7) where the function wrote one for the
-    // call, as the floats-and-saves layer lists System V AMD64's XMM
-    // registers. Only Mach-O AArch64 graphs select the layer
-    // (`profile::select_rendering`), and only the selector stubs'
-    // recovery places those registers (`calls::selector_stub_arguments`).
-    let aarch64_objc_source = profile.renders_objc_source()
+    // The Objective-C source layer lists a Mach-O x86_64 or AArch64 call's
+    // floating-point argument registers where the function wrote, loaded
+    // or received as a call result one for the call, as the floats-and-saves
+    // layer lists System V AMD64's XMM registers. Only Mach-O x86_64 and
+    // AArch64 graphs select the layer (`profile::select_rendering`); its
+    // selector stubs' recovery places the registers
+    // (`calls::selector_stub_arguments`).
+    let objc_source_float_args = profile.renders_objc_source()
         && side.as_ref().is_some_and(|side| {
-            side.format == "macho" && crate::aarch64::is_aarch64(&side.architecture)
+            side.format == "macho"
+                && (side.architecture == "x86_64" || crate::aarch64::is_aarch64(&side.architecture))
         });
-    let float_sites_from =
-        |ir: &FunctionIr, entries: &[super::xmm_results::Hidden]| match float_convention {
+    // The source layer's selector calls that return a point, size or rect
+    // in floating-point result registers (`float_calls::source_call_results`).
+    let mut call_results: std::collections::BTreeMap<u64, u8> = if objc_source_float_args {
+        float_convention
+            .map(|convention| {
+                if matches!(
+                    convention,
+                    super::xmm_results::FloatConvention::SysVAmd64
+                        | super::xmm_results::FloatConvention::Aapcs64
+                ) {
+                    super::float_calls::source_call_results(&ir, convention, callees)
+                } else {
+                    Default::default()
+                }
+            })
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let float_sites_from = |ir: &FunctionIr,
+                            entries: &[super::xmm_results::Hidden],
+                            call_results: &std::collections::BTreeMap<u64, u8>|
+     -> super::xmm_results::Sites {
+        match float_convention {
             Some(_) if renders_float_returns && profile.renders_xmm_values() => {
                 super::xmm_results::sites_from(entries)
             }
@@ -1932,39 +1956,54 @@ fn native_forked(
             // registers too where the function wrote one of them for it,
             // and call recovery places them by the callee's evidence
             // (`calls::sysv_float_arguments`). Under the Objective-C
-            // source layer a Mach-O AArch64 call lists the V registers the
-            // function wrote for it the same way, which call recovery
-            // places for a selector stub (`calls::selector_stub_arguments`).
+            // source layer a Mach-O x86_64 or AArch64 call lists the
+            // registers the function wrote, loaded or received as a call
+            // result for it, which call recovery places for a selector stub
+            // (`calls::selector_stub_arguments`).
             Some(convention) if renders_float_returns => {
                 let observed_entries;
                 let entries = if observed == super::xmm_results::Observed::EntryAndResults {
                     entries
                 } else {
-                    observed_entries = super::xmm_results::hidden(
+                    observed_entries = super::xmm_results::hidden_with_results(
                         ir,
                         &super::xmm_results::Sites::NONE,
                         convention,
                         super::xmm_results::Observed::EntryAndResults,
+                        call_results,
                     );
                     &observed_entries[..]
                 };
-                let written_for_call = (profile.has_floats_and_saves()
-                    && convention == super::xmm_results::FloatConvention::SysVAmd64)
-                    || (aarch64_objc_source
-                        && convention == super::xmm_results::FloatConvention::Aapcs64);
-                if written_for_call {
+                let source_arguments = objc_source_float_args
+                    && matches!(
+                        convention,
+                        super::xmm_results::FloatConvention::SysVAmd64
+                            | super::xmm_results::FloatConvention::Aapcs64
+                    );
+                if source_arguments {
+                    super::float_calls::source_written_sites(entries)
+                } else if profile.has_floats_and_saves()
+                    && convention == super::xmm_results::FloatConvention::SysVAmd64
+                {
                     super::float_calls::written_sites(entries)
                 } else {
                     super::xmm_results::return_sites_from(entries)
                 }
             }
             _ => super::xmm_results::Sites::default(),
-        };
+        }
+    };
     // One analysis serves the sites, the report and the discharge of this
     // function; only the discharge's shown-place merge needs a second one.
     let mut float_hidden = float_convention
         .map(|convention| {
-            super::xmm_results::hidden(&ir, &super::xmm_results::Sites::NONE, convention, observed)
+            super::xmm_results::hidden_with_results(
+                &ir,
+                &super::xmm_results::Sites::NONE,
+                convention,
+                observed,
+                &call_results,
+            )
         })
         .unwrap_or_default();
     // The pair-results layer: the returns at which the builder observes
@@ -1987,7 +2026,8 @@ fn native_forked(
         )
     };
     let mut pair_plan = pair_plan_of(&ir, side.as_ref());
-    let mut sites = float_sites_from(&ir, &float_hidden);
+    let mut sites = float_sites_from(&ir, &float_hidden, &call_results);
+    sites.call_results = call_results.clone();
     // The hard-float AAPCS32 returns a floating-point result in D0.
     sites
         .returns
@@ -2100,18 +2140,40 @@ fn native_forked(
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
+                let retry_call_results: std::collections::BTreeMap<u64, u8> =
+                    if objc_source_float_args {
+                        float_convention
+                            .map(|convention| {
+                                if matches!(
+                                    convention,
+                                    super::xmm_results::FloatConvention::SysVAmd64
+                                        | super::xmm_results::FloatConvention::Aapcs64
+                                ) {
+                                    super::float_calls::source_call_results(
+                                        &again, convention, callees,
+                                    )
+                                } else {
+                                    Default::default()
+                                }
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Default::default()
+                    };
                 let retry_hidden = float_convention
                     .map(|convention| {
-                        super::xmm_results::hidden(
+                        super::xmm_results::hidden_with_results(
                             &again,
                             &super::xmm_results::Sites::NONE,
                             convention,
                             observed,
+                            &retry_call_results,
                         )
                     })
                     .unwrap_or_default();
                 let retry_plan = pair_plan_of(&again, Some(&trimmed_side));
-                let mut retry_sites = float_sites_from(&again, &retry_hidden);
+                let mut retry_sites = float_sites_from(&again, &retry_hidden, &retry_call_results);
+                retry_sites.call_results = retry_call_results.clone();
                 retry_sites
                     .returns
                     .extend(calls::arm32_vfp_returns(&again, Some(&trimmed_side)));
@@ -2154,6 +2216,7 @@ fn native_forked(
                 *side = trimmed_side;
                 ir = again;
                 float_hidden = retry_hidden;
+                call_results = retry_call_results;
                 pair_plan = retry_plan;
                 m68k_plan = retry_m68k;
                 built = Ok(retried);
@@ -2302,6 +2365,7 @@ fn native_forked(
                         convention,
                         observed,
                         &float_hidden,
+                        &call_results,
                     )
                 } else {
                     None

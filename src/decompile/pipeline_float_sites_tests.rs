@@ -12,7 +12,7 @@
 use super::*;
 use crate::decompile::emit::tests::side;
 use crate::decompile::ssa_build::tests::{
-    constant, instruction, location, read, straight_line, write,
+    based, constant, instruction, location, read, straight_line, write,
 };
 use crate::ir::{AARCH64_PE_GAPS_IR_SCHEMA_VERSION, ControlTarget, Value};
 
@@ -20,6 +20,7 @@ use crate::ir::{AARCH64_PE_GAPS_IR_SCHEMA_VERSION, ControlTarget, Value};
 /// registers, and the Double 14.0 bit pattern an `fmov d0, #14.0` writes.
 const STUB: u64 = 0x9000;
 const OTHER: u64 = 0x9100;
+const RESULT_CALL: u64 = 0x9200;
 const FOURTEEN: u64 = 0x402c_0000_0000_0000;
 
 /// A callee source naming the selector stub at `STUB` and a plain callee
@@ -31,8 +32,13 @@ impl CalleeSource for NamedStub {
         match address {
             STUB => Some(self.0.to_owned()),
             OTHER => Some("other".to_owned()),
+            RESULT_CALL => Some("objc_msgSend_locationInWindow".to_owned()),
             _ => None,
         }
+    }
+
+    fn objc_selector(&self, slot: u64) -> Option<String> {
+        (slot == RESULT_CALL).then(|| "locationInWindow".to_owned())
     }
 }
 
@@ -71,13 +77,17 @@ fn fmov_double(root: &str, bits: u64) -> Effect {
     }
 }
 
-fn call_to(address: u64) -> Effect {
+fn call_to_conv(address: u64, convention: CallConvention) -> Effect {
     Effect::AbiCall {
         target: ControlTarget::Direct { address },
-        convention: CallConvention::Aapcs64,
+        convention,
         link_address: None,
         go_evidence: None,
     }
+}
+
+fn call_to(address: u64) -> Effect {
+    call_to_conv(address, CallConvention::Aapcs64)
 }
 
 fn call_stub() -> Effect {
@@ -94,39 +104,85 @@ fn register_return() -> Effect {
     }
 }
 
-/// A plain Mach-O AArch64 function (`nop; ret`) whose profile selection
-/// is semantic row 83 with `PassSet::OBJC_SOURCE` in `current()`.
-fn selection_graph() -> FunctionGraph {
-    let nop: &[u8] = &[0x1f, 0x20, 0x03, 0xd5];
-    let ret: &[u8] = &[0xc0, 0x03, 0x5f, 0xd6];
+fn plain_return() -> Effect {
+    Effect::Return { stack_pop_bytes: 0 }
+}
+
+/// `movsd xmmN, [base+disp]` / `ldr dN, [base+disp]`: a 64-bit memory
+/// load zero-extended into the whole 128-bit register.
+fn load_double_into(root: &str, base: &str, displacement: i64) -> Effect {
+    Effect::Write {
+        destination: location(root, 0, 128),
+        value: Value::Extend {
+            value: Box::new(Value::Read {
+                location: Box::new(crate::ir::Location::Memory {
+                    address: based(base, displacement),
+                    bits: 64,
+                }),
+            }),
+            bits: 128,
+            signed: false,
+        },
+        zero_extend_upper: false,
+    }
+}
+
+/// A plain Mach-O function (`nop; ret`) whose profile selection is
+/// semantic row 83 with `PassSet::OBJC_SOURCE` in `current()`.
+fn selection_graph(architecture: &str) -> FunctionGraph {
+    let (nop, ret): (&[u8], &[u8]) = if architecture == "x86_64" {
+        (&[0x90], &[0xc3])
+    } else {
+        (&[0x1f, 0x20, 0x03, 0xd5], &[0xc0, 0x03, 0x5f, 0xd6])
+    };
     let bytes: &[&[u8]] = &[nop, ret];
-    crate::decompile::system_float_values_tests::graph("macho", "aarch64", 0x1000, &[(bytes, &[])])
+    crate::decompile::system_float_values_tests::graph(
+        "macho",
+        architecture,
+        0x1000,
+        &[(bytes, &[])],
+    )
 }
 
 /// The graph-selected profiles with and without the Objective-C source
 /// layer (`profile::before_objc_source()`): they differ only by that bit.
-fn profiles() -> (&'static SemanticProfile, &'static SemanticProfile) {
-    let graph = selection_graph();
+fn profiles_for(architecture: &str) -> (&'static SemanticProfile, &'static SemanticProfile) {
+    let graph = selection_graph(architecture);
     let before = profile::for_graph(profile::before_objc_source(), &graph);
     let source = profile::for_graph(profile::current(), &graph);
     assert_eq!(
         profile::base_profile_id(before.id),
-        profile::SYSTEM_FLOAT_VALUES_PROFILE
+        profile::SYSTEM_FLOAT_VALUES_PROFILE,
+        "{architecture}"
     );
     assert_eq!(
         profile::base_profile_id(source.id),
-        profile::SYSTEM_FLOAT_VALUES_PROFILE
+        profile::SYSTEM_FLOAT_VALUES_PROFILE,
+        "{architecture}"
     );
-    assert!(!before.renders_objc_source());
-    assert!(source.renders_objc_source());
-    assert_eq!(source.id, before.id | profile::OBJC_SOURCE_PROFILE_OFFSET);
+    assert!(!before.renders_objc_source(), "{architecture}");
+    assert!(source.renders_objc_source(), "{architecture}");
+    assert_eq!(
+        source.id,
+        before.id | profile::OBJC_SOURCE_PROFILE_OFFSET,
+        "{architecture}"
+    );
     (before, source)
 }
 
-fn run_pipeline(ir: FunctionIr, profile: &'static SemanticProfile, callees: &NamedStub) -> Output {
+fn profiles() -> (&'static SemanticProfile, &'static SemanticProfile) {
+    profiles_for("aarch64")
+}
+
+fn run_pipeline_on(
+    ir: FunctionIr,
+    architecture: &str,
+    profile: &'static SemanticProfile,
+    callees: &NamedStub,
+) -> Output {
     native(
         ir,
-        Some(side("macho", "aarch64")),
+        Some(side("macho", architecture)),
         profile,
         &BuildOptions {
             call_results: true,
@@ -134,6 +190,10 @@ fn run_pipeline(ir: FunctionIr, profile: &'static SemanticProfile, callees: &Nam
         },
         callees,
     )
+}
+
+fn run_pipeline(ir: FunctionIr, profile: &'static SemanticProfile, callees: &NamedStub) -> Output {
+    run_pipeline_on(ir, "aarch64", profile, callees)
 }
 
 /// The register roots of the HIR call site's candidate arguments, in
@@ -459,4 +519,233 @@ fn an_aarch64_float_argument_candidate_is_the_low_lane_not_the_whole_insert() {
             "{label}: {printed}"
         );
     }
+}
+
+fn line_with(printed: &str, needle: &str) -> String {
+    printed
+        .lines()
+        .find(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("no line holds `{needle}` in {printed}"))
+        .to_owned()
+}
+
+#[test]
+fn selector_stub_float_arguments_include_call_results_of_known_selectors() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    for (architecture, effects, expected, old_expected, labels) in [
+        (
+            "x86_64",
+            vec![
+                call_to_conv(RESULT_CALL, CallConvention::SysvAmd64),
+                write("rdi", read("r12")),
+                write("rdx", read("r13")),
+                call_to_conv(STUB, CallConvention::SysvAmd64),
+                plain_return(),
+            ],
+            ["rdi", "rdx", "xmm0", "xmm1"],
+            ["rdi", "rdx"],
+            ["/*xmm0*/", "/*xmm1*/"],
+        ),
+        (
+            "aarch64",
+            vec![
+                call_to_conv(RESULT_CALL, CallConvention::Aapcs64),
+                write("x0", read("x20")),
+                write("x2", read("x21")),
+                call_to_conv(STUB, CallConvention::Aapcs64),
+                register_return(),
+            ],
+            ["x0", "x2", "v0", "v1"],
+            ["x0", "x2"],
+            ["/*v0*/", "/*v1*/"],
+        ),
+    ] {
+        let (before, source) = profiles_for(architecture);
+        let run =
+            |profile| run_pipeline_on(program(effects.clone()), architecture, profile, &callees);
+        let output = run(source);
+        assert!(output.fallback.is_none(), "{architecture}");
+        let function = output.ssa.hir().expect("native HIR");
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let stub = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+            })
+            .expect("stub recovered");
+        assert_eq!(recovered_places(function, stub), expected, "{architecture}");
+        assert!(
+            function
+                .issues
+                .iter()
+                .all(|issue| issue.kind != IssueKind::FloatCallArgumentNotRendered),
+            "{architecture}: {:?}",
+            function.issues
+        );
+        let printed = output.decompilation.text();
+        let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+        for label in labels {
+            assert!(line.contains(label), "{architecture}: {printed}");
+        }
+
+        // The earlier profile does not list the call-result registers.
+        let old = run(before);
+        let old_function = old.ssa.hir().expect("native HIR");
+        let old_emitted = old.emitted.as_ref().expect("emitted");
+        let old_stub = old_emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+            })
+            .expect("stub recovered");
+        assert_eq!(
+            recovered_places(old_function, old_stub),
+            old_expected,
+            "{architecture}"
+        );
+        assert!(old_stub.args.iter().all(|arg| arg.float.is_none()));
+        let old_printed = old.decompilation.text();
+        let old_line = line_with(&old_printed, "objc_msgSend_convertPoint_fromView_(");
+        for label in labels {
+            assert!(!old_line.contains(label), "{architecture}: {old_printed}");
+        }
+    }
+}
+
+#[test]
+fn selector_stub_float_arguments_include_memory_loads() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    // x86_64: movsd xmm0, [rbp-0x30]; movsd xmm1, [rbp-0x28].
+    {
+        let (_, source) = profiles_for("x86_64");
+        let output = run_pipeline_on(
+            program(vec![
+                write("rdi", read("r12")),
+                write("rdx", read("r13")),
+                load_double_into("xmm0", "rbp", -0x30),
+                load_double_into("xmm1", "rbp", -0x28),
+                call_to_conv(STUB, CallConvention::SysvAmd64),
+                plain_return(),
+            ]),
+            "x86_64",
+            source,
+            &callees,
+        );
+        assert!(output.fallback.is_none());
+        let function = output.ssa.hir().expect("native HIR");
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let stub = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+            })
+            .expect("stub recovered");
+        assert_eq!(
+            recovered_places(function, stub),
+            ["rdi", "rdx", "xmm0", "xmm1"]
+        );
+        let printed = output.decompilation.text();
+        let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+        assert!(line.contains("/*double*/"), "{printed}");
+        assert!(line.matches("/*double*/").count() >= 2, "{printed}");
+    }
+    // AArch64: ldr d0, [sp, #0x10]; ldr d1, [sp, #0x18].
+    {
+        let (before, source) = profiles();
+        let ir = || {
+            program(vec![
+                write("x0", read("x20")),
+                write("x2", read("x21")),
+                load_double_into("v0", "sp", 0x10),
+                load_double_into("v1", "sp", 0x18),
+                call_stub(),
+                register_return(),
+            ])
+        };
+        let output = run_pipeline(ir(), source, &callees);
+        assert!(output.fallback.is_none());
+        let function = output.ssa.hir().expect("native HIR");
+        let emitted = output.emitted.as_ref().expect("emitted");
+        let stub = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+            })
+            .expect("stub recovered");
+        assert_eq!(recovered_places(function, stub), ["x0", "x2", "v0", "v1"]);
+        let printed = output.decompilation.text();
+        let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+        assert!(line.contains("/*double*/"), "{printed}");
+        assert!(line.matches("/*double*/").count() >= 2, "{printed}");
+
+        // The earlier profile lists the same registers as no argument:
+        // its AArch64 sites are cleared.
+        let old = run_pipeline(ir(), before, &callees);
+        let old_function = old.ssa.hir().expect("native HIR");
+        let old_emitted = old.emitted.as_ref().expect("emitted");
+        let old_stub = old_emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| {
+                call.name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+            })
+            .expect("stub recovered");
+        assert_eq!(recovered_places(old_function, old_stub), ["x0", "x2"]);
+        assert!(old_stub.args.iter().all(|arg| arg.float.is_none()));
+    }
+}
+
+#[test]
+fn a_selector_stub_without_float_definitions_lists_no_float_argument() {
+    let callees = NamedStub("objc_msgSend_convertPoint_fromView_");
+    let (_, source) = profiles();
+    let output = run_pipeline(
+        program(vec![
+            write("x0", read("x20")),
+            write("x2", read("x21")),
+            call_stub(),
+            register_return(),
+        ]),
+        source,
+        &callees,
+    );
+    let function = output.ssa.hir().expect("native HIR");
+    let emitted = output.emitted.as_ref().expect("emitted");
+    let stub = emitted
+        .calls
+        .calls
+        .iter()
+        .find(|call| {
+            call.name
+                .as_deref()
+                .is_some_and(|name| name.contains("objc_msgSend_convertPoint_fromView_"))
+        })
+        .expect("stub recovered");
+    assert_eq!(recovered_places(function, stub), ["x0", "x2"]);
+    assert!(stub.args.iter().all(|arg| arg.float.is_none()));
+    let printed = output.decompilation.text();
+    let line = line_with(&printed, "objc_msgSend_convertPoint_fromView_(");
+    assert!(
+        !line.contains("/*v0*/") && !line.contains("/*double*/") && !line.contains("/*float*/"),
+        "{printed}"
+    );
 }

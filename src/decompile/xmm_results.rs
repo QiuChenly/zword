@@ -45,16 +45,18 @@
 //! two number their floating-point argument registers by value class, not
 //! by argument position, and Go assigns its argument registers by its own
 //! signature. Such a function keeps the floating-point argument issues and
-//! is partial. Under the Objective-C source layer a Mach-O AArch64 call
-//! also lists the V0 to V7 registers the function wrote for it
+//! is partial. Under the Objective-C source layer a Mach-O x86_64 or
+//! AArch64 call also lists the XMM0 to XMM7 or V0 to V7 registers the
+//! function wrote, loaded or received as a call result for it
 //! (`pipeline::float_sites_from`), which call recovery places for a
 //! selector stub (`calls::selector_stub_arguments`).
 //!
-//! Row 83 also observes two values no instruction of the function wrote:
-//! the value the function received in its floating-point return register
-//! and the value a call left there. Where such a value reaches a call, a
-//! jump out of the function or a return, it is reported (and the function
-//! is partial) unless the text shows it. The entry value is observed where
+//! Row 83 also observes values no instruction of the function wrote: the
+//! value the function received in its floating-point return register, the
+//! value a call left there, and the result registers the source layer's
+//! declared selector results reach (`Sites::call_results`). Where such a
+//! value reaches a call, a jump out of the function or a return, it is
+//! reported (and the function is partial) unless the text shows it. The entry value is observed where
 //! the function's own code can carry a floating-point value: it touches a
 //! floating-point register, it leaves by a jump, its body is a return
 //! alone, or it follows Go's register ABI. A call result is followed to a
@@ -504,7 +506,8 @@ pub(crate) struct Hidden {
 pub(crate) const WRITTEN: u8 = 1;
 /// [`Hidden::origins`]: the value the function received in the register.
 pub(crate) const ENTRY: u8 = 2;
-/// [`Hidden::origins`]: the value a call left in the return register.
+/// [`Hidden::origins`]: the value a call left in a result register (the
+/// return register or one `Sites::call_results` lists).
 pub(crate) const RESULT: u8 = 4;
 
 /// The places of a function that need a floating-point value its text
@@ -530,6 +533,13 @@ pub struct Sites {
     /// 68000-family return instructions with the register and condition
     /// code roots the builder observes there (`m68k_results`).
     pub left_returns: BTreeMap<u64, Vec<&'static str>>,
+    /// The floating-point argument registers a call leaves as results, by
+    /// the call instruction's address: bit N for argument register N. The
+    /// Objective-C source layer lists them so that a later call taking the
+    /// result registers directly (`with.locationInWindow` returning a point
+    /// in XMM0/XMM1 or V0/V1) recovers them as floating-point arguments;
+    /// empty for every earlier profile.
+    pub call_results: BTreeMap<u64, u8>,
 }
 
 impl Sites {
@@ -539,6 +549,7 @@ impl Sites {
         returns: BTreeSet::new(),
         second_returns: BTreeSet::new(),
         left_returns: BTreeMap::new(),
+        call_results: BTreeMap::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -547,6 +558,7 @@ impl Sites {
             && self.returns.is_empty()
             && self.second_returns.is_empty()
             && self.left_returns.is_empty()
+            && self.call_results.is_empty()
     }
 
     /// The XMM registers listed for the call or jump at `address`, of
@@ -649,9 +661,10 @@ fn returned_call_result(function: &Function, value: ValueId) -> bool {
 
 /// Drop the floating-point issues of the places the recovered text shows
 /// (see [`rendered`]). `function` carries the issues [`report`] gave it
-/// from the same `ir`; `hidden_none` is [`hidden`] over that `ir` with
-/// [`Sites::NONE`]. Returns the entries of `hidden_none` whose issues stay,
-/// or `None` when which issues the function carries is not known.
+/// from the same `ir`; `hidden_none` is [`hidden_with_results`] over that
+/// `ir` with [`Sites::NONE`] and the same `call_results`. Returns the
+/// entries of `hidden_none` whose issues stay, or `None` when which issues
+/// the function carries is not known.
 pub(crate) fn discharge(
     ir: &FunctionIr,
     function: &mut Function,
@@ -659,6 +672,7 @@ pub(crate) fn discharge(
     convention: FloatConvention,
     observed: Observed,
     hidden_none: &[Hidden],
+    call_results: &BTreeMap<u64, u8>,
 ) -> Option<Vec<Hidden>> {
     // Issues that did not fit were only counted: which ones is not known.
     if function.omitted_issues > 0 {
@@ -703,7 +717,7 @@ pub(crate) fn discharge(
             .map(|entry| (entry.site, entry.register))
             .collect()
     } else {
-        hidden(ir, &shown, convention, observed)
+        hidden_with_results(ir, &shown, convention, observed, call_results)
             .iter()
             .map(|entry| (entry.site, entry.register))
             .collect()
@@ -1637,6 +1651,20 @@ pub(crate) fn hidden(
     convention: FloatConvention,
     observed: Observed,
 ) -> Vec<Hidden> {
+    hidden_with_results(ir, rendered, convention, observed, &BTreeMap::new())
+}
+
+/// [`hidden`] with the floating-point argument registers each call may
+/// leave as results (`Sites::call_results`, by call instruction address)
+/// observed as `RESULT` origins at every later call or jump until they are
+/// overwritten. An empty map is [`hidden`].
+pub(crate) fn hidden_with_results(
+    ir: &FunctionIr,
+    rendered: &Sites,
+    convention: FloatConvention,
+    observed: Observed,
+    call_results: &BTreeMap<u64, u8>,
+) -> Vec<Hidden> {
     let arguments = convention.arguments();
     let index: BTreeMap<u64, usize> = ir
         .blocks
@@ -1799,8 +1827,11 @@ pub(crate) fn hidden(
             )
         });
     // Nothing can be hidden in a function that never touches a
-    // floating-point register, unless a call result can reach a return.
-    if !float_touch && !(observed == Observed::EntryAndResults && (full || wrapper)) {
+    // floating-point register, unless a call result can reach a return or
+    // the source layer's known result registers reach a later call.
+    if !float_touch
+        && !(observed == Observed::EntryAndResults && (full || wrapper || !call_results.is_empty()))
+    {
         return Vec::new();
     }
     let observes_entry = observed == Observed::EntryAndResults && full;
@@ -2030,12 +2061,27 @@ pub(crate) fn hidden(
                             issues.extend(held_arguments(&hidden, instruction.address));
                         }
                         hidden = [None; MAX_ARGUMENTS];
-                        // What the callee left in the floating-point return
-                        // register reaches a later call, jump or return the
-                        // same way an entry value does. At a call or a jump
-                        // it is reported only when this function carries a
+                        // What the callee left in the floating-point result
+                        // registers reaches a later call, jump or return the
+                        // same way an entry value does. The source layer's
+                        // known result registers are observed at calls even
+                        // where the function itself does not touch a float;
+                        // otherwise only the return register, and at a call
+                        // or a jump only when this function carries a
                         // floating-point value itself (`full`).
-                        if observes_results {
+                        let result_mask = if observed == Observed::EntryAndResults {
+                            call_results.get(&instruction.address).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if result_mask != 0 {
+                            for register in 0..arguments {
+                                if result_mask & (1 << register) != 0 {
+                                    hidden[register] =
+                                        Some((instruction.address, false, true, RESULT));
+                                }
+                            }
+                        } else if observes_results {
                             hidden[0] = Some((instruction.address, false, full, RESULT));
                         }
                         if integer_mentioned {
@@ -2435,5 +2481,60 @@ mod tests {
         assert_eq!(written.arguments.get(&0x1008), Some(&1));
         let returns = return_sites_from(&entries);
         assert!(returns.arguments.is_empty() && returns.spare.is_empty());
+    }
+
+    #[test]
+    fn call_results_are_observed_at_later_calls_only_when_listed() {
+        use crate::decompile::ssa_build::tests::{instruction, read, straight_line, write};
+        use crate::ir::LiftStatus;
+
+        // mov x0, x20; bl f; bl g; ret x30: no instruction writes a V
+        // register. With no listed call results the analysis observes
+        // nothing, as before; listing the first call's results observes V0
+        // and V1 as RESULT values at the second call.
+        let call = |address: u64| Effect::AbiCall {
+            target: ControlTarget::Direct { address },
+            convention: CallConvention::Aapcs64,
+            link_address: None,
+            go_evidence: None,
+        };
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![write("x0", read("x20"))]),
+            instruction(0x1004, LiftStatus::Partial, vec![call(0x9000)]),
+            instruction(0x1008, LiftStatus::Partial, vec![call(0x9100)]),
+            instruction(
+                0x100c,
+                LiftStatus::Exact,
+                vec![Effect::RegisterReturn {
+                    target: read("x30"),
+                }],
+            ),
+        ]);
+        assert!(
+            hidden(
+                &ir,
+                &Sites::NONE,
+                FloatConvention::Aapcs64,
+                Observed::EntryAndResults,
+            )
+            .is_empty()
+        );
+        let listed = BTreeMap::from([(0x1004, 0b11)]);
+        let entries = hidden_with_results(
+            &ir,
+            &Sites::NONE,
+            FloatConvention::Aapcs64,
+            Observed::EntryAndResults,
+            &listed,
+        );
+        let reported: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == IssueKind::FloatCallArgumentNotRendered)
+            .map(|entry| (entry.site, entry.register, entry.definition, entry.origins))
+            .collect();
+        assert_eq!(
+            reported,
+            [(0x1008, 0, 0x1004, RESULT), (0x1008, 1, 0x1004, RESULT)]
+        );
     }
 }

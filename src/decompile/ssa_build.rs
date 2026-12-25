@@ -186,13 +186,14 @@ pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xm
 
 /// The floating-point argument registers a call under `convention` may
 /// list (`FloatSites`): Microsoft x64's XMM0 to XMM3 by position (semantic
-/// row 74), System V AMD64's XMM0 to XMM7 by class, which only the
-/// floats-and-saves layer's sites name at a call
-/// (`calls::sysv_float_arguments`), and AAPCS64's V0 to V7 by class, which
-/// the Objective-C source layer's sites name at a call on a Mach-O AArch64
-/// graph (`calls::selector_stub_arguments`). The sites are empty for every
-/// profile that renders neither layer, so the registers add no candidate
-/// argument there.
+/// row 74), System V AMD64's XMM0 to XMM7 by class, which the
+/// floats-and-saves layer's sites and the Objective-C source layer's sites
+/// on a Mach-O x86_64 graph name at a call (`calls::sysv_float_arguments`,
+/// `calls::selector_stub_arguments`), and AAPCS64's V0 to V7 by class,
+/// which the Objective-C source layer's sites name at a call on a Mach-O
+/// AArch64 graph (`calls::selector_stub_arguments`). The sites are empty
+/// for every profile that renders neither layer, so the registers add no
+/// candidate argument there.
 pub(crate) fn float_argument_registers(
     convention: CallConvention,
 ) -> Option<&'static [&'static str]> {
@@ -5123,6 +5124,23 @@ impl<'a> Builder<'a> {
         }
         self.budget.spend(changed.len() as u64)?;
         let vector_low_halves = unknowns == Unknowns::Call(CallConvention::Aapcs64);
+        // The objective-C source layer's selector calls whose declared
+        // return puts floating-point values in result registers: the
+        // argument registers of the call that reach a later call's
+        // candidate list hold the callee's results, named as those calls'
+        // results (`Sites::call_results`).
+        let source_results: Option<(CallConvention, u8, ValueId)> = match (unknowns, self.last_call)
+        {
+            (Unknowns::Call(convention), Some(call)) if self.options.call_results && !restarts => {
+                let mask = self
+                    .insns
+                    .get(self.current as usize)
+                    .and_then(|insn| self.float_sites.call_results.get(&insn.address).copied())
+                    .unwrap_or(0);
+                (mask != 0).then_some((convention, mask, call))
+            }
+            _ => None,
+        };
         // What the callee returns is a result of the call, not an unknown.
         let results = match (unknowns, self.last_call) {
             (Unknowns::Call(convention), Some(call)) if self.options.call_results && !restarts => {
@@ -5202,6 +5220,25 @@ impl<'a> Builder<'a> {
                 let clear = self.new_value(Op::constant(0), bits, class, origin, Basis::Assumed)?;
                 self.push_definition(id, Reach::Value(clear));
                 continue;
+            }
+            if let Some((convention, mask, call)) = source_results {
+                let root = match &self.var_list()[var].variable {
+                    Variable::Register { root } => Some(root.clone()),
+                    _ => None,
+                };
+                if let Some(root) = root
+                    && let Some(float) = super::xmm_results::FloatConvention::of(convention)
+                    && let Some(index) = super::xmm_results::argument_register(float, &root)
+                    && mask & (1u8 << index) != 0
+                {
+                    let info = &self.var_list()[var];
+                    let (bits, class) = (info.bits, info.class);
+                    let loc = RetLoc::Live(id);
+                    let result =
+                        self.emit(Op::CallResult { call, loc }, bits, class, Basis::Assumed)?;
+                    self.push_definition(id, Reach::Value(result.id));
+                    continue;
+                }
             }
             let low_half = vector_low_halves
                 && matches!(&self.var_list()[var].variable, Variable::Register { root }

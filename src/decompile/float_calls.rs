@@ -283,3 +283,100 @@ pub(crate) fn written_sites(entries: &[super::xmm_results::Hidden]) -> super::xm
     sites.spare.retain(|site, _| written.contains(site));
     sites
 }
+
+/// [`written_sites`] for the Objective-C source layer: the places also
+/// keep an argument register whose value the text does not show when it is
+/// a load into the register (`WRITTEN`) or a call result (`RESULT`). The
+/// caller's selector stubs (`with.locationInWindow` returning an NSPoint in
+/// XMM0/XMM1 or V0/V1, then `convertPoint:fromView:`) list the registers
+/// the earlier call returned as candidate arguments of the later call.
+pub(crate) fn source_written_sites(
+    entries: &[super::xmm_results::Hidden],
+) -> super::xmm_results::Sites {
+    let mut sites = super::xmm_results::sites_from(entries);
+    let observed: std::collections::BTreeSet<u64> = entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == super::hir::IssueKind::FloatCallArgumentNotRendered
+                && entry.origins & (super::xmm_results::WRITTEN | super::xmm_results::RESULT) != 0
+        })
+        .map(|entry| entry.site)
+        .collect();
+    sites.arguments.retain(|site, _| observed.contains(site));
+    sites.spare.retain(|site, _| observed.contains(site));
+    sites
+}
+
+/// The floating-point result registers of the selector calls of `ir`,
+/// by call instruction address (`Sites::call_results`): the Objective-C
+/// source layer's declared return types `NSPoint`/`CGPoint`/`NSSize`/
+/// `CGSize` (two `double`s) and `NSRect`/`CGRect` (four `double`s).
+///
+/// The generated selector stub's selector comes from the callee source
+/// (`CalleeSource::objc_selector`); the return type is the built-in SDK
+/// declaration (`objc_api::all_methods`) for that selector, required to
+/// agree across every declared class. System V AMD64 returns the two
+/// `double`s of a 16-byte aggregate in XMM0 and XMM1 and a 32-byte one in
+/// memory, so only the pair is listed; AAPCS64 returns an HFA of two or
+/// four `double`s in V0-V1 or V0-V3. Every other call and every earlier
+/// profile keeps an empty map.
+pub(crate) fn source_call_results(
+    ir: &FunctionIr,
+    convention: super::xmm_results::FloatConvention,
+    callees: &dyn super::calls::CalleeSource,
+) -> std::collections::BTreeMap<u64, u8> {
+    use super::xmm_results::FloatConvention;
+    let mut results = std::collections::BTreeMap::new();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let address = instruction.effects.iter().find_map(|effect| {
+            let target = match effect {
+                crate::ir::Effect::Call { target } | crate::ir::Effect::AbiCall { target, .. } => {
+                    target
+                }
+                _ => return None,
+            };
+            match target {
+                crate::ir::ControlTarget::Direct { address } => Some(*address),
+                crate::ir::ControlTarget::Indirect { .. } => None,
+            }
+        });
+        let Some(address) = address else {
+            continue;
+        };
+        let Some(selector) = callees.objc_selector(address) else {
+            continue;
+        };
+        let mut members: Option<usize> = None;
+        let mut conflict = false;
+        for method in super::objc_api::all_methods()
+            .iter()
+            .filter(|method| method.selector == selector.as_str())
+        {
+            let count = match method.returns {
+                "NSPoint" | "CGPoint" | "NSSize" | "CGSize" => 2,
+                "NSRect" | "CGRect" => 4,
+                _ => 0,
+            };
+            match members {
+                Some(previous) if previous != count => {
+                    conflict = true;
+                    break;
+                }
+                _ => members = Some(count),
+            }
+        }
+        if conflict {
+            continue;
+        }
+        let mask = match (convention, members) {
+            (FloatConvention::SysVAmd64, Some(2)) => 0b11,
+            (FloatConvention::Aapcs64, Some(2)) => 0b11,
+            (FloatConvention::Aapcs64, Some(4)) => 0b1111,
+            _ => 0,
+        };
+        if mask != 0 {
+            results.insert(instruction.address, mask);
+        }
+    }
+    results
+}
