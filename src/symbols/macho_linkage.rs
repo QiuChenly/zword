@@ -413,6 +413,8 @@ fn new_row(name: &str, role: SymbolRole, source: &LinkSource) -> SymbolRow {
         index: u32::try_from(source.index).unwrap_or(u32::MAX),
         entry_file_offset: source.entry_file_offset.unwrap_or(0),
         name_file_offset: None,
+        display_name: crate::swift_names::display_name(&name)
+            .or_else(|| name.strip_prefix('_').and_then(crate::swift_names::display_name)),
         demangled,
         demangle_scheme,
         name,

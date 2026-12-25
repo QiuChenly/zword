@@ -4697,9 +4697,19 @@ fn run(command: Command) -> Result<()> {
                     if let Some(raw) = row["name"].as_str() {
                         if let Some(display) = onecall::objc_display_name(raw) {
                             row["display_name"] = serde_json::json!(display);
-                        } else if raw.starts_with("_$s")
-                            && let Some((display, _)) = zword::symbols::demangle(raw)
-                        {
+                        } else if raw.starts_with("_$s") || raw.starts_with("_$S") {
+                            // The concise Swift display name (module-less
+                            // path, witness value names, private contexts
+                            // dropped); the raw demangled text stays the
+                            // fallback.
+                            let display = zword::swift_names::display_name(raw)
+                                .or_else(|| {
+                                    zword::symbols::demangle(raw).map(|(text, _)| text)
+                                });
+                            if let Some(display) = display {
+                                row["display_name"] = serde_json::json!(display);
+                            }
+                        } else if let Some((display, _)) = zword::symbols::demangle(raw) {
                             row["display_name"] = serde_json::json!(display);
                         }
                     }

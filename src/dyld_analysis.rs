@@ -385,6 +385,13 @@ pub(crate) fn collect(root: &Path, snapshot: &Path, max_rows: usize) -> Result<O
             },
             index: index as u32,
             entry_file_offset: 0,
+            display_name: crate::swift_names::display_name(&entry.name)
+                .or_else(|| {
+                    entry
+                        .name
+                        .strip_prefix('_')
+                        .and_then(crate::swift_names::display_name)
+                }),
             name: entry.name.clone(),
             name_file_offset: None,
             demangled: entry
@@ -439,6 +446,8 @@ pub(crate) fn collect(root: &Path, snapshot: &Path, max_rows: usize) -> Result<O
             table: "dyld_stub_slots",
             index: rows.len() as u32,
             entry_file_offset: 0,
+            display_name: crate::swift_names::display_name(&name)
+                .or_else(|| name.strip_prefix('_').and_then(crate::swift_names::display_name)),
             demangled: name
                 .strip_prefix('_')
                 .and_then(crate::symbols::demangle_name_only)

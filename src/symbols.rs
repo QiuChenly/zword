@@ -105,6 +105,13 @@ pub struct ImportSlot {
     pub relocation_section: String,
 }
 
+/// The concise Swift display name of a symbol (`_$s...` → readable path),
+/// or `None` for a non-Swift name or one the name layer cannot read.
+fn swift_display_name(name: &str) -> Option<String> {
+    crate::swift_names::display_name(name)
+        .or_else(|| name.strip_prefix('_').and_then(crate::swift_names::display_name))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SymbolRow {
     /// `symtab` or `dynsym`.
@@ -117,6 +124,12 @@ pub struct SymbolRow {
     pub name_file_offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub demangled: Option<String>,
+    /// The concise Swift display name (`AppDelegate.setupPanel()`,
+    /// `CIContextOption.init`, `CGPoint.getEnumTagSinglePayload`), when the
+    /// symbol is Swift and the name layer reads it. Raw and demangled
+    /// spellings stay in `name` and `demangled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub demangle_scheme: Option<&'static str>,
     /// Symbol value for a defined entry, with the meaning the page gives in
@@ -1277,6 +1290,7 @@ impl Reader<'_> {
                         }),
                         demangle_scheme: demangled.as_ref().map(|(_, scheme)| *scheme),
                         demangled: demangled.map(|(text, _)| text),
+                        display_name: swift_display_name(&name),
                         name,
                         // The value of a common symbol is its alignment.
                         address: (!undefined && shndx != 0xfff2).then_some(value),
@@ -1579,6 +1593,7 @@ impl Reader<'_> {
                     .then(|| self.source.base + symtab.string_offset + u64::from(name_at)),
                 demangle_scheme: demangled.as_ref().map(|(_, scheme)| *scheme),
                 demangled: demangled.map(|(text, _)| text),
+                display_name: swift_display_name(&name),
                 name,
                 // The value of an N_INDR alias indexes the string table.
                 address: (!undefined && (stab || kind_bits != 0xa)).then_some(value),
